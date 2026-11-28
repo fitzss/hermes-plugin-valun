@@ -804,13 +804,52 @@ def _went_out(req):
         req.went_out = True
 
 
-class _ServerHTTPHandler(urllib.request.HTTPHandler):
+class _NoCloseMixin:
+    """Omit CPython urllib's injected `Connection: close` (#248), while still closing the socket once read."""
+
+    def do_open(self, http_class, req, **http_conn_args):
+        want_conn = req.has_header('Connection')
+        holder = []
+
+        class _NoCloseConn(http_class):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                holder.append(self)
+
+            def request(self, method, url, body=None, headers={}, *, encode_chunked=False):
+                if not want_conn:
+                    headers = {k: v for k, v in headers.items() if k.lower() != 'connection'}
+                return super().request(method, url, body=body, headers=headers, encode_chunked=encode_chunked)
+
+        try:
+            resp = super().do_open(_NoCloseConn, req, **http_conn_args)
+        except BaseException:
+            if holder:
+                with contextlib.suppress(Exception):
+                    holder[-1].close()
+            raise
+        if holder:
+            conn = holder[-1]
+            orig_close = resp.close
+
+            def close_all():
+                try:
+                    orig_close()
+                finally:
+                    with contextlib.suppress(Exception):
+                        conn.close()
+
+            resp.close = close_all
+        return resp
+
+
+class _ServerHTTPHandler(_NoCloseMixin, urllib.request.HTTPHandler):
     def http_open(self, req):
         _went_out(req)
         return super().http_open(req)
 
 
-class _ServerHTTPSHandler(urllib.request.HTTPSHandler):
+class _ServerHTTPSHandler(_NoCloseMixin, urllib.request.HTTPSHandler):
     def https_open(self, req):
         _went_out(req)
         return super().https_open(req)
@@ -883,6 +922,22 @@ def _decoded(raw, headers, limit=None):
     if not isinstance(enc, str) or enc.strip().lower() not in ('gzip', 'x-gzip') or not raw:
         return raw
     return _gunzip(raw, MAX_ANSWER_BYTES if limit is None else limit)
+
+
+def _read_answer(resp, limit=None):
+    """Read `resp`, salvaging complete gzip members if the edge proxy cut only the trailing chunk (#248)."""
+    headers = getattr(resp, 'headers', None)
+    try:
+        raw = resp.read()
+    except http.client.IncompleteRead as err:
+        try:
+            enc = headers.get('Content-Encoding') if headers is not None else None
+        except Exception:  # noqa: BLE001
+            enc = None
+        if isinstance(enc, str) and enc.strip().lower() in ('gzip', 'x-gzip') and err.partial:
+            return _gunzip(err.partial, MAX_ANSWER_BYTES if limit is None else limit)
+        raise
+    return _decoded(raw, headers, limit)
 
 
 def _error_words(err):
@@ -1600,11 +1655,11 @@ class Client:
             again = attempt + 1 < tries
             try:
                 with self._open(new_request()) as r:
-                    raw = _decoded(r.read(), getattr(r, 'headers', None))
+                    raw = _read_answer(r)
                     status = getattr(r, 'status', None)
             except urllib.error.HTTPError as e:
                 try:
-                    j = json.loads(_decoded(e.read(), getattr(e, 'headers', None)).decode('utf-8'))
+                    j = json.loads(_read_answer(e).decode('utf-8'))
                 except Exception:  # noqa: BLE001 - an error answer that is not JSON (a proxy's page), or cut short
                     j = None
                 finally:

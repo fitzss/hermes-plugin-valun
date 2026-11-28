@@ -1266,6 +1266,15 @@ def _required(a, keys, signs=True, words=None):
 # Fix inbox #58 (0.7.2): each argument a tool's schema gives is checked against its type there (argument_refusal). The
 # schema's properties of each tool, in the order the check goes through them:
 PROPERTIES = {t['name']: t['parameters'].get('properties') or {} for t in schemas.ALL}
+# Fix inbox #251 (E53-2): internal snapshot pins added by prepare() for signing tools; any other unrecognized key on a
+# signing tool is refused before anything is read or signed.
+PINNED_ARGUMENTS = {
+    'valun_respond': ('expected_terms_hash',),
+    'valun_review_delivery': ('expected_deliverable_sha256', 'expected_terms_hash',
+                              'expected_quote_digest', 'expected_claim_total'),
+    'valun_respond_guarantee': ('expected_terms_hash',),
+    'valun_call_guarantee': ('expected_terms_hash',),
+}
 # The id shapes the server's routes take (valun-app lib/pilot/http.mjs: /deals/(vd_[0-9a-f]{16}), /guarantees/(vg_[0-9a-f]
 # {16}) and .../calls/(vgc_[0-9a-f]{16}); lib/pilot/core.mjs and guarantees.mjs check them the same way): an id of another
 # shape names nothing there, and a value that is not one never reaches a request.
@@ -1380,6 +1389,11 @@ def tool_arguments(name, args, unit=vc.UNIT):
     if not isinstance(a, dict):
         raise vc.ValunError('bad_arguments', 'the arguments are not a JSON object' + ('; nothing was signed' if signs else ''))
     _required(a, REQUIRED_ARGUMENTS.get(name, ()), signs=signs, words=ARGUMENT_WORDS_OF.get(name))
+    if name in SIGNING_TOOLS:
+        allowed = set(PROPERTIES.get(name, ())) | set(PINNED_ARGUMENTS.get(name, ()))
+        for k in a:
+            if k not in allowed:
+                raise vc.ValunError('bad_arguments', f"unknown argument '{k}'; nothing was signed")
     for k in PROPERTIES.get(name, {}):
         e = argument_refusal(name, k, a.get(k), unit)
         if e is not None:

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.6 (2026-11-28)
+
+**Core = valun 0.7.5: keep-alive HTTP transport resilience (#248) and unrecognized signing-tool arguments refused (#251).**
+
+### Fixed
+
+- **Edge-proxy truncation resilience** (fix inbox #248, from the core): HTTP requests omit `Connection: close`, salvage complete gzip bodies when a trailing chunk is cut, and retry cut reads safely.
+- **Unrecognized arguments refused on signing tools** (fix inbox #251, from the core): `valun_propose`, `valun_respond`, `valun_review_delivery`, `valun_offer_guarantee`, `valun_respond_guarantee` and `valun_honor_guarantee` refuse unknown keys (`bad_arguments`) before signing.
+
 ## 0.7.5 (2026-11-21)
 
 **Core = valun 0.7.4: an offer can name whose note pays for it.**
