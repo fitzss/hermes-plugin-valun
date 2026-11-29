@@ -205,6 +205,10 @@ OFFER_GUARANTEE = {
         "note": {"type": "string", "description": "Optional: what the guarantee is for, in one line; the three parties read it (up to 500 characters)"},
         "deals": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "string", "pattern": "^vd_[0-9a-f]{16}$"},
                   "description": "Optional: the deal ids you guarantee (1 to 10, in which the issuer pays the creditor). Then you cover only what is unpaid of them; what it owes for any other deal, also what it comes to owe later, is not covered. Without it you cover anything the issuer owes the creditor: the cap is your exposure"},
+        "scope": {"type": "string", "enum": ["creditor", "current_holder_of_deal"],
+                  "description": "Optional: who can call the guarantee. 'creditor' (default): only the named creditor; cover does not follow note transfers. 'current_holder_of_deal': valun-guarantee/2 portable cover that follows current holders of the note from origin_deal_id across transfers in FIFO order under one conserved cap (requires origin_deal_id)"},
+        "origin_deal_id": {"type": "string",
+                           "description": "Optional (required when scope='current_holder_of_deal'): the origin deal id (vd_ + 16 hex, in which the issuer pays the creditor with its own note) whose note's current holders this guarantee covers across transfers (FIFO, single conserved cap). Cannot be combined with deals"},
     }, "required": ["issuer", "creditor", "cap", "due_in_hours"]},
 }
 

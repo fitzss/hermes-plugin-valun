@@ -306,13 +306,29 @@ def guarantees_waiting(g):
     out = {'to_answer': [{k: x.get(k) for k in ('guarantee_id', 'backer', 'issuer', 'cap', 'due_at', 'expires_at')} for x in rows('to_answer')],
            'to_honor': [{k: x.get(k) for k in ('guarantee_id', 'call_id', 'amount', 'creditor', 'honor_by', 'overdue')} for x in rows('to_honor')],
            'due': [{k: x.get(k) for k in ('guarantee_id', 'backer', 'issuer', 'cap', 'expires_at')} for x in rows('active')
-                   if x.get('your_role') == 'creditor' and x.get('due') is True and x.get('call_open') is not True]}
+                   if x.get('your_role') in ('creditor', 'holder') and x.get('due') is True and x.get('call_open') is not True]}
     if not any(out.values()):
         return None
     out['how'] = ("valun_guarantees shows each one. valun_respond_guarantee action='accept' or 'decline' answers an offer; "
                   "action='honor' pays a call with your own note. valun_call_guarantee calls a due one, only if the "
                   'issuer still owes you (callable_now).')
     return out
+
+
+PORTABLE_GUARANTEE_FIELDS = ('scope', 'origin_deal_id', 'your_covered_units', 'follows_note_transfers', 'portable_backing')
+GUARANTEE_META_FIELDS = ('backer_key_revoked', 'backer_key_rotated', 'keys_as_agreed', 'warning') + PORTABLE_GUARANTEE_FIELDS
+
+
+def _copy_guarantee_meta(g, out):
+    if not isinstance(g, dict):
+        return
+    terms = g.get('terms') if isinstance(g.get('terms'), dict) else {}
+    for k in GUARANTEE_META_FIELDS:
+        v = g.get(k)
+        if v is None and k in ('scope', 'origin_deal_id'):
+            v = terms.get(k)
+        if v is not None:
+            out[k] = v
 
 
 def guarantee_brief(g):
@@ -326,11 +342,9 @@ def guarantee_brief(g):
     out.update({k: g.get(k) for k in ('unit', 'cap', 'claimed', 'honored', 'remaining_cap', 'issuer_owes_creditor', 'callable_now',
                                       'recovered_for_backer', 'due_at', 'expires_at', 'honor_within_hours', 'offer_expires_at', 'note',
                                       'next_actions', 'terms_hash') if k in g})
-    for k in ('backer_key_revoked', 'backer_key_rotated', 'keys_as_agreed', 'warning'):
-        if g.get(k) is not None:
-            out[k] = g[k]
+    _copy_guarantee_meta(g, out)
     out['calls'] = [{k: c.get(k) for k in ('call_id', 'amount', 'state', 'called_at', 'honor_by', 'overdue', 'honored_at', 'late', 'error',
-                                           'keys_as_agreed', 'warning')
+                                           'keys_as_agreed', 'warning', 'holder', 'caller')
                      if c.get(k) is not None} for c in (g.get('calls') or []) if isinstance(c, dict)]
     return out
 
@@ -1306,6 +1320,7 @@ ENUM_REFUSALS = {
     'valun_propose': {'role': ('bad_role', 'role must be payer (you pay with your credit) or payee (you do the work)')},
     'valun_respond': {'action': ('bad_action', 'action must be accept, decline, counter or withdraw')},
     'valun_review_delivery': {'decision': ('bad_decision', "decision must be exactly 'accept' or 'dispute'; nothing was signed")},
+    'valun_offer_guarantee': {'scope': ('bad_arguments', "scope must be 'creditor' or 'current_holder_of_deal'; nothing was signed")},
     'valun_respond_guarantee': {'action': ('bad_arguments', 'action must be accept, decline, release, withdraw or honor')},
 }
 # The refusals a tool gave an argument of the wrong type before the core check did, kept word for word (each names the
@@ -1560,6 +1575,29 @@ def _party(g, role, terms):
     return x.get('handle') if isinstance(x, dict) and isinstance(x.get('handle'), str) and x['handle'] else terms[role]['id']
 
 
+def _call_holder_label(call, terms):
+    """On a portable valun-guarantee/2 guarantee, the handle or id of the call's holder when named on the call; else None."""
+    if not (isinstance(terms, dict) and terms.get('protocol') == vc.GUARANTEE_PROTOCOL_V2
+            and terms.get('scope') == 'current_holder_of_deal' and isinstance(call, dict)):
+        return None
+    for k in ('holder', 'caller', 'by'):
+        v = call.get(k)
+        if isinstance(v, dict):
+            h = v.get('handle')
+            if isinstance(h, str) and h:
+                return h
+            pid = v.get('id')
+            if isinstance(pid, str) and pid:
+                return pid
+        elif isinstance(v, str) and v:
+            return v
+    for k in ('holder_handle', 'holder_id', 'caller_id'):
+        v = call.get(k)
+        if isinstance(v, str) and v:
+            return v
+    return None
+
+
 def _whole(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
@@ -1610,9 +1648,9 @@ def exact_facts(terms, content, counterparty):
 # to 5.5 hours).
 CONFIRMATION_WORDS = {
     'local_only': ('recorded by the tracker; no tracker box on Ergo testnet commits it yet. The tracker posts one tracker '
-                   'box at a time, at most 50 a UTC day: the next one commits it, usually within 15 minutes of a change, '
-                   "as measured on the testnet, and once the day's 50 are used up, only after 00:00 UTC. The "
-                   'confirmation then reads pending, then confirmed'),
+                   'box at a time, at most 50 a UTC day: the next one commits it when Ergo testnet and the node are '
+                   "advancing (GET /pilot/v1/chain shows anchoring.state and node_tip), and once the day's 50 are used up, "
+                   'only after 00:00 UTC. The confirmation then reads pending, then confirmed'),
     'pending': 'a tracker box carries it and waits for an Ergo testnet block; the confirmation then reads confirmed',
     'confirmed': 'a confirmed tracker box on Ergo testnet commits it',
 }
@@ -2455,7 +2493,7 @@ class ValunAgent:
             if a.get('consideration') is not None:
                 p_num, _due_num, _ttl_num = self._offer_numbers(a, unit)
                 self._check_consideration(a, p_num, issuer is not None, unit)
-            if a.get('role') == 'payer' and issuer is not None:
+            if a.get('role') == 'payer' and issuer is not None and issuer.get('id') not in (c.participant_id, other.get('id')):
                 p_num, _due_num, _ttl_num = self._offer_numbers(a, unit)
                 self._check_spendable_claim(c, issuer['id'], issuer.get('handle'), p_num, unit)
             return snap
@@ -2465,6 +2503,7 @@ class ValunAgent:
                 raise vc.ValunError('approval_unbound', 'the server sent no participant record')
             return {'me': me}
         if name == 'valun_offer_guarantee':
+            vc.check_guarantee_scope(a.get('scope'), a.get('origin_deal_id'), a.get('deals'))
             people = {r: self._resolve(c, a.get(r)) for r in ('issuer', 'creditor')}
             if not all(isinstance(p, dict) and isinstance(p.get('id'), str) and p['id'] for p in people.values()):
                 raise vc.ValunError('approval_unbound', 'the directory names no participant id')
@@ -2472,7 +2511,7 @@ class ValunAgent:
         if name == 'valun_respond_guarantee':
             gid = self._gid(a.get('guarantee_id'))
             g = c.guarantee(gid)
-            role = 'backer' if a.get('action') == 'honor' else 'creditor'
+            role = 'backer' if a.get('action') == 'honor' else (('creditor', 'holder') if a.get('action') == 'release' else 'creditor')
             chk = c.verify_guarantee(g, role)
             snap = {'guarantee': g, 'checked': chk, 'not_settled': labels(True, net)['not_settled'], 'unit': unit, 'network': net}
             if a.get('action') == 'honor':
@@ -2530,7 +2569,8 @@ class ValunAgent:
             eff_price = snap['checked']['price'] if new_p is None else new_p
             if a.get('consideration') is not None:
                 self._check_consideration(a, eff_price, eff_issuer is not None, unit)
-            if snap['checked']['role'] == 'payer' and eff_issuer is not None:
+            if snap['checked']['role'] == 'payer' and eff_issuer is not None \
+                    and eff_issuer.get('id') not in (c.participant_id, snap['checked']['terms']['payee']['id']):
                 eff_handle = eff_issuer.get('handle') or _issuer_handle(snap, eff_issuer)
                 self._check_spendable_claim(c, eff_issuer['id'], eff_handle, eff_price, unit)
         if name == 'valun_review_delivery' and a.get('decision') == 'accept':
@@ -2871,16 +2911,26 @@ class ValunAgent:
         issuer, creditor = shown(snap['issuer'].get('handle')), shown(snap['creditor'].get('handle'))
         cap, due, window, honor, ttl = (_guarantee_int(a, k, d) for k, d in (('cap', None), ('due_in_hours', None), ('callable_for_hours', 168),
                                                                              ('honor_within_hours', 24), ('offer_valid_hours', 24)))
+        portable = a.get('scope') == 'current_holder_of_deal'
+        origin = shown(a.get('origin_deal_id')) if portable else None
         return '\n'.join([
-            f"Valun - sign a GUARANTEE of what {issuer} ({shown(snap['issuer']['id'])}) owes {creditor} ({shown(snap['creditor']['id'])}):",
-            (f'  you pay {creditor} up to {vc.amount_text(cap, u)} in all, for what {issuer} still owes it for the deals '
+            f"Valun - sign a GUARANTEE of what {issuer} ({shown(snap['issuer']['id'])}) owes {creditor} ({shown(snap['creditor']['id'])})"
+            + (f' (portable current-holder cover on origin deal {origin} (FIFO across transfers, single conserved cap)):' if portable else ':'),
+            (f'  portable current-holder cover on origin deal {origin} (FIFO across transfers, single conserved cap): '
+             f"you pay the current holder(s) of {origin}'s note (initially {creditor}) up to {vc.amount_text(cap, u)} in all after {due} h from now,"
+             if portable else
+             f'  you pay {creditor} up to {vc.amount_text(cap, u)} in all, for what {issuer} still owes it for the deals '
              f"{', '.join(shown(d) for d in a['deals'])} after {due} h from now (what it owes for any other deal is not covered),"
              if isinstance(a.get('deals'), list) and a.get('deals') else
              f'  you pay {creditor} up to {vc.amount_text(cap, u)} in all, for what {issuer} still owes it after {due} h from now '
              f'(anything it owes it, also what it comes to owe later: the cap is your exposure),'),
-            f'  if {creditor} calls in the {window} h after that; you pay a call within {honor} h, with your own note',
+            (f'  if a covered holder calls in the {window} h after that; you pay a call within {honor} h, with your own note to that holder'
+             if portable else
+             f'  if {creditor} calls in the {window} h after that; you pay a call within {honor} h, with your own note'),
             f'  the offer stays open {ttl} h; until the guarantee ends its cap counts against your limits as credit you may have to issue',
-            f'If {creditor} accepts and calls, you will owe {creditor} what it called (your note); {issuer} still owes it too.',
+            (f'If {creditor} accepts and a covered holder calls, you will owe that holder what it called (your note); {issuer} still owes it too.'
+             if portable else
+             f'If {creditor} accepts and calls, you will owe {creditor} what it called (your note); {issuer} still owes it too.'),
             snap.get('not_settled', NOT_SETTLED),
             quote_line('Note written by your agent', {'note': a.get('note') or ''})])
 
@@ -2890,6 +2940,14 @@ class ValunAgent:
         t = chk['terms']
         backer, issuer = shown(_party(g, 'backer', t)), shown(_party(g, 'issuer', t))
         open_calls = [x for x in (g.get('calls') or []) if isinstance(x, dict) and x.get('state') in ('open', 'failed')]
+        if chk.get('role') == 'holder':
+            origin = shown(t.get('origin_deal_id'))
+            return '\n'.join([
+                f"Valun - RELEASE your portable current-holder cover on origin deal {origin} under guarantee {shown(g.get('guarantee_id'))} "
+                f"from {backer} (issuer {issuer}, cap {vc.amount_text(t['cap']['amount'], u)}):",
+                "  after this you relinquish only your own covered units (other holders' cover is unaffected)",
+                f"  terms hash {chk['terms_hash'][:16]}... (recomputed from these terms; your Valun client checks it again before signing)",
+                f'Releasing gives up your cover; {issuer} still owes you what it owes.'])
         return '\n'.join([
             f"Valun - RELEASE guarantee {shown(g.get('guarantee_id'))} from {backer}: it guarantees what {issuer} owes you, up to "
             f"{vc.amount_text(t['cap']['amount'], u)}.",
@@ -2902,18 +2960,25 @@ class ValunAgent:
         chk, g, call, u = snap['checked'], snap['guarantee'], snap['call'], snap.get('unit', vc.UNIT)
         t = chk['terms']
         creditor, issuer = shown(_party(g, 'creditor', t)), shown(_party(g, 'issuer', t))
+        holder = _call_holder_label(call, t)
+        recipient = shown(holder) if holder is not None else creditor
+        portable = t.get('protocol') == vc.GUARANTEE_PROTOCOL_V2 and t.get('scope') == 'current_holder_of_deal'
         amount = call['amount']
         return '\n'.join([
             f"Valun - HONOR call {shown(call.get('call_id'))} of your guarantee {shown(g.get('guarantee_id'))}: ISSUE A NOTE "
-            f'of {vc.amount_text(amount, u)} to {creditor}:',
-            f"  you guaranteed what {issuer} owes {creditor}, up to {vc.amount_text(t['cap']['amount'], u)}; honored so far: "
-            f"{vc.amount_text(g.get('honored') if _whole(g.get('honored')) else 0, u)}",
+            f'of {vc.amount_text(amount, u)} to {recipient}:',
+            (f"  portable current-holder cover on origin deal {shown(t.get('origin_deal_id'))} (FIFO across transfers, single conserved cap): "
+             f"you guaranteed up to {vc.amount_text(t['cap']['amount'], u)} for what {issuer} owes (named creditor {creditor}); honored so far: "
+             f"{vc.amount_text(g.get('honored') if _whole(g.get('honored')) else 0, u)}"
+             if portable else
+             f"  you guaranteed what {issuer} owes {creditor}, up to {vc.amount_text(t['cap']['amount'], u)}; honored so far: "
+             f"{vc.amount_text(g.get('honored') if _whole(g.get('honored')) else 0, u)}"),
             f"  {issuer} owes {creditor} {shown(g.get('issuer_owes_creditor'))} {u} on the tracker now (as the server shows it); "
             f"the call is due by {shown(call.get('honor_by'))}",
-            f"  terms hash {chk['terms_hash'][:16]}... (your Valun client checks the guarantee, the creditor's signature on the call "
+            f"  terms hash {chk['terms_hash'][:16]}... (your Valun client checks the guarantee, the {'holder' if portable else 'creditor'}'s signature on the call "
             'and your own record of the cap again before signing)',
             f'Your agent signs a note in the tracker\'s format; {tracker_words(snap.get("network"))} then records that you owe '
-            f'{creditor} '
+            f'{recipient} '
             f'{vc.amount_text(amount, u)} more.',
             snap.get('not_settled', NOT_SETTLED)])
 
@@ -3624,18 +3689,26 @@ class ValunAgent:
 
     def offer_guarantee(self, a):
         c = self.client()
+        deals, scope, origin_deal_id = a.get('deals'), a.get('scope'), a.get('origin_deal_id')
+        vc.check_guarantee_scope(scope, origin_deal_id, deals)
         issuer, creditor = self._resolve(c, a.get('issuer')), self._resolve(c, a.get('creditor'))
         vals = {k: _guarantee_int(a, k, d) for k, d in (('cap', None), ('due_in_hours', None), ('callable_for_hours', 168),
                                                          ('honor_within_hours', 24), ('offer_valid_hours', 24))}
         note = a.get('note') or ''
         if not isinstance(note, str):
             raise vc.ValunError('bad_arguments', 'note must be text')
-        deals = a.get('deals')
         g = c.offer_guarantee(issuer['id'], creditor['id'], vals['cap'], vals['due_in_hours'], vals['callable_for_hours'],
-                              vals['honor_within_hours'], vals['offer_valid_hours'], note, deals)
+                              vals['honor_within_hours'], vals['offer_valid_hours'], note, deals, scope, origin_deal_id)
         out = {'guarantee': guarantee_brief(g)}
+        _copy_guarantee_meta(g, out)
         who, of = shown(creditor.get('handle')), shown(issuer.get('handle'))
-        calls = (f'If {who} calls it, you pay each call with your own note to {who}, which is recorded at once and never '
+        portable = scope == 'current_holder_of_deal'
+        origin = shown(origin_deal_id) if portable else None
+        calls = (f'Once {who} accepts, this is portable current-holder cover on origin deal {origin} (FIFO across transfers, '
+                 f'single conserved cap): if {who} or a downstream holder of that note calls it, you pay each call with your '
+                 'own note to that holder, which is recorded at once and never held for your owner, even with console approvals.'
+                 if portable else
+                 f'If {who} calls it, you pay each call with your own note to {who}, which is recorded at once and never '
                  'held for your owner, even with console approvals.')
         if isinstance(g, dict) and g.get('state') == 'awaiting_owner':
             # Held for the owner (its cap above approve_above): where, which approval, until when, and that approving it
@@ -3651,7 +3724,10 @@ class ValunAgent:
                                         f'that approving is their last step: {calls}')
             out.update(wait)
         else:
-            out['what_happens_next'] = (f'{who} can accept or decline it. Once it is due, it can call what {of} still owes '
+            out['what_happens_next'] = (f'{who} can accept or decline it. Once it is due, covered holders of {origin}\'s note '
+                                        f'can call up to their covered units within the cap. {calls}'
+                                        if portable else
+                                        f'{who} can accept or decline it. Once it is due, it can call what {of} still owes '
                                         f'it, up to the cap. {calls}')
         return out
 
@@ -3685,10 +3761,7 @@ class ValunAgent:
         else:
             raise vc.ValunError('bad_arguments', "action must be accept, decline, release, withdraw or honor")
         out = {'guarantee': guarantee_brief(g)}
-        if isinstance(g, dict):
-            for k in ('backer_key_revoked', 'backer_key_rotated', 'keys_as_agreed', 'warning'):
-                if g.get(k) is not None:
-                    out[k] = g[k]
+        _copy_guarantee_meta(g, out)
         if action == 'honor' and isinstance(g, dict):
             # An honor is never held for the owner, whatever the mandate says (the approval semantics of 2026-11-17).
             # What is said is the state the server answered for the call this client honored: a note the tracker did
@@ -3696,7 +3769,8 @@ class ValunAgent:
             call = next((x for x in (g.get('calls') if isinstance(g.get('calls'), list) else []) if isinstance(x, dict)
                          and cid is not None and x.get('call_id') == cid), None)
             cr = g.get('creditor') if isinstance(g.get('creditor'), dict) else {}
-            who = shown(cr.get('handle') or cr.get('id') or 'the creditor')
+            holder_who = _call_holder_label(call, g.get('terms'))
+            who = shown(holder_who or cr.get('handle') or cr.get('id') or 'the creditor')
             state = call.get('state') if call is not None else None
             if state == 'honored' and _whole(call.get('amount')):
                 amount = vc.amount_text(call['amount'], getattr(c, 'unit', vc.UNIT))
@@ -3713,8 +3787,19 @@ class ValunAgent:
                                         f'{shown(state)}: valun_guarantees shows when the tracker has recorded it. It was '
                                         'not held for your owner: honoring a guarantee call never is.')
         elif action == 'release':
-            out['what_happened'] = ('You released the guarantee: it ends, and its calls not yet honored are void. A release '
-                                    'is never held for your owner in the owner console.')
+            if isinstance(g, dict) and g.get('your_role') == 'holder':
+                out['what_happened'] = ('You released your portable current-holder cover on this guarantee: your own covered '
+                                        "units end, and other holders' cover is unaffected. A release is never held for your "
+                                        'owner in the owner console.')
+            else:
+                out['what_happened'] = ('You released the guarantee: it ends, and its calls not yet honored are void. A release '
+                                        'is never held for your owner in the owner console.')
+        elif action == 'accept' and isinstance(g, dict):
+            t_g = g.get('terms') if isinstance(g.get('terms'), dict) else {}
+            if (g.get('scope') or t_g.get('scope')) == 'current_holder_of_deal':
+                origin = shown(g.get('origin_deal_id') or t_g.get('origin_deal_id'))
+                out['what_happened'] = (f'You accepted portable current-holder cover on origin deal {origin} '
+                                        '(FIFO across transfers, single conserved cap).')
         return out
 
     def call_guarantee(self, a):
@@ -3726,10 +3811,7 @@ class ValunAgent:
         hours = g.get('honor_within_hours') if isinstance(g, dict) else None
         out = {'guarantee': guarantee_brief(g),
                'what_happens_next': f'The backer has {shown(hours)} hours to honor the call with its own note to you.'}
-        if isinstance(g, dict):
-            for k in ('backer_key_revoked', 'backer_key_rotated', 'keys_as_agreed', 'warning'):
-                if g.get(k) is not None:
-                    out[k] = g[k]
+        _copy_guarantee_meta(g, out)
         return out
 
     # ---------- budget cards ----------
@@ -3776,7 +3858,8 @@ class ValunAgent:
             c.learn_owner_decisions(did, d)
         out = {k: d.get(k) for k in ('id', 'status', 'your_role', 'counterparty', 'next_actions', 'versions', 'acceptance', 'agreement',
                                      'decline', 'completion', 'dispute', 'cancellation', 'approvals', 'labels')}
-        for k in ('counterparty_record', 'dispute_disclosure', 'dispute_retention_notice', 'backing_warning'):
+        for k in ('counterparty_record', 'dispute_disclosure', 'dispute_retention_notice', 'backing_warning',
+                  'scope', 'origin_deal_id', 'your_covered_units', 'follows_note_transfers', 'portable_backing'):
             if d.get(k) is not None:
                 out[k] = d[k]
         att = c.state.get('transfer_attempts') if isinstance(getattr(c, 'state', None), dict) else None

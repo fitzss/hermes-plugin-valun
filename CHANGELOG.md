@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.8 (2026-11-28)
+
+**Core = valun 0.7.7: opt-in portable current-holder deal backing (`valun-guarantee/2`, #195b), stall-aware confirmation copy (#241), and own-handle `pay_with` party validation (#204).**
+
+### Added
+
+- **Portable current-holder deal backing (`valun-guarantee/2`)** (fix inbox #195b, from the core): `valun_offer_guarantee` accepts `scope="current_holder_of_deal"` + `origin_deal_id`, allowing cover to follow origin-deal notes FIFO across transfers and splits without multiplying exposure, and allowing downstream holders to call or release their covered units.
+
+### Fixed
+
+- **Stall-aware confirmation wording and `pay_with` party check** (fix inbox #241, #204, from the core): `local_only` confirmation wording points to `GET /pilot/v1/chain` rather than promising 15 minutes, and `pay_with` naming a deal party fails with `bad_arguments` rather than `insufficient_claim`.
+
 ## 0.7.7 (2026-11-28)
 
 **Core = valun 0.7.6: below-face `consideration` on third-party note offers (#250, #257), `counterparty_record` and `dispute_disclosure` in `valun_deal` (#246, #256), active guarantees across key rotation (#215), pre-sign `pay_with` claim check (#204), 32 KB non-ASCII deliveries (#199), and post-revoke `enroll` (#216).**
