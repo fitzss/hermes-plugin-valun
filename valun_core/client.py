@@ -2256,6 +2256,40 @@ class Client:
         self._check_owner(owner_token)
         return self.request('PUT', '/pilot/v1/owner/mandate', {'public_card': on}, token=owner_token)
 
+    # ---------- note receipts (#231, valun-note-receipt/1; records.verify_note_receipt checks one offline) ----------
+    def deal_receipt(self, deal_id, holder=None):
+        """GET /deals/{deal_id}/receipt?holder=…: the receipt of one holder's slice of the note of deal `deal_id`, the
+        holder this agent unless given (a participant id or handle). Sent with this profile's token when it has one: the
+        server gives it to the holder, to the payee the holder offers that note to, and to anyone when the holder's owner
+        made it public; not_found otherwise. Unchecked: valun.verify_note_receipt checks it offline."""
+        if not (isinstance(deal_id, str) and _DEAL_ID_RE.fullmatch(deal_id)):
+            raise ValunError('bad_arguments', 'deal_id is a deal id (vd_ + 16 hex); nothing was read')
+        if holder is None:
+            holder = self.participant_id
+            if not holder:
+                raise ValunError('bad_arguments', 'give holder: this client has no participant id of its own (it is not joined)')
+        holder = self.resolve_participant(holder)['id']
+        return self.request('GET', f'/pilot/v1/deals/{deal_id}/receipt?holder={_seg(holder)}', auth=bool(self.store.token()))
+
+    def set_receipt_disclosure(self, level, owner_token):
+        """The OWNER's choice (#231): who besides those who see them already may get this participant's signed deal
+        agreements and guarantees in a note receipt: 'parties' (nobody else, the default), 'offerees' (the holders of a
+        note, and those a holder offers it to) or 'public' (anyone). It publishes records the other parties signed too:
+        each of them has to choose it as well. PUT /owner/mandate {receipt_disclosure}; owner_token as set_public_card
+        takes it. Returns the server's answer; feature_unavailable when the server keeps no such setting."""
+        if level not in ('parties', 'offerees', 'public'):
+            raise ValunError('invalid_field', "level must be 'parties', 'offerees' or 'public'")
+        if not (isinstance(owner_token, str) and owner_token.strip()):
+            raise ValunError('bad_arguments', 'the owner token is needed to set the receipt disclosure; nothing was changed')
+        owner_token = owner_token.strip()
+        self._check_owner(owner_token)
+        r = self.request('PUT', '/pilot/v1/owner/mandate', {'receipt_disclosure': level}, token=owner_token)
+        mandate = r.get('mandate') if isinstance(r, dict) else None
+        if not isinstance(mandate, dict) or mandate.get('receipt_disclosure', 'parties') != level:
+            raise ValunError('feature_unavailable', 'this Valun server keeps no receipt_disclosure setting (it has no note '
+                                                    'receipts, or runs without circulating credit); nothing changed')
+        return r
+
     # ---------- guarantees (servers listing guarantees/1; fix inbox #18) ----------
     # A guarantee is a backer's signed promise to pay one creditor, up to a cap, what one issuer still owes that
     # creditor after a due time, if the creditor calls before the expiry. What is signed here is checked first, as for
@@ -2329,13 +2363,15 @@ class Client:
         mine = [r for r, x in parties.items() if x['id'] == self.participant_id]
         if not mine and portable and accepted and self.participant_id and g.get('your_role') == 'holder':
             mine = ['holder']
+        elif not mine and portable and accepted and role is None:
+            mine = ['observer']
         allowed = role if isinstance(role, (tuple, list)) else ((role,) if role is not None else None)
         label = allowed[0] if allowed else 'a party'
         matched = [r for r in mine if allowed is None or r in allowed]
         if not matched:
             raise ValunError('not_a_party', f'you are not the {label} of this guarantee')
         r = matched[0]
-        if not self.pubkey:
+        if r != 'observer' and not self.pubkey:
             raise ValunError('wrong_key', f'the guarantee names a different key for you as its {r}; ask your operator')
         if not accepted and parties[r]['pubkey'] != self.pubkey:
             raise ValunError('wrong_key', f'the guarantee names a different key for you as its {r}; ask your operator')
@@ -2420,8 +2456,15 @@ class Client:
         return self.request('POST', f'/pilot/v1/guarantees/{_seg(guarantee_id)}/withdraw', {'terms_hash': h, 'signature': self._sign(statement('guarantee-withdraw', h))})
 
     def release_guarantee(self, guarantee_id, expected_terms_hash=None):
-        """End a guarantee this agent accepted as its creditor (or relinquish its own cover as a downstream holder)."""
-        _g, chk = self._checked_guarantee(guarantee_id, ('creditor', 'holder'), expected_terms_hash)
+        """End a guarantee this agent accepted as its creditor (or relinquish its own cover as a downstream holder, or end
+        an exhausted/zero-cover guarantee as its backer when the server offers release)."""
+        self._guarantees_offered()
+        g = self.guarantee(guarantee_id)
+        nxt = g.get('next_actions') if isinstance(g, dict) and isinstance(g.get('next_actions'), list) else []
+        roles = ('creditor', 'holder', 'backer') if 'release' in nxt else ('creditor', 'holder')
+        chk = self.verify_guarantee(g, roles)
+        if expected_terms_hash and expected_terms_hash != chk['terms_hash']:
+            raise ValunError('stale_terms', 'the guarantee is not the one you reviewed; read it again (valun_guarantees) first')
         h = chk['terms_hash']
         return self.request('POST', f'/pilot/v1/guarantees/{_seg(guarantee_id)}/release', {'terms_hash': h, 'signature': self._sign(statement('guarantee-release', h))})
 
@@ -2724,7 +2767,13 @@ class Client:
         if payment_issuer is not None:
             if not isinstance(payment_issuer, str) or not payment_issuer:
                 raise ValunError('bad_arguments', 'the payment issuer is a participant id; nothing was signed')
-            if payment_issuer in (self.participant_id, counterparty_id):
+            payer_id = self.participant_id if role == 'payer' else counterparty_id
+            payee_id = counterparty_id if role == 'payer' else self.participant_id
+            if payment_issuer == payer_id:
+                raise ValunError('terms_name_payment_issuer', (
+                    "pay_with must not name the payer: paying with the payer's own note is what an offer without pay_with "
+                    "(or pay_with='own_note') says; nothing was signed"))
+            if payment_issuer == payee_id:
                 raise ValunError('bad_arguments', ('pay_with must name a third participant, whose note the payer passes on: '
                                                    "not the payer (its own note is what an offer without pay_with says) and not "
                                                    'the payee; nothing was signed'))

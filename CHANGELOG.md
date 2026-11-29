@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.9 (2026-11-28)
+
+**Core = valun 0.7.8: per-note offline verifiable receipts (`valun-note-receipt/1`, #231), non-party portable `valun-guarantee/2` signature verification (`M-108`, #262), `note_issued` origin-deal summaries (`M-036`), and `payment_issuer` payer guidance (#259).**
+
+### Added
+
+- **Per-note offline verifiable receipts (`valun-note-receipt/1`)** (fix inbox #231, from the core): `valun_deal` automatically verifies offered per-note receipts (`receipt_verification`), and `verify_note_receipt` checks agreed terms, Basis note signatures, and portable `valun-guarantee/2` signatures offline.
+
+### Fixed
+
+- **Non-party portable guarantee verification and origin-deal summaries** (`M-108`, `M-036`, fix inbox #259, #261, #262, from the core): `valun_guarantees` verifies accepted portable `current_holder_of_deal` signatures for prospective holders, `valun_deal` formats `non_party_summary` origin-deal views cleanly, and named-issuer refusals include clear recovery guidance.
+
 ## 0.7.8 (2026-11-28)
 
 **Core = valun 0.7.7: opt-in portable current-holder deal backing (`valun-guarantee/2`, #195b), stall-aware confirmation copy (#241), and own-handle `pay_with` party validation (#204).**

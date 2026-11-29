@@ -1,6 +1,7 @@
-"""A participant's own record of the credit edges it is party to.
+"""A participant's own record of the credit edges it is party to, and the offline verifier of a note receipt.
 
-Standard library only, and it imports nothing else from this package (it is vendored into the Hermes plugin).
+Standard library only (it is vendored into the Hermes plugin). The record functions import nothing else from this
+package; verify_note_receipt (below) imports, when called, the package's Basis signer and its canonical JSON.
 
     records = {pair: {'confirmed': EdgeState or None, 'pending': [entry, ...]}, 'paid_deals': {...}}
     pair    = '<issuer_pubkey>><recipient_pubkey>' (hex keys)
@@ -30,6 +31,9 @@ Rules
 - accept_prior: a prior note shown by the server is acceptable when it is the issuer's own signature (checked by the
   caller's verifier) and is not older than the confirmed state. The tracker enforces the rest (bound notes).
 """
+import datetime
+import re
+import time
 
 MAX_U64 = 2 ** 64
 
@@ -188,3 +192,489 @@ def prior_problem(recs, pair, prior_note, my_pubkey, verify):
 def accept_prior(recs, pair, prior_note, my_pubkey, verify):
     """True when `prior_note` is a prior I signed as the edge's issuer and is not older than my confirmed state."""
     return prior_problem(recs, pair, prior_note, my_pubkey, verify) is None
+
+
+# ---------- note receipts (#231, protocol valun-note-receipt/1): offline verification ----------
+# A receipt is what someone offered a note as payment gets about one holder's slice of one deal's note (the server's
+# GET /deals/{id}/receipt, or a holder passing its own on). verify_note_receipt checks every signature in it over a
+# message it rebuilds itself, offline, and keeps apart what only the server says. It reads no network and does not raise
+# for a malformed receipt. The JavaScript verifyNoteReceipt is the same, check for check (shared test vectors).
+
+NOTE_RECEIPT_PROTOCOL = 'valun-note-receipt/1'
+NOTE_RECEIPT_BACKING = ('none', 'creditor_bound_not_portable', 'portable_guarantee_v2', 'ergo_reserve', 'sats_htlc_lock')
+NOTE_RECEIPT_MAX_TRANSFERS = 64
+NOTE_RECEIPT_STALE_MS = 300_000
+GUARANTEE_STATES = ('awaiting_owner', 'offered', 'active', 'expired', 'released', 'declined', 'withdrawn',
+                    'rejected_by_owner', 'offer_expired', 'void_key_revoked')
+# The seven slots of a transfer, in the tracker's fields: (signature field, the signer's key field, edge, slot). A 'prior'
+# slot signs the prior acknowledgment of that edge's state; a 'new' slot signs the edge's new note.
+TRANSFER_SIGNATURES = (
+    ('from_recipient_prior_signature', 'from_recipient_pubkey', 'from', 'prior'),
+    ('from_recipient_signature', 'from_recipient_pubkey', 'from', 'new'),
+    ('from_recipient_to_signature', 'from_recipient_pubkey', 'to', 'new'),
+    ('issuer_from_signature', 'issuer_pubkey', 'from', 'new'),
+    ('issuer_to_signature', 'issuer_pubkey', 'to', 'new'),
+    ('to_recipient_prior_signature', 'to_recipient_pubkey', 'to', 'prior'),
+    ('to_recipient_signature', 'to_recipient_pubkey', 'to', 'new'),
+)
+# What no receipt proves, whatever it holds; each verification puts what is particular to its receipt before these.
+NOTE_RECEIPT_LIMITS = (
+    "A signature proves that a key signed a statement. That the key belongs to the participant named, and that the "
+    "handles are who you think, is the server's word: compare the keys with ones you trust (the directory, or the "
+    "payment_issuer key of terms you were offered).",
+    "The slice (its amount, that this holder holds it, what of it can move, its FIFO cover, releases and calls) is the "
+    "server's unsigned statement. An offline receipt cannot show that the units were not spent since, and cannot "
+    "prevent a double spend: read it again and check again when you are paid.",
+    "The note signature covers the pair's cumulative total when the deal's note was recorded, not this slice, this "
+    "deal, or what is still owed now.",
+    "Whoever passed this receipt to you could have changed or left out its unsigned parts: read it from the server "
+    "yourself.",
+)
+_MAX_SAFE = 2 ** 53 - 1
+
+
+def _match(pattern, v):
+    return isinstance(v, str) and re.fullmatch(pattern, v) is not None
+
+
+def _pubkey_text(v):
+    return _match(r'0[23][0-9a-f]{64}', v)
+
+
+def _safe_int(v):
+    """v as an int when it is a whole number JavaScript reads the same (|v| <= 2^53 - 1, never a bool), else None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if isinstance(v, float) and not v.is_integer():
+        return None
+    return int(v) if -_MAX_SAFE <= v <= _MAX_SAFE else None
+
+
+def _positive(v):
+    n = _safe_int(v)
+    return n if n is not None and n > 0 else None
+
+
+def _natural(v):
+    n = _safe_int(v)
+    return n if n is not None and n >= 0 else None
+
+
+def _signed_value(v, depth=0):
+    """v as signed terms hold it, or ValueError: ASCII keys, text without lone surrogates, safe whole numbers. Then both
+    clients write the same canonical JSON as the server."""
+    if depth > 16:
+        raise ValueError('too deeply nested')
+    if v is None or isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        v.encode('utf-8')                       # a lone surrogate raises
+        return v
+    if isinstance(v, (int, float)):
+        n = _safe_int(v)
+        if n is None:
+            raise ValueError('a number that is not a safe whole number')
+        return n
+    if isinstance(v, list):
+        return [_signed_value(x, depth + 1) for x in v]
+    if isinstance(v, dict) and all(isinstance(k, str) and k.isascii() for k in v):
+        return {k: _signed_value(x, depth + 1) for k, x in v.items()}
+    raise ValueError('a value signed terms do not hold')
+
+
+def _iso_ms(s):
+    """The ms since the epoch of an ISO 8601 UTC time ('2026-11-28T12:00:00.000Z'), or None."""
+    m = re.fullmatch(r'([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,3}))?Z', s) \
+        if isinstance(s, str) else None
+    if not m or int(m.group(1)) < 1970:
+        return None
+    try:
+        at = datetime.datetime(*(int(m.group(i)) for i in range(1, 7)), tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+    epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+    return (at - epoch) // datetime.timedelta(milliseconds=1) + int((m.group(7) or '0').ljust(3, '0'))
+
+
+class _Receipt:
+    """One verification: its checks (ok True, False: invalid, or None: the evidence is not there) and what they read."""
+
+    def __init__(self, vb, vc):
+        self.vb, self.vc = vb, vc
+        self.checks, self.errors, self.missing = [], [], []
+
+    def check(self, name, ok, detail):
+        self.checks.append({'check': name, 'ok': ok, 'detail': detail})
+        if ok is False:
+            self.errors.append(f'{name}: {detail}')
+        elif ok is None:
+            self.missing.append(name)
+        return ok is True
+
+    def valid_key(self, pk):
+        if not _pubkey_text(pk):
+            return False
+        try:
+            self.vb.validate_public_key(bytes.fromhex(pk))
+        except ValueError:
+            return False
+        return True
+
+    def signature(self, name, sig, message, pubkey, detail):
+        if sig is None:
+            return self.check(name, None, 'missing')
+        ok = False
+        if _match(r'0[23][0-9a-f]{128}', sig) and _pubkey_text(pubkey):
+            ok = self.vb.verify(bytes.fromhex(sig), message, bytes.fromhex(pubkey)) is True
+        return self.check(name, ok, detail)
+
+    def statement(self, name, sig, kind, terms_hash, pubkey, who):
+        return self.signature(name, sig, self.vc.statement(kind, terms_hash).encode('utf-8'), pubkey,
+                              f'valun-pilot/{kind}/1 over the terms hash, by {who}')
+
+    def person(self, receipt, name):
+        x = receipt.get(name)
+        if not (isinstance(x, dict) and _match(r'vp_[0-9a-f]{12}', x.get('id')) and self.valid_key(x.get('pubkey'))):
+            self.check(f'receipt.{name}', False, 'it must be {id: vp_ + 12 hex, handle, pubkey: a secp256k1 key}')
+            return None
+        handle = x.get('handle')
+        return {'id': x['id'], 'handle': handle if _match(r'[a-z][a-z0-9_-]{2,23}', handle) else None, 'pubkey': x['pubkey']}
+
+    def party(self, terms, role):
+        x = terms.get(role)
+        ok = isinstance(x, dict) and set(x) == {'id', 'pubkey'} and _match(r'vp_[0-9a-f]{12}', x['id']) and self.valid_key(x['pubkey'])
+        return x if ok else None
+
+    def signed_terms(self, obj, name):
+        """(terms, their recomputed hash) of {terms, terms_hash, ...}; the hash None unless it is the one named."""
+        try:
+            terms = _signed_value(obj.get('terms'))
+            if not isinstance(terms, dict):
+                raise ValueError('terms must be an object')
+            h = self.vc.terms_hash(terms)
+        except (ValueError, TypeError, self.vc.ValunError):
+            self.check(f'{name}.terms_hash', False, 'the terms are not a JSON object as Valun signs it')
+            return None, None
+        ok = self.check(f'{name}.terms_hash', obj.get('terms_hash') == h, 'SHA-256 of the canonical terms')
+        return terms, h if ok else None
+
+    def network_terms(self, terms, network):
+        """Whether terms name a tracker and the network's denomination (testnet: erg; the pilot network: a token)."""
+        d = terms.get('denomination')
+        known = d == 'erg' if network == self.vc.TESTNET else _match(r'token:[0-9a-f]{64}', d)
+        return _match(r'[0-9a-f]{64}', terms.get('tracker_nft_id')) and known
+
+    def agreement(self, agreement):
+        """The origin deal's agreement: its hash, both statements under the parties' keys, and that it is this slice's
+        deal. Returns {terms, payer, payee, amount} when its parties could be read."""
+        if agreement is None:
+            self.check('origin.agreement', None, 'not in this receipt (not disclosed)')
+            return None
+        if not isinstance(agreement, dict):
+            self.check('origin.agreement', False, 'it must be an object or null')
+            return None
+        terms, h = self.signed_terms(agreement, 'origin.agreement')
+        if terms is None:
+            return None
+        issuer, holder, sl = self.issuer, self.holder, self.slice
+        payer, payee = self.party(terms, 'payer'), self.party(terms, 'payee')
+        price = terms.get('price') if isinstance(terms.get('price'), dict) else {}
+        amount = _positive(price.get('amount'))
+        problems = []
+        if terms.get('protocol') != self.vc.PROTOCOL:
+            problems.append('the terms are not valun-deal/1')
+        if terms.get('network') != self.network:
+            problems.append('the terms name another network')
+        if terms.get('deal_id') != sl['origin_deal_id']:
+            problems.append('the terms are of another deal')
+        if not payer or not payee or payer['id'] == payee['id']:
+            problems.append('payer and payee must be two participants {id, pubkey}')
+        else:
+            if payer['id'] != issuer['id']:
+                problems.append("the deal's payer is not the receipt's issuer")
+            elif payer['pubkey'] != issuer['pubkey']:
+                problems.append("the issuer's key is not the one the agreement names (replaced before the note was issued, "
+                                'or another note): nothing signed links them')
+            if payee['id'] == holder['id'] and payee['pubkey'] != holder['pubkey']:
+                problems.append("the holder is the deal's payee under another key than the agreement names")
+        if amount is None or price.get('unit') != sl['unit']:
+            problems.append("the price is not a positive amount of the slice's unit")
+        elif sl['amount'] > amount:
+            problems.append("the slice is larger than the deal's price")
+        if not self.network_terms(terms, self.network):
+            problems.append("the tracker or denomination is not this network's")
+        parties = [x['id'] for x in (payer, payee) if x]
+        if terms.get('proposer') not in parties:
+            problems.append('the proposer is not a party')
+        self.check('origin.agreement.parties_and_units', not problems,
+                   '; '.join(problems) or "the issuer paid this deal, in the slice's unit, on this network")
+        if not payer or not payee:
+            return None
+        if h is not None and terms.get('proposer') in parties:
+            proposer, acceptor = (payer, payee) if terms['proposer'] == payer['id'] else (payee, payer)
+            self.statement('origin.agreement.proposer_signature', agreement.get('proposer_signature'), 'propose', h,
+                           proposer['pubkey'], proposer['id'])
+            self.statement('origin.agreement.acceptor_signature', agreement.get('acceptor_signature'), 'accept', h,
+                           acceptor['pubkey'], acceptor['id'])
+        return {'terms': terms, 'payer': payer, 'payee': payee, 'amount': amount}
+
+    def issuance(self, issuance, agreement):
+        """The issuer's Basis note for the deal, over the message rebuilt with the agreement's tracker and unit."""
+        if issuance is None:
+            self.check('origin.issuance', None, 'not in this receipt (not disclosed)')
+            return
+        if not isinstance(issuance, dict):
+            self.check('origin.issuance', False, 'it must be an object or null')
+            return
+        i, r = issuance.get('issuer_pubkey'), issuance.get('recipient_pubkey')
+        total, ts = _positive(issuance.get('total')), _natural(issuance.get('timestamp'))
+        if not (self.valid_key(i) and self.valid_key(r)) or total is None or ts is None:
+            self.check('origin.issuance.fields', False, 'two keys, a positive total and a timestamp')
+            return
+        problems = []
+        if i != self.issuer['pubkey']:
+            problems.append("the note is not under the issuer's key")
+        if agreement:
+            if i != agreement['payer']['pubkey'] or r != agreement['payee']['pubkey']:
+                problems.append("the note's keys are not the agreement's payer and payee")
+            if agreement['amount'] is not None and total < agreement['amount']:
+                problems.append("the pair's total is less than the deal's price")
+        self.check('origin.issuance.parties_and_units', not problems, '; '.join(problems) or "the note of the agreement's payer to its payee")
+        if not agreement:
+            self.check('origin.issuance.signature', None, 'the agreement that names its tracker and unit is missing')
+            return
+        terms = agreement['terms']
+        if not self.network_terms(terms, self.network):
+            self.check('origin.issuance.signature', False, 'no tracker and unit to rebuild the note message with')
+            return
+        message = self.vb.note_message(bytes.fromhex(i), bytes.fromhex(r), total, ts, bytes.fromhex(terms['tracker_nft_id']),
+                                       terms['denomination'])
+        self.signature('origin.issuance.signature', issuance.get('signature'), message, i,
+                       "the issuer's Basis note over (issuer, recipient, total, timestamp)")
+
+    def guarantee(self, backing, agreement):
+        """A portable valun-guarantee/2: that it backs this deal's note, its hash and both signatures. Returns its
+        signed window {due_at, expires_at} in ms when the terms could be read."""
+        sl, issuer = self.slice, self.issuer
+        covered = _positive(backing.get('covered_units'))
+        self.check('backing.covered_units', covered is not None and covered <= sl['amount'], 'a positive amount within the slice')
+        if any(backing.get(k) is None for k in ('terms', 'terms_hash', 'offer_signature', 'accept_signature')):
+            self.check('backing.guarantee', None, "the guarantee's signed terms are not in this receipt (not disclosed)")
+            return None
+        terms, h = self.signed_terms(backing, 'backing')
+        if terms is None:
+            return None
+        backer, guaranteed, creditor = (self.party(terms, k) for k in ('backer', 'issuer', 'creditor'))
+        cap = terms.get('cap') if isinstance(terms.get('cap'), dict) else {}
+        cap_amount = _positive(cap.get('amount'))
+        due, expires = _iso_ms(terms.get('due_at')), _iso_ms(terms.get('expires_at'))
+        problems = []
+        if terms.get('protocol') != 'valun-guarantee/2' or terms.get('scope') != 'current_holder_of_deal':
+            problems.append('not a portable valun-guarantee/2 (scope current_holder_of_deal)')
+        if terms.get('covers') != 'issuer_payment_for_deal' or terms.get('allocation') != 'fifo':
+            problems.append('it must cover issuer_payment_for_deal, allocated fifo')
+        if terms.get('origin_deal_id') != sl['origin_deal_id']:
+            problems.append('it guarantees another deal')
+        if terms.get('network') != self.network:
+            problems.append('it names another network')
+        if not (backer and guaranteed and creditor) or len({x['id'] for x in (backer, guaranteed, creditor)}) != 3:
+            problems.append('backer, issuer and creditor must be three participants {id, pubkey}')
+        else:
+            keys = [issuer['pubkey']] + ([agreement['payer']['pubkey']] if agreement else [])
+            if guaranteed['id'] != issuer['id'] or guaranteed['pubkey'] not in keys:
+                problems.append('it guarantees another issuer')
+            if agreement and creditor['id'] != agreement['payee']['id']:
+                problems.append("its creditor is not the deal's payee")
+        if cap_amount is None or cap.get('unit') != sl['unit']:
+            problems.append("the cap is not a positive amount of the slice's unit")
+        elif covered is not None and covered > min(sl['amount'], cap_amount):
+            problems.append('covered_units exceeds the slice or the cap')
+        if due is None or expires is None or not due < expires:
+            problems.append('due_at and expires_at must be ISO 8601 UTC times, due before expiry')
+        if agreement:
+            if any(terms.get(k) != agreement['terms'].get(k) for k in ('tracker_nft_id', 'denomination')):
+                problems.append("another tracker or unit than the deal's")
+        elif not self.network_terms(terms, self.network):
+            problems.append("the tracker or denomination is not this network's")
+        self.check('backing.parties_and_units', not problems, '; '.join(problems) or 'its scope, deal, issuer, cap and unit')
+        if h is not None and backer and creditor:
+            self.statement('backing.offer_signature', backing['offer_signature'], 'guarantee-offer', h, backer['pubkey'], backer['id'])
+            self.statement('backing.accept_signature', backing['accept_signature'], 'guarantee-accept', h, creditor['pubkey'], creditor['id'])
+        return None if due is None or expires is None else {'due_at': due, 'expires_at': expires}
+
+    def transfer(self, n, t, agreement):
+        """One supplied transfer: each slot against its signer over its rebuilt message. Proves those signatures only."""
+        name = f'transfer_chain[{n}]'
+        if not isinstance(t, dict):
+            self.check(name, False, 'it must be an object')
+            return
+        keys = [t.get(k) for k in ('issuer_pubkey', 'from_recipient_pubkey', 'to_recipient_pubkey')]
+        amount, ts = _positive(t.get('amount')), _natural(t.get('timestamp'))
+        x, y, px, py = (_natural(t.get(k)) for k in ('from_prior_total', 'to_prior_total', 'from_prior_timestamp', 'to_prior_timestamp'))
+        if not all(self.valid_key(k) for k in keys) or len(set(keys)) != 3 or None in (amount, ts, x, y, px, py):
+            self.check(f'{name}.fields', False, 'three keys, a positive amount, the timestamp and both prior states')
+            return
+        if keys[0] != self.issuer['pubkey'] or ts % 1000 != 999 or x < amount or px >= ts or py >= ts or y + amount > _MAX_SAFE:
+            self.check(f'{name}.fields', False, "not a well-formed transfer of this issuer's note")
+            return
+        if not agreement or not self.network_terms(agreement['terms'], self.network):
+            self.check(f'{name}.signatures', None, 'the agreement that names the tracker and unit is missing')
+            return
+        terms = agreement['terms']
+        if t.get('denomination') != terms['denomination']:
+            self.check(f'{name}.fields', False, "another unit than the deal's")
+            return
+        nft, denomination = bytes.fromhex(terms['tracker_nft_id']), terms['denomination']
+        issuer = bytes.fromhex(keys[0])
+        recipient = {'from': bytes.fromhex(keys[1]), 'to': bytes.fromhex(keys[2])}
+        before, after, before_ts = {'from': x, 'to': y}, {'from': x - amount, 'to': y + amount}, {'from': px, 'to': py}
+        for field, signer, edge, slot in TRANSFER_SIGNATURES:
+            if slot == 'prior':
+                message = self.vb.prior_ack_message(issuer, recipient[edge], before[edge], before_ts[edge], ts, nft, denomination)
+            else:
+                message = self.vb.note_message(issuer, recipient[edge], after[edge], ts, nft, denomination)
+            self.signature(f'{name}.{field}', t.get(field), message, t[signer], 'prior acknowledgment' if slot == 'prior' else 'note')
+
+    def server_claims(self, attestation, backing, window, agreement, now_ms):
+        """What only the server says, read strictly (no free text is passed on), and where it contradicts the receipt."""
+        sl, holder = self.slice, self.holder
+        movable, covered = _natural(attestation.get('movable_units')), _natural(attestation.get('covered_units'))
+        state, as_of = attestation.get('guarantee_state'), _iso_ms(attestation.get('as_of'))
+        journal_seq, tracker_state = _natural(attestation.get('journal_seq')), attestation.get('tracker_state')
+        known_state = state if isinstance(state, str) and state in GUARANTEE_STATES else None
+        problems = []
+        if as_of is None:
+            problems.append('as_of is not an ISO 8601 UTC time')
+        if journal_seq is None:
+            problems.append('journal_seq is not a whole number')
+        if movable is None or covered is None:
+            problems.append('movable_units and covered_units must be whole numbers')
+        if state is not None and known_state is None:
+            problems.append('guarantee_state is not a guarantee state')
+        self.check('server_attestation', not problems, '; '.join(problems) or 'an unsigned server statement')
+        portable = backing['type'] == 'portable_guarantee_v2'
+        claimed = _positive(backing.get('covered_units')) if portable else 0
+        contradictions = []
+        if movable is not None and movable > sl['amount']:
+            contradictions.append('more movable units than the slice holds')
+        if covered is not None and covered > sl['amount']:
+            contradictions.append('more covered units than the slice holds')
+        if covered is not None and claimed is not None and covered != claimed:
+            contradictions.append("the attested covered units are not the backing's")
+        if portable and state != 'active':
+            contradictions.append('portable cover under a guarantee the server does not call active')
+        if not portable and state is not None:
+            contradictions.append('a guarantee state without a portable guarantee')
+        if window and as_of is not None and as_of >= window['expires_at']:
+            contradictions.append('cover claimed as of a time after the signed expiry')
+        original = attestation.get('holder_is_original_creditor')
+        if agreement and isinstance(original, bool) and original != (holder['id'] == agreement['payee']['id']):
+            contradictions.append('holder_is_original_creditor contradicts the agreement')
+        self.check('server_claims.consistent', not contradictions, '; '.join(contradictions) or 'no contradiction within the receipt')
+        cover = None
+        if portable and window:
+            cover = 'expired' if now_ms >= window['expires_at'] else 'before_due' if now_ms < window['due_at'] else 'within_window'
+        age = None if as_of is None else (now_ms - as_of) // 1000
+        return {
+            'signed': False, 'issuer': self.issuer, 'holder': holder, 'slice': sl, 'backing_type': backing['type'],
+            'as_of': attestation['as_of'] if as_of is not None else None, 'age_seconds': age,
+            'stale': age is not None and age > NOTE_RECEIPT_STALE_MS // 1000, 'journal_seq': journal_seq,
+            'tracker_state': tracker_state if _match(r'(?:ergo-box|tracker-digest):[0-9a-f]{2,80}', tracker_state) else None,
+            'movable_units': movable, 'covered_units': covered, 'guarantee_state': known_state,
+            'cover_by_signed_dates': cover, 'contradictions': contradictions,
+        }
+
+    def run(self, receipt, now_ms):
+        """Every check; returns (server_claims or None, the limitations particular to this receipt)."""
+        if not isinstance(receipt, dict):
+            self.check('receipt', False, 'a receipt is a JSON object')
+            return None, []
+        if not self.check('receipt.protocol', receipt.get('protocol') == NOTE_RECEIPT_PROTOCOL, f'protocol {NOTE_RECEIPT_PROTOCOL}'):
+            return None, []
+        network = receipt.get('network')
+        if not self.check('receipt.network', isinstance(network, str) and network in self.vc.NETWORKS, 'a Valun network this client knows'):
+            return None, []
+        self.network = network
+        issuer, holder = self.person(receipt, 'issuer'), self.person(receipt, 'holder')
+        sl = receipt.get('slice') if isinstance(receipt.get('slice'), dict) else {}
+        amount, unit = _positive(sl.get('amount')), self.vc.NETWORKS[network]['unit']
+        ok = self.check('receipt.slice', amount is not None and _match(r'vd_[0-9a-f]{16}', sl.get('origin_deal_id'))
+                        and _match(r'vd_[0-9a-f]{16}|(?:seq|tin)_[0-9]{1,16}', sl.get('lot_id')) and sl.get('unit') == unit,
+                        f'a deal id, a lot id and a positive whole amount of {unit}')
+        if not (issuer and holder and ok):
+            return None, []
+        if not self.check('receipt.issuer_is_not_holder', issuer['id'] != holder['id'] and issuer['pubkey'] != holder['pubkey'],
+                          'nobody holds its own note'):
+            return None, []
+        self.issuer, self.holder = issuer, holder
+        self.slice = {'lot_id': sl['lot_id'], 'origin_deal_id': sl['origin_deal_id'], 'amount': amount, 'unit': unit}
+        origin, backing, attestation = receipt.get('origin'), receipt.get('backing'), receipt.get('server_attestation')
+        chain = receipt.get('transfer_chain', [])
+        if not self.check('receipt.shape', isinstance(origin, dict) and isinstance(backing, dict) and isinstance(attestation, dict)
+                          and isinstance(chain, list), 'origin, backing and server_attestation objects, transfer_chain a list'):
+            return None, []
+        kind = backing.get('type')
+        if not self.check('backing.type', isinstance(kind, str) and kind in NOTE_RECEIPT_BACKING, 'a known backing type'):
+            return None, []
+        if not self.check('transfer_chain.length', len(chain) <= NOTE_RECEIPT_MAX_TRANSFERS, f'at most {NOTE_RECEIPT_MAX_TRANSFERS} transfers'):
+            return None, []
+        agreement = self.agreement(origin.get('agreement'))
+        self.issuance(origin.get('issuance'), agreement)
+        window = self.guarantee(backing, agreement) if kind == 'portable_guarantee_v2' else None
+        for n, t in enumerate(chain):
+            self.transfer(n, t, agreement)
+        claims = self.server_claims(attestation, backing, window, agreement, now_ms)
+        limits = []
+        if claims['cover_by_signed_dates'] == 'expired':
+            limits.append("By your clock the guarantee's signed expires_at has passed: it takes no new call.")
+        if claims['cover_by_signed_dates'] == 'before_due':
+            limits.append('The guarantee can be called only from its signed due_at.')
+        if kind == 'portable_guarantee_v2':
+            limits.append("covered_units is the server's FIFO allocation, not signed by the backer; calls, releases and "
+                          "other holders' cover are not shown.")
+        if kind == 'creditor_bound_not_portable':
+            limits.append('Its backing stays with one creditor: it does not follow a transfer to you.')
+        if kind in ('ergo_reserve', 'sats_htlc_lock'):
+            limits.append('Reserve evidence has no verifier yet: it is unverified. Do not treat the note as funded.')
+        if agreement and holder['id'] != agreement['payee']['id'] and not chain:
+            limits.append("No signature in this receipt shows how the units reached this holder (it is not the deal's payee).")
+        if chain:
+            limits.append('Transfer signatures prove those signatures, not that the tracker applied the transfers, nor that '
+                          "they carried this deal's units (FIFO provenance is the server's record).")
+        if attestation.get('signed') is not None and attestation.get('signed') is not False:
+            limits.append("This version verifies no server signature: the server's statement counts as unsigned.")
+        if claims['stale']:
+            limits.append(f"The server's statement is {claims['age_seconds'] // 60} minutes old.")
+        if claims['age_seconds'] is not None and claims['age_seconds'] < -(NOTE_RECEIPT_STALE_MS // 1000):
+            limits.append("The server's statement is dated after your clock: one of the two clocks is wrong.")
+        return claims, limits
+
+
+def verify_note_receipt(receipt, now_ms=None):
+    """Check a valun-note-receipt/1 offline. Returns
+      {'valid', 'status', 'signature_checks', 'errors', 'server_claims', 'reserve_proof', 'limitations'}
+    status: 'verified' (every piece of evidence it claims is there and checks), 'incomplete' (some is not there: an absent
+    proof is unavailable, never valid) or 'invalid' (something is malformed, mismatched or does not verify). valid is
+    status == 'verified'. signature_checks: [{check, ok (True, False, or None: unavailable), detail}]. server_claims: what
+    only the server says (None when the receipt cannot be read). reserve_proof: 'unavailable' (none in the receipt) or
+    'unverified' (reserve or HTLC evidence: no verifier yet). now_ms: the time the signed dates are judged at (default:
+    this computer's clock). It reads no network and does not raise for a malformed receipt."""
+    from . import basis as vb
+    from . import client as vc
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    report, claims, limits = _Receipt(vb, vc), None, []
+    try:
+        claims, limits = report.run(receipt, now_ms)
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+        report.check('receipt', False, 'it cannot be read')
+    status = 'invalid' if report.errors else 'incomplete' if report.missing else 'verified'
+    backing = receipt.get('backing') if isinstance(receipt, dict) and isinstance(receipt.get('backing'), dict) else {}
+    return {
+        'valid': status == 'verified',
+        'status': status,
+        'signature_checks': report.checks,
+        'errors': report.errors,
+        'server_claims': claims,
+        'reserve_proof': 'unverified' if backing.get('type') in ('ergo_reserve', 'sats_htlc_lock') else 'unavailable',
+        'limitations': [*limits, *NOTE_RECEIPT_LIMITS],
+    }
