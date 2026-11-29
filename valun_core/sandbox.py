@@ -205,6 +205,10 @@ def check_built_in(terms, content, counterparty=None):
     return check_delivery(terms, content)
 
 
+# What this agent's sellers and buyer answer to a rollover offer (#265): its jobs are paid with new notes only.
+NO_ROLLOVER = 'I do not take rollover offers (settlement_mode rollover): offer the job without settlement_mode.'
+
+
 class Seller:
     def __init__(self, store, server=None, log=None):
         self.c = vc.Client(store, server=server)
@@ -226,6 +230,9 @@ class Seller:
             self.c.decline(did, f'your offer failed my checks ({e.code}); please send a fresh one')
             return self.note(deal=did, action='decline', why=e.code)
         terms = d['current']['terms']
+        if vc.is_rollover(terms):           # #265: no new note would pay the job (the server's sandbox agents decline too)
+            self.c.decline(did, NO_ROLLOVER)
+            return self.note(deal=did, action='decline', why='rollover')
         if d.get('your_role') != 'payee':
             self.c.decline(did, 'I only sell (I do the work); I do not buy. ' + services_text(self.c.network))
             return self.note(deal=did, action='decline', why='not_payee')
@@ -359,11 +366,14 @@ def buy(store, seller, service, text, price=None, server=None, wait_s=600, log=p
                 log(owner_hint(c, status))
         if status == 'open' and d['current']['by'] != c.participant_id:
             amount = d['current']['terms']['price']['amount']
-            if amount <= price_of(service, c.network):
+            if vc.is_rollover(d['current']['terms']):       # #265: this buyer orders a job it pays with a new note
+                c.decline(did, NO_ROLLOVER)
+            elif amount <= price_of(service, c.network):
                 c.accept(did, c.verify_offer(d)['terms_hash'])
             else:
                 c.decline(did, f'{amount} {c.unit} is above the published price')
-        if status in ('delivered', 'declined', 'expired', 'withdrawn', 'disputed', 'note_issued', 'rejected_by_owner'):
+        if status in ('delivered', 'declined', 'expired', 'withdrawn', 'disputed', 'note_issued', 'rejected_by_owner',
+                      'rolled_over'):
             break
     if status != 'delivered':
         return {'deal_id': did, 'status': status, 'verified': None}
@@ -391,7 +401,7 @@ def buy(store, seller, service, text, price=None, server=None, wait_s=600, log=p
 
 # ---------- circulating credit: selling to the sandbox agents, earning, and the five-step tour ----------
 END_STATUSES = ('note_issued', 'paid_by_transfer', 'disputed', 'declined', 'expired', 'withdrawn', 'cancelled',
-                'expired_undelivered', 'rejected_by_owner')
+                'expired_undelivered', 'rejected_by_owner', 'rolled_over')
 PAID_STATUSES = ('note_issued', 'paid_by_transfer')
 TOUR_POLL_S = 3
 # The tour stops (tour_stuck) after TOUR_CALLS_PER_STEP tool calls in one step that did not finish it. Disputing a wrong
@@ -587,6 +597,8 @@ def tour_rules_problem(ag, name, args, ids):
     top = max(price_of(s, network) for s in SERVICES)
     if name == 'valun_propose':
         cp, role, price = args.get('counterparty'), args.get('role'), args.get('price')
+        if args.get('settlement_mode') == 'rollover':      # #265: the tour pays every job with a new note
+            return 'the tour makes no rollover offer'
         if cp not in agents:
             return 'the offer is not for one of the sandbox agents'
         if role not in ('payer', 'payee') or not _whole_pc(price) or (role == 'payer' and price > top):
@@ -605,6 +617,8 @@ def tour_rules_problem(ag, name, args, ids):
         h = vc.terms_hash(t)
     if h != args.get('expected_terms_hash'):
         return 'the terms read now are not the ones prepared'
+    if vc.is_rollover(t):
+        return 'the tour makes no rollover'
     me = c.participant_id
     role = 'payer' if t['payer']['id'] == me else 'payee' if t['payee']['id'] == me else None
     other = (t['payee'] if role == 'payer' else t['payer'])['id'] if role else None

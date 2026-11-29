@@ -347,6 +347,140 @@ def check_offer_hours(offer_hours, deliver_hours):
                                            f'refuses. Pass offer_valid_hours of at most {deliver_hours}; nothing was signed'))
 
 
+# Settlement modes of a deal's terms (fix inbox #265, M-109; the server's lib/pilot/rollover.mjs). Terms without
+# settlement_mode are 'additional': completing the deal issues a new note on top of what the payer already owes.
+# 'rollover' with supersedes_deal_id replaces an earlier deal's terms for its price: no note is issued, the earlier note
+# stays the one record of the debt, and nothing is paid or settled. 'discharge' is not available on any server.
+SETTLEMENT_MODES = ('additional', 'rollover', 'discharge')
+_NO_ROLLOVER_TARGET = ('a rollover names the earlier deal it replaces: give supersedes_deal_id (vd_ + 16 hex); nothing was '
+                       'signed')
+
+
+def _discharge_refusal():
+    return ValunError('settlement_mode_unavailable', (
+        'settlement_mode "discharge" is not available: the tracker has no operation by which a holder alone lowers what it '
+        'is owed, so nothing was signed. It is never treated as "additional"'), 409, {'settlement_mode': 'discharge'})
+
+
+def _intent_conflict(message, mode, target=None):
+    return ValunError('settlement_intent_conflict', f'{message}; nothing was signed', 409,
+                      {'settlement_mode': mode, **({'supersedes_deal_id': target} if target else {})})
+
+
+def rollover_takes_no_note(target):
+    """A note (or a note passed on) asked for terms that roll over deal `target`: refused before anything is signed."""
+    return ValunError('rollover_takes_no_note', (
+        f'the agreed terms roll over deal {target} (settlement_mode rollover): no note is issued or passed on for them. '
+        "Accept the delivery without pay_with (valun_review_delivery decision='accept'); nothing was signed"), 409,
+        {'settlement_mode': 'rollover', 'supersedes_deal_id': target})
+
+
+def check_settlement_mode(settlement_mode):
+    """A settlement_mode argument: None (not given), 'additional' or 'rollover'. 'discharge' is refused
+    (settlement_mode_unavailable), anything else bad_arguments."""
+    if settlement_mode is None:
+        return
+    if settlement_mode not in SETTLEMENT_MODES:
+        raise ValunError('bad_arguments', ("settlement_mode must be 'additional', 'rollover' or 'discharge' (not available); "
+                                           'nothing was signed'))
+    if settlement_mode == 'discharge':
+        raise _discharge_refusal()
+
+
+def check_offer_settlement(settlement_mode, supersedes_deal_id=None, pay_with=None, consideration=None,
+                           require_target=True):
+    """What a new offer or counter-offer says about settlement, refused before anything is read or signed: discharge
+    (settlement_mode_unavailable); supersedes_deal_id without settlement_mode 'rollover', and a rollover with pay_with or
+    consideration (settlement_intent_conflict: a rollover posts and passes no note); a supersedes_deal_id that is not a
+    deal id, and, with require_target, a rollover without one (bad_arguments)."""
+    check_settlement_mode(settlement_mode)
+    if supersedes_deal_id is not None and settlement_mode != 'rollover':
+        raise _intent_conflict('supersedes_deal_id says these terms replace an earlier deal: set settlement_mode '
+                               "'rollover', or leave supersedes_deal_id out", settlement_mode or 'additional')
+    if settlement_mode != 'rollover':
+        return
+    if pay_with is not None or consideration is not None:
+        raise _intent_conflict('a rollover posts and passes no note, so it names no payment issuer: leave pay_with and '
+                               'consideration out', 'rollover')
+    if supersedes_deal_id is None:
+        if require_target:
+            raise ValunError('bad_arguments', _NO_ROLLOVER_TARGET)
+    elif not (isinstance(supersedes_deal_id, str) and _DEAL_ID_RE.fullmatch(supersedes_deal_id)):
+        raise ValunError('bad_arguments', ('supersedes_deal_id is the deal id (vd_ + 16 hex) of the earlier deal the rollover '
+                                           'replaces; nothing was signed'))
+
+
+def is_rollover(terms):
+    """Do these terms say settlement_mode 'rollover'? For views; nothing is signed on this alone (settlement_of)."""
+    return isinstance(terms, dict) and terms.get('settlement_mode') == 'rollover'
+
+
+def settlement_of(terms):
+    """(settlement_mode, supersedes_deal_id) as a deal's terms say it: ('additional', None) for terms without
+    settlement_mode (or saying "additional"), ('rollover', 'vd_...') for a rollover. Terms that say anything else, a
+    rollover that names no earlier deal or a payment issuer, or supersedes_deal_id without a rollover are refused
+    (bad_terms; settlement_mode_unavailable for discharge): nothing is signed for terms this client cannot read."""
+    def bad(why):
+        return ValunError('bad_terms', f'{why}; refusing to sign')
+    if not isinstance(terms, dict):
+        raise bad('the terms are not an object')
+    if 'settlement_mode' not in terms or terms['settlement_mode'] == 'additional':
+        if 'supersedes_deal_id' in terms:
+            raise bad('the terms name supersedes_deal_id without settlement_mode "rollover"')
+        return 'additional', None
+    mode = terms['settlement_mode']
+    if mode == 'discharge':
+        raise _discharge_refusal()
+    if mode != 'rollover':
+        raise bad('the terms name a settlement_mode this client does not know')
+    target = terms.get('supersedes_deal_id')
+    if not (isinstance(target, str) and _DEAL_ID_RE.fullmatch(target)) or target == terms.get('deal_id'):
+        raise bad('the terms are a rollover that names no earlier deal in supersedes_deal_id')
+    price = terms.get('price')
+    if 'payment_issuer' in terms or (isinstance(price, dict) and 'consideration' in price):
+        raise bad('the terms are a rollover that names a payment issuer, which a rollover cannot have')
+    return 'rollover', target
+
+
+def counter_settlement(their_terms, settlement_mode=None, supersedes_deal_id=None, pay_with=None, consideration=None):
+    """(settlement_mode, supersedes_deal_id) a counter-offer to `their_terms` says: the arguments, and what they leave
+    out from theirs. So a counter to a rollover stays a rollover (never silently new debt) unless it says
+    settlement_mode 'additional', and one that keeps their rollover names no payment issuer
+    (settlement_intent_conflict)."""
+    check_offer_settlement(settlement_mode, supersedes_deal_id, pay_with, consideration, require_target=False)
+    theirs, their_target = settlement_of(their_terms)
+    if (settlement_mode or theirs) != 'rollover':
+        return 'additional', None
+    if pay_with is not None or consideration is not None:
+        raise _intent_conflict('their offer is a rollover, which a counter keeps: it names no payment issuer. Leave pay_with '
+                               "and consideration out, or say settlement_mode 'additional' (a new note: new debt)",
+                               'rollover', their_target)
+    target = supersedes_deal_id or their_target
+    if target is None:
+        raise ValunError('bad_arguments', _NO_ROLLOVER_TARGET)
+    return 'rollover', target
+
+
+def check_acceptance_intent(terms, settlement_mode=None, as_payee=False, supersedes_deal_id=None):
+    """Before an acceptance is signed (the server's assertSettlementIntent): a settlement_mode (or supersedes_deal_id)
+    the caller states must be the terms', and a rollover's payee must state 'rollover', because it is paid with no new
+    note, so no one agrees to work for no note by mistake (settlement_intent_conflict). Returns (mode, target) of the
+    terms. The message for an omitted intent says what to pass (within the 300 characters an approval adapter keeps)."""
+    check_settlement_mode(settlement_mode)
+    mode, target = settlement_of(terms)
+    if settlement_mode is not None and settlement_mode != mode:
+        raise _intent_conflict(f'your acceptance says settlement_mode "{settlement_mode}", but these terms are "{mode}"',
+                               mode, target)
+    if supersedes_deal_id is not None and supersedes_deal_id != target:
+        roll = f'roll over deal {target}' if target else 'roll over no deal'
+        raise _intent_conflict(f'your acceptance names another supersedes_deal_id than these terms, which {roll}', mode, target)
+    if as_payee and mode == 'rollover' and settlement_mode != 'rollover':
+        raise _intent_conflict(f"these terms are a rollover of deal {target}: you get NO new note for this work ({target}'s "
+                               "note stays what you are owed). To accept, use settlement_mode='rollover' (valun_respond "
+                               "action='accept'), else decline or counter", mode, target)
+    return mode, target
+
+
 def _records_in(state, create=True):
     """state['records'] (created when absent, unless create is False: then {}); a value that is not a record refuses
     everything (R9: records_unreadable)."""
@@ -1173,6 +1307,64 @@ def _refusal_error(r):
     if s.get('needs_read_back'):
         extra['needs_read_back'] = list(s['needs_read_back'])
     return ValunError(r['code'], s.get('reason') or f"refused ({r['code']}); nothing was signed", extra=extra)
+
+
+# Fix inbox #201: two payments from one held note at the same time. The server gives both transfer templates the same
+# timestamp (the latest one ending in 999 ms), so the second meets the write-ahead guard's timestamp_reused (R4,
+# novation.py). That reads like a clock or replay fault; what it means is that another payment from the note is being
+# signed and this one signed nothing. pay_by_transfer() and prepare() answer edge_busy, as the server does when the
+# first payment reached it before the second asked.
+NOTE_BUSY_RETRY_S = 5
+NOTE_BUSY_TEXT = ('another payment from this note is being signed right now; nothing was signed for this deal; try again in '
+                  'a moment')
+NOTE_BUSY_OWN_TEXT = ', or pay with your own note'        # left out when the terms name the payment issuer
+NOTE_BUSY_AGAIN_TEXT = ('another payment from this note is being signed right now, so your Valun client did not sign this '
+                        'payment again; try the same payment again in a moment')
+# A handle or id as an error message names it (anything else the server sent is left out).
+_PLAIN_NAME_RE = re.compile(r'[A-Za-z0-9_.-]{1,64}')
+
+
+def note_busy_error(state, deal_id, named=False):
+    """edge_busy, in place of the write-ahead guard's timestamp_reused for a payment of deal `deal_id` from a held note
+    (fix inbox #201). `state`: the profile's records. `named`: the agreed terms name the payment issuer, so no note of my
+    own pays the deal. When the records hold an earlier attempt to pay this deal that may still count (this call's first
+    post, refused as transfer_stale, is one), it does not say that nothing was signed for the deal, nor offer another
+    way to pay it."""
+    att = state.get('transfer_attempts') if isinstance(state, dict) else None
+    lst = att.get(deal_id) if isinstance(att, dict) else None
+    if any(isinstance(a, dict) and a.get('outcome') != 'not_applied' for a in (lst if isinstance(lst, list) else [])):
+        words = NOTE_BUSY_AGAIN_TEXT
+    else:
+        words = NOTE_BUSY_TEXT + ('' if named else NOTE_BUSY_OWN_TEXT)
+    return ValunError('edge_busy', words, extra={'retry_after_seconds': NOTE_BUSY_RETRY_S})
+
+
+def no_note_error(c, pay_with, listed, payee_id, named_id=None):
+    """Fix inbox #201: the refusal when a deal's payment options list no note of mine that `pay_with` names (`listed`:
+    their issuers {id, handle}). insufficient_claim, as when I hold less than the price, when `pay_with` names another
+    participant of the directory, neither me (client `c`) nor the payee: the note I held is spent, or I held none. None
+    otherwise, for the caller's unknown_issuer: nobody is called that, a listed issuer has the name, the directory cannot
+    be read, or the agreed terms name another payment issuer (`named_id`), whose note alone pays the deal."""
+    want = pay_with.strip().lower()
+    listed_ids = {x.get('id') for x in listed if isinstance(x.get('id'), str)}
+    names = {v.lower() for x in listed for v in (x.get('id'), x.get('handle')) if isinstance(v, str)}
+    if want in names:
+        return None
+    try:
+        people = c.directory()
+    except ValunError:
+        return None
+    people = [p for p in (people if isinstance(people, list) else []) if isinstance(p, dict) and isinstance(p.get('id'), str)]
+    p = next((p for p in people if p['id'] == want), None) or next((p for p in people if p.get('handle') == want), None)
+    if p is None or p['id'] in (c.participant_id, payee_id) or p['id'] in listed_ids or named_id not in (None, p['id']):
+        return None
+    who = next((v for v in (p.get('handle'), p['id']) if isinstance(v, str) and _PLAIN_NAME_RE.fullmatch(v)), 'that issuer')
+    advice = (f"The agreed terms name {who} as the payment issuer, so only {who}'s note pays this deal: you need one first "
+              '(valun_status notes_you_can_spend), or ask your owner.' if named_id == p['id'] else
+              'Pay with your own note (leave pay_with out), or with a note valun_deal how_you_can_pay lists.')
+    return ValunError('insufficient_claim', f'you hold no spendable notes of {who}; nothing was signed', extra={
+        'what_this_means': (f'The payment options for this deal list no note of yours from {who}: the one you held is spent, '
+                            f'or you held none. Nothing was signed. {advice}')})
 
 
 def _paid_route(p):
@@ -2688,6 +2880,7 @@ class Client:
             if not (isinstance(cons, int) and not isinstance(cons, bool) and _nat(price_obj.get('amount'))
                     and 1 <= cons <= price_obj['amount'] <= nv.MAX_SAFE_INTEGER):
                 raise ValunError('bad_terms', 'the terms name an invalid price.consideration; refusing to sign')
+        settlement_of(t)                    # #265: a rollover or nothing this client cannot read
         if not vb.verify(bytes.fromhex(cur['signature']), statement('propose', h).encode('utf-8'), bytes.fromhex(proposer_key)):
             raise ValunError('bad_signature', "the proposer's signature does not verify")
         if datetime.fromisoformat(t['offer_expires_at'].replace('Z', '+00:00')) < datetime.now(timezone.utc):
@@ -2709,7 +2902,7 @@ class Client:
 
     def build_terms(self, counterparty_id, role, title, description, deliverable, price, deliver_by_hours=48,
                     offer_ttl_hours=24, deal_id=None, version=1, prior=None, prior_expires_at=None, payment_issuer=None,
-                    consideration=None):
+                    consideration=None, settlement_mode=None, supersedes_deal_id=None):
         """valun-deal/1 terms for a new proposal (or, with deal_id, version and prior, a counter-offer); signs nothing.
         The price is a whole number of this network's unit, at least 1 (bad_price; never truncated). Delivery is due
         deliver_by_hours from now; the offer stays open offer_ttl_hours, or, with offer_ttl_hours None,
@@ -2720,10 +2913,17 @@ class Client:
         fix inbox #192/#196): the terms name that participant, under its current registered key, as the issuer whose note
         the payer will pass to the payee (payment_issuer {id, pubkey}); neither party may be it (bad_arguments).
         consideration (whole units, 1..price; fix inbox #250): optional value the terms give the work when paid below face
-        with payment_issuer's note; price.amount stays the face that moves and that the issuer owes in full."""
+        with payment_issuer's note; price.amount stays the face that moves and that the issuer owes in full.
+        settlement_mode 'rollover' with supersedes_deal_id (fix inbox #265): both are signed into the terms, which replace
+        that earlier deal's without a new note (no payment_issuer; check_offer_settlement). 'additional' (or None) signs
+        neither field, so those terms are byte for byte what servers and clients from before 0.7.9 read."""
         if role not in ('payer', 'payee'):
             raise ValunError('bad_role', 'role must be payer (you pay with your credit) or payee (you do the work)')
         amount = _price_amount(price, self.unit)
+        check_offer_settlement(settlement_mode, supersedes_deal_id, payment_issuer, consideration)
+        if deal_id is not None and supersedes_deal_id == deal_id:
+            raise ValunError('bad_arguments', 'a rollover cannot replace its own deal: supersedes_deal_id is an earlier one; '
+                                              'nothing was signed')
         cons = None
         if consideration is not None:
             if not (isinstance(consideration, int) and not isinstance(consideration, bool) and 1 <= consideration <= nv.MAX_SAFE_INTEGER):
@@ -2764,6 +2964,8 @@ class Client:
              'service': {'title': title, 'description': description, 'deliverable': deliverable},
              'price': price_field, 'consideration': 'credit_note_on_delivery_accepted',
              'deliver_by': _iso(deliver_by), 'offer_expires_at': expires}
+        if settlement_mode == 'rollover':
+            t['settlement_mode'], t['supersedes_deal_id'] = 'rollover', supersedes_deal_id
         if payment_issuer is not None:
             if not isinstance(payment_issuer, str) or not payment_issuer:
                 raise ValunError('bad_arguments', 'the payment issuer is a participant id; nothing was signed')
@@ -2781,16 +2983,20 @@ class Client:
         return t
 
     def propose(self, counterparty_id, role, title, description, deliverable, price, deliver_by_hours=48, offer_ttl_hours=24,
-                pay_with=None, consideration=None):
+                pay_with=None, consideration=None, settlement_mode=None, supersedes_deal_id=None):
         """Sign and send a new offer. pay_with (a participant id; None or 'own_note': none) names the payment issuer in the
-        terms (build_terms payment_issuer); consideration (1..price) prices the work below face when paid with that note."""
+        terms (build_terms payment_issuer); consideration (1..price) prices the work below face when paid with that note.
+        settlement_mode 'rollover' with supersedes_deal_id (#265) offers terms that replace that deal's without a new note."""
+        check_offer_settlement(settlement_mode, supersedes_deal_id, pay_with, consideration)
         t = self.build_terms(counterparty_id, role, title, description, deliverable, price, deliver_by_hours, offer_ttl_hours,
-                             payment_issuer=None if pay_with in (None, 'own_note') else pay_with, consideration=consideration)
+                             payment_issuer=None if pay_with in (None, 'own_note') else pay_with, consideration=consideration,
+                             settlement_mode=settlement_mode, supersedes_deal_id=supersedes_deal_id)
         h = terms_hash(t)
         return self.request('POST', '/pilot/v1/deals', {'terms': t, 'terms_hash': h, 'signature': self._sign(statement('propose', h))})
 
     def counter(self, deal_id, price=None, title=None, description=None, deliverable=None, deliver_by_hours=None, offer_ttl_hours=None,
-                expected_terms_hash=None, pay_with=None, consideration=None, _before_sign=None):
+                expected_terms_hash=None, pay_with=None, consideration=None, _before_sign=None, settlement_mode=None,
+                supersedes_deal_id=None):
         """Sign a counter-offer: the given changes, the rest copied from the current offer. With expected_terms_hash
         (the hash of the offer the owner or agent inspected), refuses (stale_terms) if the current offer is another.
         The new version follows the version inside the verified (hashed) terms, not the server's view of the deal.
@@ -2799,16 +3005,20 @@ class Client:
         COUNTER_OFFER_HOURS, but never past its own delivery deadline nor past the end of the offer it answers, so a
         price-only counter to an offer due within a day is valid terms too. pay_with: None keeps the payment issuer of the
         current offer (none when it names none), 'own_note' names none, and a participant id names that participant
-        (build_terms payment_issuer)."""
+        (build_terms payment_issuer). settlement_mode and supersedes_deal_id (#265): left out, they keep the current
+        offer's (counter_settlement), so a counter to a rollover stays one unless it says 'additional'."""
+        check_offer_settlement(settlement_mode, supersedes_deal_id, pay_with, consideration, require_target=False)
         d = self.deal(deal_id)
         chk = self.verify_offer(d)
         if expected_terms_hash and expected_terms_hash != chk['terms_hash']:
             raise ValunError('stale_terms', 'the offer changed since you inspected it; inspect it again before countering')
         t0 = chk['terms']
+        mode, target = counter_settlement(t0, settlement_mode, supersedes_deal_id, pay_with, consideration)
         role = 'payer' if t0['payer']['id'] == self.participant_id else 'payee'
         other = t0['payee']['id'] if role == 'payer' else t0['payer']['id']
         due_h = deliver_by_hours if deliver_by_hours is not None else max(1, int((datetime.fromisoformat(t0['deliver_by'].replace('Z', '+00:00')) - datetime.now(timezone.utc)).total_seconds() // 3600))
-        issuer = (t0['payment_issuer']['id'] if isinstance(t0.get('payment_issuer'), dict) else None) if pay_with is None \
+        issuer = None if mode == 'rollover' else \
+            (t0['payment_issuer']['id'] if isinstance(t0.get('payment_issuer'), dict) else None) if pay_with is None \
             else None if pay_with == 'own_note' else pay_with
         eff_price = price if price is not None else t0['price']['amount']
         eff_cons = consideration if consideration is not None else (
@@ -2818,19 +3028,28 @@ class Client:
         t = self.build_terms(other, role, title or t0['service']['title'], description or t0['service']['description'],
                              deliverable or t0['service']['deliverable'], eff_price,
                              due_h, offer_ttl_hours, deal_id=deal_id, version=t0['version'] + 1, prior=chk['terms_hash'],
-                             prior_expires_at=t0['offer_expires_at'], payment_issuer=issuer, consideration=eff_cons)
+                             prior_expires_at=t0['offer_expires_at'], payment_issuer=issuer, consideration=eff_cons,
+                             settlement_mode='rollover' if mode == 'rollover' else None, supersedes_deal_id=target)
         h = terms_hash(t)
         return self.request('POST', f'/pilot/v1/deals/{deal_id}/counter', {'terms': t, 'terms_hash': h, 'signature': self._sign(statement('propose', h))})
 
-    def accept(self, deal_id, expected_terms_hash=None, _before_sign=None):
+    def accept(self, deal_id, expected_terms_hash=None, _before_sign=None, settlement_mode=None):
+        """Accept the current offer, after verify_offer(). settlement_mode (#265): what you mean the terms to do. It must
+        be the terms' mode, and the payee of a rollover must pass 'rollover', because it is paid with no new note
+        (settlement_intent_conflict before anything is signed). A given one is sent with the acceptance."""
+        check_settlement_mode(settlement_mode)
         d = self.deal(deal_id)
         chk = self.verify_offer(d)
         if expected_terms_hash and expected_terms_hash != chk['terms_hash']:
             raise ValunError('stale_terms', 'the offer changed since you inspected it; inspect it again before accepting')
+        check_acceptance_intent(chk['terms'], settlement_mode, chk['terms']['payee']['id'] == self.participant_id)
         if _before_sign is not None:
             _before_sign(d, chk)
         h = chk['terms_hash']
-        return self.request('POST', f'/pilot/v1/deals/{deal_id}/accept', {'terms_hash': h, 'signature': self._sign(statement('accept', h))})
+        body = {'terms_hash': h, 'signature': self._sign(statement('accept', h))}
+        if settlement_mode is not None:
+            body['settlement_mode'] = settlement_mode
+        return self.request('POST', f'/pilot/v1/deals/{deal_id}/accept', body)
 
     def decline(self, deal_id, reason=''):
         d = self.deal(deal_id)
@@ -2851,8 +3070,12 @@ class Client:
         return self.request('POST', f'/pilot/v1/deals/{deal_id}/deliver', {'terms_hash': h, 'content': content, 'title': title, 'sha256': dh,
                                                                             'signature': self._sign(statement('deliver', h, dh))})
 
-    def complete(self, deal_id, expected_deliverable_sha256=None, expected_terms_hash=None):
+    def complete(self, deal_id, expected_deliverable_sha256=None, expected_terms_hash=None, expect_note=False):
         """Accept the delivery and pay with this agent's own credit note, after checking the template independently.
+
+        Agreed terms that are a rollover (#265) are completed with no note at all (_complete_rollover): no template is
+        asked for and nothing but the completion is signed. With expect_note (the caller asked to pay with its own note,
+        valun_review_delivery pay_with='own_note') they are refused instead (rollover_takes_no_note).
 
         Checked before anything is signed (_accepted_delivery): the content matches its hash (and the one the caller
         reviewed); the agreement's hash (and the one the caller reviewed) and both signatures; then the payee's signature
@@ -2888,6 +3111,11 @@ class Client:
         d = self.deal(deal_id)
         self.learn_owner_decisions(deal_id, d)
         terms, h, dh = self._accepted_delivery(d, deal_id, expected_deliverable_sha256, expected_terms_hash)
+        mode, target = settlement_of(terms)
+        if mode == 'rollover':
+            if expect_note:
+                raise rollover_takes_no_note(target)
+            return self._complete_rollover(deal_id, d, terms, h, dh)
         named = terms.get('payment_issuer')
         if isinstance(named, dict):             # fix inbox #192/#196: these terms are paid only with that issuer's note
             raise ValunError('terms_name_payment_issuer', (
@@ -2956,6 +3184,18 @@ class Client:
         body = {'terms_hash': h, 'deliverable_sha256': dh, 'signature': self._sign(statement('complete', h, dh)),
                 'credit_note': dict(note)}
         return self._send_note(deal_id, pair, body, note)
+
+    def _complete_rollover(self, deal_id, d, terms, h, dh):
+        """complete() of agreed terms that are a rollover (#265): no note is asked for, built or signed. The payee's
+        signature on the delivery is checked as for a note; then only the completion statement is signed and posted
+        ({terms_hash, deliverable_sha256, signature}, no credit_note). The server sends nothing to the tracker, marks the
+        earlier deal superseded and ends this one rolled_over. Returns the deal view."""
+        if terms['payer']['id'] != self.participant_id:
+            raise ValunError('not_payer', 'only the payer accepts a delivery; nothing was signed')
+        payee = self._registered_key(terms['payee']['id'])
+        self.check_delivery_signature(d['delivery'], h, terms['payee']['pubkey'], payee)
+        return self.request('POST', f'/pilot/v1/deals/{deal_id}/complete', {
+            'terms_hash': h, 'deliverable_sha256': dh, 'signature': self._sign(statement('complete', h, dh))})
 
     def _complete_bound(self, deal_id, d, terms, h, dh, features):
         """complete() with a server that lists bound_notes/1: a bound note (see complete())."""
@@ -3290,6 +3530,9 @@ class Client:
         d = self.deal(deal_id)
         self.learn_owner_decisions(deal_id, d)  # a payment held for the owner that ended unreleased is not applied
         terms, h, dh = self._accepted_delivery(d, deal_id, expected_deliverable_sha256)
+        mode, target = settlement_of(terms)
+        if mode == 'rollover':                  # #265: a rollover passes on no note either
+            raise rollover_takes_no_note(target)
         named = terms.get('payment_issuer')
         if isinstance(named, dict) and self._names_payer(issuer, terms['payer']['id'], check_directory=True):
             raise ValunError('terms_name_payment_issuer', (
@@ -3300,7 +3543,8 @@ class Client:
         self.check_delivery_signature(d['delivery'], h, terms['payee']['pubkey'], payee)
         features = self._circulation()
         self._contract()
-        issuer_id = self._resolve_issuer(deal_id, issuer)
+        issuer_id = self._resolve_issuer(deal_id, issuer, terms['payee']['id'],
+                                         named.get('id') if isinstance(named, dict) else None)
         if isinstance(named, dict) and named.get('id') != issuer_id:      # fix inbox #192/#196
             raise ValunError('payment_issuer_mismatch', (
                 f"the agreed terms name {named.get('id')} as the payment issuer: this deal is paid only with that issuer's "
@@ -3312,8 +3556,13 @@ class Client:
         tpl = self.transfer_template(deal_id, issuer_id)
         approved = expected_quote_digest
         for retry in (False, True):
-            r, body = self._transfer_signed(tpl, issuer_id, issuer_pk, payee, deal, features, mandate, approved,
-                                            expected_claim_total)
+            try:
+                r, body = self._transfer_signed(tpl, issuer_id, issuer_pk, payee, deal, features, mandate, approved,
+                                                expected_claim_total)
+            except ValunError as e:
+                if e.code != 'timestamp_reused':
+                    raise
+                raise note_busy_error(self.state, deal_id, isinstance(named, dict)) from None    # fix inbox #201
             a = r['write_ahead']['attempt']
 
             def forget(state, a=a):
@@ -3536,9 +3785,10 @@ class Client:
                 pass
         return False
 
-    def _resolve_issuer(self, deal_id, issuer):
+    def _resolve_issuer(self, deal_id, issuer, payee_id=None, named_id=None):
         """The participant id of the issuer `issuer` names among the notes the deal's payment options list: an exact
-        participant id first; a handle only when no id matches, and only when exactly one listed issuer has it."""
+        participant id first; a handle only when no id matches, and only when exactly one listed issuer has it.
+        Otherwise insufficient_claim when it names another participant (no_note_error), else unknown_issuer."""
         if not isinstance(issuer, str) or not issuer:
             raise ValunError('unknown_issuer', 'name the issuer of the note to pay with, by participant id or handle')
         opts = self.payment_options(deal_id)
@@ -3551,6 +3801,9 @@ class Client:
         named = [x for x in issuers if x.get('handle') == issuer]
         if len(named) == 1:
             return named[0]['id']
+        none = no_note_error(self, issuer, issuers, payee_id, named_id) if isinstance(held, list) else None
+        if none is not None:
+            raise none
         raise ValunError('unknown_issuer', f'the payment options for this deal list no note of yours from {issuer[:64]!r}; '
                                            'nothing was signed')
 

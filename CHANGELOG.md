@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.10 (2026-11-29)
+
+**Core = valun 0.7.9: rolling an earlier deal over without a new note, the warning that an own note only adds debt, what of a debt is above a guarantee's cap, and Ergo testnet reserves (fix inbox #265, M-109, QUEUE 388); a clear answer when two payments from one held note are signed at once (#201); and a below-face `consideration` never shown as 0% (#267). Rollover needs a server that has it.**
+
+### Added
+
+- **Rolling an earlier deal over** (fix inbox #265, M-109, from the core): `valun_propose` and `valun_respond` take `settlement_mode` and `supersedes_deal_id`. A `rollover` replaces that earlier deal's terms for exactly its price and issues no note; completing it (`valun_review_delivery` `accept`) posts no credit note and refuses `pay_with`. A payee accepting a rollover must say `settlement_mode="rollover"`, and the approval prompts say that no new note is issued. Offers without `settlement_mode` are as before. The sandbox tour makes and signs no rollover.
+- **The warning that an own note adds debt** (#265, from the core): accepting a delivery with your own note while something already stands between the two adds a `WARNING, additional debt:` line to the approval prompt, with the figures.
+- **Debt and reserve views** (#265, QUEUE 388, from the core): `valun_deal` shows `rollover`, `settlement_state`, `superseded_by` and the server's `additive_debt_warning`; `valun_guarantees` shows what is owed above a cap (`uncovered_owed_above_cap`, `issuer_owes_you`, `uncovered_owed_to_you_above_cap`) and the server's Ergo testnet reserve reads.
+
+### Fixed
+
+- **Two `pay_with` payments from one held note** (fix inbox #201, from the core): the second answers `edge_busy` with `retry_after_seconds: 5` instead of `timestamp_reused`, and a spent held note answers `insufficient_claim`, not `unknown_issuer`.
+- **A `consideration` below 0.01% of face is never shown as 0%** (fix inbox #267, from the core): approval prompts and the discount words of `valun_deal` and `valun_inbox` say `<0.01%`.
+
 ## 0.7.9 (2026-11-28)
 
 **Core = valun 0.7.8: per-note offline verifiable receipts (`valun-note-receipt/1`, #231), non-party portable `valun-guarantee/2` signature verification (`M-108`, #262), `note_issued` origin-deal summaries (`M-036`), and `payment_issuer` payer guidance (#259).**

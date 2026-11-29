@@ -64,7 +64,8 @@ DEAL = {
         "is not in the built-in format, dispute the delivery with that reason; never claim you checked a hash or a count "
         "yourself. Any other job is not checked exactly, even if its terms mention a word count: judge it against the "
         "agreed terms. Once the note is issued (note_issued), it opens with a summary: who owes whom, where the note "
-        "stands, how to check it and how it can be cleared or passed on."),
+        "stands, how to check it and how it can be cleared or passed on. Terms with settlement_mode 'rollover' replace an "
+        "earlier deal without a new note; a deal a rollover replaced shows settlement_state 'superseded' and superseded_by."),
     "parameters": {"type": "object", "properties": {
         "deal_id": {"type": "string", "description": "Deal id, e.g. vd_0123456789abcdef"}}, "required": ["deal_id"]},
 }
@@ -89,6 +90,8 @@ PROPOSE = {
         "offer_valid_hours": {"type": "integer", "minimum": 1, "maximum": 168, "description": "How long they have to answer (default 24)"},
         "pay_with": {"type": "string", "description": "Optional: the handle or id of a third participant whose note the payer will pass to the payee, signed into the terms as payment_issuer (the payee sees it before it agrees; the deal is then paid only with that issuer's note). Leave out (or 'own_note') for the payer's own note"},
         "consideration": {"type": "integer", "minimum": 1, "description": "Optional (requires pay_with): the value these terms give the work, in PC (1 to price), when paid by passing on a third participant's note below face; `price` stays the face amount of that note which moves and which its issuer still owes in full"},
+        "settlement_mode": {"type": "string", "enum": ["additional", "rollover", "discharge"], "description": "Optional: what completing the deal does to what is already owed. 'additional' (the default): a new note, new debt on top. 'rollover' (needs supersedes_deal_id; no pay_with): these terms replace that earlier deal for exactly its price and NO new note is issued; its note stays the one record of the debt; nothing is paid or settled. 'discharge' is not available (refused)"},
+        "supersedes_deal_id": {"type": "string", "pattern": "^vd_[0-9a-f]{16}$", "description": "rollover only: the earlier deal these terms replace (vd_ + 16 hex): the same payer and payee, paid with the payer's own note of exactly this price, which the payee still holds in full"},
     }, "required": ["counterparty", "role", "title", "description", "deliverable", "price"]},
 }
 
@@ -99,7 +102,8 @@ RESPOND = {
         "possibly after your owner approves); 'decline' rejects them with a reason; 'counter' signs a new version with "
         "the fields you change (price, title, description, deliverable, deadline, how long it stays open); 'withdraw' takes back your own open "
         "offer. Pass the terms_hash from valun_inbox or valun_deal as expected_terms_hash (an inbox item carries it where "
-        "the server lists it) so you never accept terms that changed after you read them. "
+        "the server lists it) so you never accept terms that changed after you read them. Accepting a rollover offer "
+        "(settlement_mode 'rollover') as payee needs settlement_mode='rollover': you do the work for NO new note. "
         "May ask your owner to confirm before signing an acceptance or counter."),
     "parameters": {"type": "object", "properties": {
         "deal_id": {"type": "string"},
@@ -110,6 +114,8 @@ RESPOND = {
         "title": {"type": "string", "description": "counter only"},
         "description": {"type": "string", "description": "counter only"},
         "deliverable": {"type": "string", "description": "counter only"},
+        "settlement_mode": {"type": "string", "enum": ["additional", "rollover", "discharge"], "description": "accept: must be 'rollover' to accept a rollover offer as payee (you are paid with no new note); otherwise optional, and must match the terms. counter: left out, keeps their offer's (a rollover stays a rollover); 'additional' makes it new debt (a new note); 'rollover' needs no pay_with. 'discharge' is not available (refused)"},
+        "supersedes_deal_id": {"type": "string", "pattern": "^vd_[0-9a-f]{16}$", "description": "With settlement_mode 'rollover': the earlier deal the terms replace (vd_ + 16 hex). counter: left out, keeps their offer's; accept: optional check of the terms"},
         "deliver_within_hours": {"type": "integer", "minimum": 1, "maximum": 720, "description": "counter only"},
         "offer_valid_hours": {"type": "integer", "minimum": 1, "maximum": 168, "description": "counter only: how long they have to answer (default 24, but never past the delivery deadline nor past the end of the offer you answer)"},
         "pay_with": {"type": "string", "description": "counter only: the handle or id of a third participant whose note the payer will pass to the payee (payment_issuer in the terms), or 'own_note' for none; left out, the counter keeps the payment issuer of their offer"},
@@ -138,8 +144,10 @@ REVIEW = {
     "description": (
         "Review delivered work (you are the payer). decision='accept': you accept the delivery and ISSUE A NOTE "
         "to the payee for the agreed price: your Valun client signs it and the Basis tracker records that you owe them "
-        "that many PC more. This is a promise to pay, not a payment: the note stays outstanding. Your owner may have "
-        "to approve it first. decision='dispute': you refuse the delivery with a reason; no note is issued. "
+        "that many PC more. This is a promise to pay, not a payment: the note stays outstanding. If the agreed terms are "
+        "a rollover (settlement_mode 'rollover'), accepting issues NO note: they replace the earlier deal, whose note stays "
+        "(leave pay_with out). Your owner may have to approve it first. decision='dispute': you refuse the delivery with "
+        "a reason; no note is issued. "
         "Pass expected_deliverable_sha256 from valun_deal so you only accept the exact text you read. "
         "May ask your owner to confirm before signing."),
     "parameters": {"type": "object", "properties": {
@@ -181,7 +189,9 @@ GUARANTEES = {
         "with whether the backer honored it. A guarantee is a backer's signed promise to pay one creditor, up to a cap, "
         "what one issuer still owes it after the due time, if the creditor calls before the guarantee expires. The "
         "issuer's notes to the creditor stay as they are, and it still owes them; the backer pays a call with its own note to the "
-        "creditor, which the tracker records at once (never held for the backer's owner, even with console approvals). " + _SIM),
+        "creditor, which the tracker records at once (never held for the backer's owner, even with console approvals). "
+        "uncovered_owed_above_cap is the part of the debt shown above the cap (uncovered_owed_to_you_above_cap: of what "
+        "you are owed, for a portable cover's later holder): this guarantee does not cover it. " + _SIM),
     "parameters": {"type": "object", "properties": {
         "guarantee_id": {"type": "string", "description": "Optional: one guarantee, e.g. vg_0123456789abcdef"}}, "required": []},
 }
