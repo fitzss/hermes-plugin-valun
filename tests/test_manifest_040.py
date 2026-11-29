@@ -11,8 +11,8 @@ sys.path.insert(0, ROOT)
 import valun_core  # noqa: E402
 from valun_core import schemas  # noqa: E402
 
-CORE_FILES = ['agent', 'basis', 'client', 'ergo', 'fences', 'home', 'measure', 'novation', 'records', 'sandbox',
-              'schemas']   # fences: 0.7.1; home: plugin 0.7.3 (the owner token file's access list on Windows)
+CORE_FILES = ['agent', 'basis', 'client', 'ergo', 'fences', 'home', 'measure', 'novation', 'offers', 'records',
+              'sandbox', 'schemas']   # fences: 0.7.1; home: plugin 0.7.3; offers: 0.8.0
 
 
 def read(name):
@@ -30,12 +30,12 @@ class Manifest(unittest.TestCase):
         return [line[4:].strip() for line in m.group(1).splitlines()] if m else None
 
     def test_version(self):
-        self.assertRegex(self.yaml, r'(?m)^version: 0\.7\.11$')
-        self.assertEqual(valun_core.__version__, '0.7.10')
+        self.assertRegex(self.yaml, r'(?m)^version: 0\.8\.0$')
+        self.assertEqual(valun_core.__version__, '0.8.0')
 
     def test_the_cores_tools_in_its_order(self):
         self.assertEqual(self.block('provides_tools'), [t['name'] for t in schemas.ALL])
-        self.assertEqual(len(schemas.ALL), 14)              # 0.6.0: the nine, the four guarantee tools; 0.7.0: valun_check_payer
+        self.assertEqual(len(schemas.ALL), 16)              # 0.6.0: +4 guarantees; 0.7.0: +check_payer; 0.8.0: +evaluate_offer, +match_payment
         self.assertEqual(self.block('provides_hooks'), ['pre_tool_call'])
 
     def test_config_schema(self):

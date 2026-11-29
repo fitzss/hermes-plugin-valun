@@ -75,6 +75,9 @@ ARGS = {
     'valun_guarantees': [{}, {'guarantee_id': 'vg_0000000000000001'}],
     # 0.7.0 (fix inbox #55): the budget card's check, read-only.
     'valun_check_payer': [{'payer': 'sandbox-exact', 'amount': 2}, {}],
+    # 0.8.0 (Wave 12B): one-call offer evaluator and payment matcher, read-only.
+    'valun_evaluate_offer': [{'deal_id': 'vd_0000000000000001'}, {}],
+    'valun_match_payment': [{'payee': 'sandbox-exact', 'amount': 2}, {}],
     'valun_offer_guarantee': [{'issuer': 'sandbox-exact', 'creditor': 'sandbox-mallory', 'cap': 2, 'due_in_hours': 24}, {}],
     'valun_respond_guarantee': [{'guarantee_id': 'vg_0000000000000001', 'action': a}
                                 for a in ('accept', 'decline', 'withdraw', 'release', 'honor', 'Accept', None)],

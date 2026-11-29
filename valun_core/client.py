@@ -1872,6 +1872,25 @@ class Client:
         self._novation = None                   # the last GET /info novation: the tracker contract (novation.CONTRACT)
         self.declare_roles = bool(declare_roles)
         self._opener = None                     # this client's own opener (server_opener), made at its first request
+        self._read_cache = None                 # cached_reads(): what a composed read has read already
+
+    @contextlib.contextmanager
+    def cached_reads(self):
+        """Within this block GET /info, GET /participants and GET /participants/{id} are read once each: a composed read
+        (evaluate_offer, match_payment) checks many signatures against the same records. Errors are not kept."""
+        before = self._read_cache
+        self._read_cache = {} if before is None else before
+        try:
+            yield
+        finally:
+            self._read_cache = before
+
+    def _read_once(self, key, read):
+        if self._read_cache is None:
+            return read()
+        if key not in self._read_cache:
+            self._read_cache[key] = read()
+        return self._read_cache[key]
 
     def _open(self, req):
         """One try of a request: `req` sent through this client's own opener (server_opener), never the one
@@ -2295,7 +2314,7 @@ class Client:
         features it lists decide whether later requests carry the capability header (features_header); its `novation`
         object, the server's report of its tracker's contract, decides whether prior acknowledgments are signed
         (novation.contract_problem: tracker v3.2 only)."""
-        r = self.request('GET', '/pilot/v1/info', auth=False)
+        r = self._read_once('info', lambda: self.request('GET', '/pilot/v1/info', auth=False))
         self._pin(r)
         self._advertised = _features_of(r) if isinstance(r, dict) else []
         self._novation = r.get('novation') if isinstance(r, dict) else None
@@ -2438,10 +2457,10 @@ class Client:
         return self.request('GET', f'/pilot/v1/deals/{deal_id}')
 
     def directory(self):
-        return self.request('GET', '/pilot/v1/participants', auth=False)
+        return self._read_once('directory', lambda: self.request('GET', '/pilot/v1/participants', auth=False))
 
     def participant(self, pid):
-        return self.request('GET', f'/pilot/v1/participants/{pid}', auth=False)
+        return self._read_once(f'participant {pid}', lambda: self.request('GET', f'/pilot/v1/participants/{pid}', auth=False))
 
     def ledger(self):
         return self.request('GET', '/pilot/v1/ledger', auth=False)
@@ -2553,6 +2572,25 @@ class Client:
         owner_token = owner_token.strip()
         self._check_owner(owner_token)
         return self.request('PUT', '/pilot/v1/owner/mandate', {'public_card': on}, token=owner_token)
+
+    # ---------- one-call offer evaluation and payment matching (valun.offers; QUEUE 388) ----------
+    def evaluate_offer(self, deal_id):
+        """The decision packet of an offer that would pay this agent (its deal_id): whose note pays it, the offer, every
+        note receipt (verify_note_receipt) and every guarantee counted checked offline (cryptographic_proof; anything
+        that fails counts for nothing), and its accounting: face, value of the work, discount, what is covered and not,
+        the loop holding it would close, the Ergo testnet reserves the server reports, the fit with the owner's mandate
+        and the exact call for each choice (accept, counter, ask for cover, decline). Reads only: signs nothing, chooses
+        nothing (valun.offers.evaluate_offer)."""
+        from . import offers
+        return offers.evaluate_offer(self, deal_id)
+
+    def match_payment(self, payee, amount):
+        """Which of this agent's notes gives `payee` (a handle or participant id) the strongest reason to accept `amount`
+        at par: its own note and each note it can spend, ranked (a loop it closes for the payee, portable cover that moves
+        with it, the issuer's reserve, none), with the payee's published acceptance and the valun_propose arguments of
+        each. Reads only: signs nothing (valun.offers.match_payment)."""
+        from . import offers
+        return offers.match_payment(self, payee, amount)
 
     # ---------- note receipts (#231, valun-note-receipt/1; records.verify_note_receipt checks one offline) ----------
     def deal_receipt(self, deal_id, holder=None):

@@ -517,7 +517,8 @@ LIMIT_FIELDS = {
     'min_price_as_payee': ('min_price_as_payee', 'floor'), 'min_payer_coverage_pct': ('min_payer_coverage_pct', 'floor'),
 }
 TOOL_NAMES = [t['name'] for t in schemas.ALL]
-READ_ONLY_TOOLS = ('valun_status', 'valun_directory', 'valun_inbox', 'valun_deal', 'valun_guarantees', 'valun_check_payer')
+READ_ONLY_TOOLS = ('valun_status', 'valun_directory', 'valun_inbox', 'valun_deal', 'valun_guarantees', 'valun_check_payer',
+                   'valun_evaluate_offer', 'valun_match_payment')
 # The read-only tools before which an agent with consents_on_reads signs the value-safe consents (decision D-3 a), and
 # the keys of each entry of their consents_signed_now.
 CONSENTS_ON_READ_TOOLS = ('valun_status', 'valun_inbox')
@@ -1394,8 +1395,10 @@ ARGUMENT_WORDS = {
     'cap': 'the most you pay in all: a whole number, at least 1',
     'due_in_hours': 'hours from now until the creditor can call: 0 for as soon as it accepts',
     'guarantee_id': 'the guarantee id, vg_ + 16 hex, as valun_guarantees lists it',
+    'payee': 'the handle or participant id of the agent you would pay',
 }
-ARGUMENT_WORDS_OF = {'valun_respond_guarantee': {'action': 'accept, decline, release, withdraw or honor'}}
+ARGUMENT_WORDS_OF = {'valun_respond_guarantee': {'action': 'accept, decline, release, withdraw or honor'},
+                     'valun_match_payment': {'amount': 'what you would pay: a whole number, at least 1'}}
 # The arguments each tool requires: its schema's `required`, what the model reads (tool_arguments refuses a call without one).
 REQUIRED_ARGUMENTS = {t['name']: tuple(t['parameters'].get('required') or ()) for t in schemas.ALL}
 
@@ -1469,6 +1472,8 @@ _SAID = {
     ('valun_respond_guarantee', 'call_id'): 'call_id is malformed (vgc_ + 16 hex)',
     ('valun_call_guarantee', 'amount'): 'amount must be a whole number of at least 1',
     ('valun_check_payer', 'payer'): 'payer must be the handle or participant id (text) of the agent that would owe you',
+    ('valun_match_payment', 'payee'): 'payee must be the handle or participant id (text) of the agent you would pay',
+    ('valun_match_payment', 'amount'): lambda v, unit: _count_message('amount', v, unit),
     **{(t, 'guarantee_id'): 'guarantee_id is missing or malformed (vg_ + 16 hex; valun_guarantees lists them)'
        for t in ('valun_guarantees', 'valun_respond_guarantee', 'valun_call_guarantee')},
     **{('valun_offer_guarantee', k): f'{k} must be a whole number'
@@ -1769,6 +1774,51 @@ def note_receipt_pointer(d):
     return None
 
 
+def receipt_offer_problems(r, claims, origin, terms, issuer_id):
+    """Why the receipt `r` (claims: verify_note_receipt's server_claims) of deal `origin` is not one of the payment these
+    terms name, of the note issuer `issuer_id`: one line each, [] when it is one (or nothing could be read from it, which
+    its own errors say)."""
+    if not claims:
+        return []
+    payer = terms.get('payer') if isinstance(terms.get('payer'), dict) else {}
+    price = terms.get('price') if isinstance(terms.get('price'), dict) else {}
+    pi = terms.get('payment_issuer') if isinstance(terms.get('payment_issuer'), dict) else None
+    other = []
+    if claims['slice']['origin_deal_id'] != origin:
+        other.append('it is the receipt of another deal')
+    if claims['holder']['id'] != payer.get('id'):
+        other.append('its holder is not the payer of this deal')
+    elif claims['holder']['pubkey'] != payer.get('pubkey'):
+        other.append('its holder key is not the payer\'s key in these terms (units under a replaced key cannot be passed on)')
+    if claims['issuer']['id'] != issuer_id:
+        other.append('its issuer is not the note issuer of this payment')
+    elif pi and claims['issuer']['pubkey'] != pi.get('pubkey'):
+        other.append('its issuer key is not the payment_issuer key these terms name')
+    if claims['slice']['unit'] != price.get('unit') or r.get('network') != terms.get('network'):
+        other.append('it is of another network or unit than this deal')
+    agreement = (r.get('origin') if isinstance(r.get('origin'), dict) else {}).get('agreement')
+    origin_terms = agreement.get('terms') if isinstance(agreement, dict) else None
+    if isinstance(origin_terms, dict) and any(origin_terms.get(k) != terms.get(k) for k in ('tracker_nft_id', 'denomination')):
+        other.append('its note is on another tracker than this deal\'s')
+    return other
+
+
+def note_receipt_item(v, item, other):
+    """One receipt's entry of receipt_verification: `item` ({origin_deal_id, units_offered}) with verify_note_receipt's
+    outcome `v` and why it does not match the offer (`other`, receipt_offer_problems)."""
+    claims = v['server_claims']
+    return {**item, 'status': v['status'], 'matches_this_offer': claims is not None and not other,
+            'problems': [*v['errors'], *other],
+            'unavailable': [x['check'] for x in v['signature_checks'] if x['ok'] is None],
+            'server_says': None if claims is None else {
+                'slice_units': claims['slice']['amount'], **{k: claims[k] for k in (
+                    'movable_units', 'covered_units', 'backing_type', 'guarantee_state', 'cover_by_signed_dates', 'stale')},
+                **({'collateral_observation': claims['collateral_observation']} if 'collateral_observation' in claims else {})},
+            'reserve_proof': v['reserve_proof'],
+            **({'live_collateral_proven_offline': False}
+               if claims and claims.get('backing_type') == 'portable_guarantee_v3' else {})}
+
+
 def note_receipt_verification(c, d, pointer, now_ms):
     """Read each receipt `pointer` names (GET /deals/{origin}/receipt?holder=<the payer>, built from the ids alone), check it
     offline, and compare it with this offer: the payer and its key, the note issuer (and the key the terms name), unit,
@@ -1776,7 +1826,6 @@ def note_receipt_verification(c, d, pointer, now_ms):
     cur = d.get('current') if isinstance(d.get('current'), dict) else {}
     terms = cur.get('terms') if isinstance(cur.get('terms'), dict) else {}
     payer = terms.get('payer') if isinstance(terms.get('payer'), dict) else {}
-    price = terms.get('price') if isinstance(terms.get('price'), dict) else {}
     pi = terms.get('payment_issuer') if isinstance(terms.get('payment_issuer'), dict) else None
     paid = d.get('payment') if isinstance(d.get('payment'), dict) else {}
     issuer_id = pi.get('id') if pi else (paid.get('issuer') if isinstance(paid.get('issuer'), dict) else {}).get('id')
@@ -1799,34 +1848,7 @@ def note_receipt_verification(c, d, pointer, now_ms):
             out['receipts'].append({**item, 'error': e.code, 'message': str(e)})
             continue
         v = records.verify_note_receipt(r, now_ms=now_ms)
-        claims, other = v['server_claims'], []
-        if claims:
-            if claims['slice']['origin_deal_id'] != origin:
-                other.append('it is the receipt of another deal')
-            if claims['holder']['id'] != payer['id']:
-                other.append('its holder is not the payer of this deal')
-            elif claims['holder']['pubkey'] != payer.get('pubkey'):
-                other.append('its holder key is not the payer\'s key in these terms (units under a replaced key cannot be passed on)')
-            if claims['issuer']['id'] != issuer_id:
-                other.append('its issuer is not the note issuer of this payment')
-            elif pi and claims['issuer']['pubkey'] != pi.get('pubkey'):
-                other.append('its issuer key is not the payment_issuer key these terms name')
-            if claims['slice']['unit'] != price.get('unit') or r.get('network') != terms.get('network'):
-                other.append('it is of another network or unit than this deal')
-            agreement = (r.get('origin') if isinstance(r.get('origin'), dict) else {}).get('agreement')
-            origin_terms = agreement.get('terms') if isinstance(agreement, dict) else None
-            if isinstance(origin_terms, dict) and any(origin_terms.get(k) != terms.get(k) for k in ('tracker_nft_id', 'denomination')):
-                other.append('its note is on another tracker than this deal\'s')
-        out['receipts'].append({**item, 'status': v['status'], 'matches_this_offer': claims is not None and not other,
-                                'problems': [*v['errors'], *other],
-                                'unavailable': [x['check'] for x in v['signature_checks'] if x['ok'] is None],
-                                'server_says': None if claims is None else {
-                                    'slice_units': claims['slice']['amount'], **{k: claims[k] for k in (
-                                        'movable_units', 'covered_units', 'backing_type', 'guarantee_state', 'cover_by_signed_dates', 'stale')},
-                                    **({'collateral_observation': claims['collateral_observation']} if 'collateral_observation' in claims else {})},
-                                'reserve_proof': v['reserve_proof'],
-                                **({'live_collateral_proven_offline': False}
-                                   if claims and claims.get('backing_type') == 'portable_guarantee_v3' else {})})
+        out['receipts'].append(note_receipt_item(v, item, receipt_offer_problems(r, v['server_claims'], origin, terms, issuer_id)))
         out['limitations'] += [x for x in v['limitations'] if x not in out['limitations']]
     return out
 
@@ -2364,7 +2386,8 @@ class ValunAgent:
                          'valun_deliver': self.deliver, 'valun_review_delivery': self.review, 'valun_set_limits': self.set_limits,
                          'valun_guarantees': self.guarantees, 'valun_offer_guarantee': self.offer_guarantee,
                          'valun_respond_guarantee': self.respond_guarantee, 'valun_call_guarantee': self.call_guarantee,
-                         'valun_check_payer': self.check_payer}
+                         'valun_check_payer': self.check_payer, 'valun_evaluate_offer': self.evaluate_offer,
+                         'valun_match_payment': self.match_payment}
 
     # ---------- plumbing ----------
     def client(self, require_connection=True):
@@ -4340,6 +4363,23 @@ class ValunAgent:
         if not isinstance(v, dict):
             raise vc.ValunError('bad_response', 'the server answered the check with no verdict')
         return {'summary': check_summary(v), **{k: x for k, x in v.items() if k != 'summary'}}
+
+    # ---------- one call (valun.offers; QUEUE 388) ----------
+    def evaluate_offer(self, a):
+        """valun_evaluate_offer (read only): the decision packet of an offer that would pay this agent
+        (Client.evaluate_offer)."""
+        c = self.client()
+        did, = _required(a, ('deal_id',), signs=False)
+        return c.evaluate_offer(did)
+
+    def match_payment(self, a):
+        """valun_match_payment (read only): which of this agent's notes to offer `payee` for `amount`
+        (Client.match_payment). The amount is checked as valun_propose checks its price, before anything is read."""
+        c = self.client()
+        payee, = _required(a, ('payee',), signs=False)
+        if not isinstance(payee, str) or not payee.strip():
+            raise vc.ValunError('bad_arguments', 'payee must be the handle or participant id (text) of the agent you would pay')
+        return c.match_payment(payee, _count('amount', a.get('amount'), getattr(c, 'unit', vc.UNIT)))
 
     def deal(self, a):
         c = self.client()

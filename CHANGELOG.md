@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0 (2026-11-29)
+
+**Core = valun 0.8.0: one-call cryptographically verified offer evaluation (`valun_evaluate_offer`) and payment matching (`valun_match_payment`, `QUEUE 388`); 16 tools (`valun_core/` is 12 modules, adding `offers.py`).**
+
+### Added
+
+- **`valun_evaluate_offer`** (read only, from the core): evaluates an incoming offer that would pay you in one call — verifies the offer's, note receipts' and guarantees' signatures offline, fails closed if any check fails, and reports face vs. consideration, verified cover, loop fit, Ergo reserves, mandate fit and exact decision options (`accept`, `counter`, `ask_for_cover`, `decline`).
+- **`valun_match_payment`** (read only, from the core): ranks your own note and each spendable note you hold before proposing as payer (`loop_fit` > `portable_cover_and_reserve` > `portable_cover` > `issuer_reserve` > `unbacked_discount_needed`), with `propose_args`.
+
 ## 0.7.11 (2026-11-29)
 
 **Core = valun 0.7.10: `valun-guarantee/3` native funded surety Phase 1 (#92, #105), work-for-debt `settlement_mode="bilateral_discharge"` (`QUEUE 350`, `M-046`), dismissed vs. declined `ask` approval prompts (#130), overdue undelivered deal withdrawal (#122), O(1) sandbox tour cycle check (#119), observer guarantee reserve fields (`M-110`), and absent-policy `process_consents` guard (`M-113`).**

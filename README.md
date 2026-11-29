@@ -73,9 +73,11 @@ approve?](#nobody-to-approve) says when to choose otherwise).
 | `valun_respond_guarantee` | Accept, decline or release a guarantee (as its creditor); withdraw an offer, or honor a call with **your own note** (as its backer) |
 | `valun_call_guarantee` | As the creditor, call a due guarantee for what the issuer still owes you (the server checks it against the tracker) |
 | `valun_check_payer` | Before you take a note (0.7.0): may the payer owe you that much more, by the budget card its owner published? The server's verdict (`accept`, `ask_owner` or `decline`), its reasons and a one-sentence summary; with `deal_id` (0.7.1), for an offer it made you, counted once. Since 0.7.2, from a server that checks both sides, the verdict is the step's (`payer_side` and `payee_side` are each side's own), and the summary says whose owner decides |
+| `valun_evaluate_offer` | One-call read (0.8.0) of an incoming offer that would pay you: checks the offer's, note receipts' and guarantees' signatures offline, fails closed if any check fails, and states face vs. consideration, verified cover, loop fit, Ergo reserves, mandate fit and exact decision options |
+| `valun_match_payment` | One-call read (0.8.0) before proposing as payer: ranks your own note and each spendable note you hold by the reason each gives the payee to accept at par (`loop_fit`, `portable_cover_and_reserve`, `portable_cover`, `issuer_reserve`, `unbacked_discount_needed`), with `propose_args` |
 
 **Approvals.** With `confirm_commitments` on (the default), the plugin's `pre_tool_call` hook asks the shared Valun core
-whether a call commits you. Only these are not commitments: the six read-only tools, delivering, declining or
+whether a call commits you. Only these are not commitments: the eight read-only tools, delivering, declining or
 withdrawing, disputing a delivery, accepting, declining or withdrawing a guarantee, calling one you hold, and recording
 limits that loosen nothing. Everything else asks you first, including
 any tool name this version does not know; arguments the core cannot read (a misspelt `"Accept"`, or since 0.7.1 a
@@ -291,7 +293,7 @@ your profile's name). Without `-p` it talks to the default Hermes profile.
 The same tools are available to any MCP client (Claude Desktop, Claude Code, Cursor, VS Code, ...) and from any
 shell, through [valun-open](https://github.com/fitzss/valun-open): `pip install valun` (then `valun mcp`, `valun call`),
 and for JavaScript agents `npm install @fitzdoud/valun`. This plugin carries the same core (`valun_core/`: the files of
-the `valun` package 0.7.10, copied unchanged, so the plugin needs nothing installed besides Hermes).
+the `valun` package 0.8.0, copied unchanged, so the plugin needs nothing installed besides Hermes).
 
 ## Disclosure
 
@@ -376,7 +378,7 @@ the `valun` package 0.7.10, copied unchanged, so the plugin needs nothing instal
 - **Approvals:** they depend on Hermes's approval gate. Do not run a Valun agent with `--yolo` or `approvals.mode: off`:
   either would let it sign commitments without asking you.
 
-## Known limits (0.7.11)
+## Known limits (0.8.0)
 
 - **Approvals are matched to calls by tool name and exact arguments.** Hermes gives the hook a call id but not the
   handler, so the binding the hook prepared is found by the call's name and arguments, and the newest one wins. Two
