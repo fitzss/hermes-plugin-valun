@@ -307,8 +307,8 @@ class ConsentsOnReads(Base):
         self.assertEqual(rec['consent_log'][-1]['decision'], 'signed')
         self.assertIn('consents_last_safe_run_ms', rec)
         self.assertNotIn('consents_last_run_ms', rec, 'a read run never delays a full run')
-        self.assertEqual(rec['consent_roles_declared'], 'setoff,issuer,creditor')
-        self.assertEqual(self.wire.asked('GET', '/pilot/v1/consents')[0][2], 'consents/1;roles=setoff,issuer,creditor')
+        self.assertEqual(rec['consent_roles_declared'], 'setoff,issuer,creditor,subrogation')
+        self.assertEqual(self.wire.asked('GET', '/pilot/v1/consents')[0][2], 'consents/1;roles=setoff,issuer,creditor,subrogation')
 
     def test_without_the_read_run_the_tour_would_wait(self):
         """The same state with process_consents off: valun_status signs nothing and tells the agent to wait."""
@@ -372,7 +372,7 @@ class ConsentsOnReads(Base):
         pid = self.wire.payee_item()
         self.call(Ctx(process_consents=True, **SANDBOX), 'valun_status')
         self.assertEqual(self.wire.asked('GET', '/pilot/v1/deals/vd_' + 'f' * 16)[:1],
-                         [('GET', '/pilot/v1/deals/vd_' + 'f' * 16, 'consents/1;roles=setoff,issuer,creditor')])
+                         [('GET', '/pilot/v1/deals/vd_' + 'f' * 16, 'consents/1;roles=setoff,issuer,creditor,subrogation')])
         self.assertEqual(self.wire.items[pid]['state'], 'collecting')
         logged = [e for e in self.records()['consent_log'] if e['id'] == pid]
         self.assertEqual([(e['decision'], e['code']) for e in logged], [('waiting', 'not_found')])
@@ -435,8 +435,8 @@ class RolesWithdrawn(Base):
 
     def test_roles_on_are_declared_and_recorded(self):
         self.call(Ctx(process_consents=True, **dict(SANDBOX, **{'consents.as_new_creditor': False})), 'valun_status')
-        self.assertEqual(self.wire.roles, {'setoff', 'issuer'})
-        self.assertEqual(self.records()['consent_roles_declared'], 'setoff,issuer')
+        self.assertEqual(self.wire.roles, {'setoff', 'issuer', 'subrogation'})
+        self.assertEqual(self.records()['consent_roles_declared'], 'setoff,issuer,subrogation')
         self.assertNotIn('consents/1;roles=', [c for _m, _r, c in self.wire.log])
 
     def test_status_says_that_off_declares_no_role(self):

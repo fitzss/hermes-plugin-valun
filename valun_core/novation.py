@@ -25,6 +25,8 @@ slot and [(slot_key, issuer_pk, recipient_pk, prior_total, ts, prior_timestamp),
                             issuer: 'A>B:new', 'A>C:new' (the decreased edge first)
                             payee: 'A>C:prior' PA(A,C,Y,p_AC,T), 'A>C:new' M(A,C,Y+a,T)
                             member (a set-off, 998): '<I>><R>:new' M(I,R,P-d,ts_e) on each of its edges, item order
+                            a subrogation (no deal; see below): payer (the call's holder B) the payer's three slots
+                            with C the backer G; payee (the backer G) the payee's two; the issuer as any transfer
 A consent's to_sign leaves out the slots the item lists in signed_by_you. slot_messages(to_sign, nft, denomination)
 rebuilds the bytes to sign (R1: nothing the server sent as hex is ever signed): PA for a prior slot, M for a new one.
 The prior state a prior slot acknowledges is the verified EdgeState the item shows (bound: prior_note; transfer:
@@ -99,6 +101,45 @@ The checks, in this order (the first that fails gives the code; PROTOCOL.md 15.3
                              report the tracker v3.2 contract (contract_problem): nothing that signs a prior slot
   R4   timestamp_reused      a different operation (or other totals) already signed at the same (edge, timestamp), or
                              a prior acknowledgment there of another prior state (the record's prior_state)
+
+A subrogation (fix inbox #139; QUEUE 398, M-046) moves to the backer G of a guarantee the part a of the issuer's note
+that G paid the holder for when it honored the holder's call: a transfer (999) A->B to A->G that pays no deal. Its
+item's context names subrogation {guarantee_id, call_id, amount, issuer, holder, backer ({id, pubkey} each),
+honor_note?} and no deal. The issuer signs it as any transfer of its own debt (_issuer, unchanged since 0.7.1). The
+holder (role payer) and the backer (role payee) sign it (_subrogation) only when, beyond the shape (bad_consent), the
+pins, the keys (not_my_edge, self_edge), the timestamp domain, the amounts (amount_mismatch: the held edge falls by
+exactly a, the backer's rises by exactly a), R2 and R5 as for any transfer:
+  bad_proof            ctx['subrogation'], the guarantee as the client read and checked it (GET /guarantees/{id};
+                       client.verify_guarantee: its terms hash, network, tracker and unit, the backer's offer and the
+                       creditor's acceptance signatures), names this issuer, backer and holder (the creditor; on a
+                       portable guarantee the call's holder) on the pinned tracker and unit, and shows exactly one call
+                       of this id, honored, for exactly a, signed by the holder (statement guarantee-call, under the
+                       holder's key now or the creditor key the terms name; for the backer also the creditor_pubkey the
+                       call shows); the backer's honor of it (statement guarantee-honor) verifies under the backer's
+                       key; its honor note is the backer's signed note (R2) from the backer's key to the holder's, of
+                       at least a in total, earlier than T (and the item's honor_note, when shown, is that note); and
+                       the backer's own record of the honor (ctx guarantee_honors), when it has one, names a
+  already_subrogated   this client's record of the call (ctx subrogations) shows it subrogated, or an earlier attempt of
+                       mine for the call applied (its edge shows that attempt's new state)
+  attempt_outcome_unknown, transfer_window_open   an earlier attempt of mine for the call may have applied or may still
+                       apply (_Run.one_subrogation); a subrogation consent refused with one of SUBROGATION_WAIT_CODES
+                       waits, neither signed nor refused (the client cannot decide it now)
+  R8                   the local policy's setoff and the mandate's auto_clear (policy_off: like a set-off, it moves only
+                       what was paid for already), the local max_PC (policy_cap); for the backer also may_accept_credit
+                       (policy_off) and the refusal lists, refuse_issuers and refuse_notes_from (issuer_refused), never
+                       accept_notes_from nor max_accept_per_issuer (the server's subrogation.mjs recipientRule)
+  v3.2, R4             as for a transfer (feature_unavailable; op 'subrogation:<transfer id>')
+Its summary adds subrogation {guarantee_id, call_id, amount, applied (the transfer id of an earlier attempt of mine it
+found applied, else None)}, and its write_ahead subrogation {call_id, guarantee_id, role, amount, attempt, seen}:
+apply_write_ahead records the attempt (transfer_id, the edge my prior slot acknowledges, its prior state, my new total
+there, T) in state['subrogations'][call_id] before anything is signed, and apply_findings marks the call subrogated
+(outcome 'applied') when the summary found an attempt applied. One subrogation per call: two attempts whose prior slots
+acknowledge states of the same edge (PA binds total and timestamp) cannot both apply when the later one acknowledges a
+state older than the earlier one's T, and the earlier one a state older than the later one's T (an edge's timestamps
+only grow, and each attempt applies only from the state it acknowledges); any other earlier attempt is weighed as dead
+only on the server's word that it ended without applying (server_ended, from GET /consents recently_resolved:
+subrogation_ended; the same trust as the read-backs) or, on another edge (a key changed), once its window has passed and
+a read-back shows its edge at a state older than its T and not older than its prior.
 
 D-1, one live payment attempt per deal (R11 extended to own notes), with decision D-2 a (full edge states). An attempt
 is a signed bound note or a signed transfer, recorded in transfer_attempts[deal_id] (write_ahead.attempt) with the full
@@ -184,6 +225,13 @@ ctx keys (only me_pk, now_ms and verify are checked as arguments; the others giv
                    refuse_issuers names public keys only (not the issuer's), and a local accept_issuers is absent,
                    'any' or names the issuer's key; else issuer_refused
   edges            {edge: EdgeState or None (absent)} the caller read just now (GET /edges), for D-1 read-backs
+  subrogation      a subrogation consent (fix inbox #139): the guarantee it names as the client read and checked it,
+                   {guarantee_id, terms_hash, terms, role, calls (the guarantee view's calls)}, or {problem: code} when it
+                   did not check out (bad_proof); absent = could not be checked (bad_proof)
+  subrogations     the per-call record state['subrogations'] {call_id: {guarantee_id, role ('payer' | 'payee'),
+                   amount, attempts [{transfer_id, edge, prior, prior_timestamp, prior_signature, total, timestamp,
+                   signed_at, server_ended?}], outcome? ('applied')}}; None = empty
+  guarantee_honors the backer's own record of the calls it honored (client.GUARANTEE_HONORS_KEY); None = none
 """
 import re
 
@@ -231,12 +279,26 @@ REFUSAL_CODES = (
     'payment_issuer_mismatch',
     # tracker v3.2: the server does not report the contract this client signs prior acknowledgments for
     'feature_unavailable',
+    # fix inbox #139, a subrogation: its guarantee, call, honor or honor note does not check out; the call is
+    # subrogated already
+    'bad_proof', 'already_subrogated',
 )
 ID_RE = re.compile(r'v[dts]_[0-9a-f]{16}\Z')  # a deal, transfer or set-off id, the only ids a summary carries
 RECORDS_KEEP_MS = 604_800_000                 # = client.RECORDS_KEEP_MS: R4 records are kept this long (proven_dead)
+# Fix inbox #139: what a subrogation consent refused with waits (neither signed nor refused at the server): an earlier
+# attempt of mine for the same call may have applied, or may still apply.
+SUBROGATION_WAIT_CODES = ('attempt_outcome_unknown', 'transfer_window_open')
+SUBROGATIONS_KEY = 'subrogations'             # state[SUBROGATIONS_KEY][call_id]: this client's subrogation of each call
+# The states in which the server ends a transfer it did not apply (recently_resolved; subrogation_ended).
+SERVER_UNAPPLIED = ('expired', 'refused', 'failed', 'cancelled', 'void_key_revoked', 'void_rejected', 'void_stale')
+GUARANTEE_ID_RE = re.compile(r'vg_[0-9a-f]{16}\Z')
+CALL_ID_RE = re.compile(r'vgc_[0-9a-f]{16}\Z')
 
 _PUBKEY_RE = re.compile(r'0[23][0-9a-f]{64}\Z')
 _HEX64_RE = re.compile(r'[0-9a-f]{64}\Z')
+_SIG_RE = re.compile(r'0[23][0-9a-f]{128}\Z')
+_TRANSFER_ID_RE = re.compile(r'vt_[0-9a-f]{16}\Z')
+_PROTOCOL_V1 = 'valun-guarantee/1'            # = client.GUARANTEE_PROTOCOL: a creditor-scoped guarantee, never portable
 _U64 = 2 ** 64
 _ABSENT = {'total': 0, 'timestamp': 0}        # the state of an edge that does not exist yet
 _UNREADABLE = "this profile's records cannot be read; nothing was signed"
@@ -333,6 +395,16 @@ def _attempt_ok(a):
 def _prior_state_ok(ps):
     """An R4 record's prior_state: {total, timestamp}, the prior state a PA at its (edge, timestamp) acknowledged."""
     return isinstance(ps, dict) and _u64(ps.get('total')) and _u64(ps.get('timestamp'))
+
+
+def _subrogation_ok(rec):
+    """A record of state['subrogations'] of the shape the evaluators write (apply_write_ahead); else R9 refuses."""
+    if not (isinstance(rec, dict) and isinstance(rec.get('guarantee_id'), str) and rec.get('role') in ('payer', 'payee')
+            and _nat(rec.get('amount')) and rec.get('outcome') in (None, 'applied') and isinstance(rec.get('attempts'), list)):
+        return False
+    return all(isinstance(x, dict) and isinstance(x.get('transfer_id'), str) and parse_edge(x.get('edge')) is not None
+               and _u64(x.get('prior')) and _u64(x.get('prior_timestamp')) and _u64(x.get('total'))
+               and _u64(x.get('timestamp')) for x in rec['attempts'])
 
 
 def _same_prior_state(a, b):
@@ -1074,6 +1146,165 @@ class _Run:
         if not _nat(named) or named != (0 if state is None else state['timestamp']):
             self.bad("the item's prior timestamp is not the timestamp of the prior state it shows")
 
+    # ----- fix inbox #139: subrogation -----
+    def text_signed(self, pubkey, text, sig):
+        """Is `sig` a Basis signature by `pubkey` over the UTF-8 bytes of `text` (a Valun statement)? False for anything
+        malformed (as client._text_signed)."""
+        if not (_is_pk(pubkey) and isinstance(sig, str) and _SIG_RE.match(sig)):
+            return False
+        try:
+            return self._verify(pubkey, text.encode('utf-8'), sig) is True
+        except Exception:  # noqa: BLE001 - a verifier that fails accepts nothing
+            return False
+
+    def subrogation_proof(self, role, gid, cid, a, T, parties, honor_note):
+        """bad_proof unless the guarantee the client read and checked (ctx['subrogation']) backs this subrogation, offline:
+        its terms name this issuer, backer and holder (the creditor; on a portable guarantee, the call's holder) on the
+        pinned tracker and unit; it shows exactly one call `cid`, honored, for exactly `a`, signed by the holder over
+        statement guarantee-call (its key now, or the creditor key the terms name; for the backer also the
+        creditor_pubkey the call shows); the backer's honor (statement guarantee-honor) verifies under the backer's key;
+        the honor note is the backer's signed note from its key to the holder's, of at least `a` in total, earlier
+        than T, and the item's honor_note, when shown, is that note; for the backer, its own record of the honor
+        (guarantee_honors), when it has one, names `a`."""
+        pr = self.ctx.get('subrogation')
+        if not (isinstance(pr, dict) and pr.get('problem') is None and pr.get('guarantee_id') == gid
+                and isinstance(pr.get('terms'), dict) and _text(pr.get('terms_hash')) and isinstance(pr.get('calls'), list)):
+            self.refuse('bad_proof', 'the guarantee this subrogation names could not be read and verified; nothing was '
+                                     'signed')
+        t, h = pr['terms'], pr['terms_hash']
+        I, C, G = parties['issuer'], parties['holder'], parties['backer']
+        pins = self.ctx['pins']
+        t_issuer, t_creditor, t_backer = ((t.get(k) if isinstance(t.get(k), dict) else {}) for k in ('issuer', 'creditor', 'backer'))
+        portable = t.get('protocol') != _PROTOCOL_V1 and t.get('scope') == 'current_holder_of_deal'
+        if t.get('guarantee_id') != gid or t.get('tracker_nft_id') != pins['tracker_nft_id'] \
+                or t.get('denomination') != pins['denomination'] or t_issuer.get('id') != I['id'] \
+                or t_backer.get('id') != G['id'] or (not portable and t_creditor.get('id') != C['id']):
+            self.refuse('bad_proof', "the guarantee's terms do not name this subrogation's issuer, backer and holder on "
+                                     "this profile's tracker and unit")
+        calls = [c for c in pr['calls'] if isinstance(c, dict) and c.get('call_id') == cid]
+        if len(calls) != 1 or calls[0].get('state') != 'honored' or calls[0].get('amount') != a:
+            self.refuse('bad_proof', f'the guarantee shows no call of this id honored for exactly {a} {self.unit}')
+        c = calls[0]
+        holder = c.get('holder')
+        if portable and holder is not None and not _same_id(holder, C['id']):
+            self.refuse('bad_proof', 'the call was made by another holder than this subrogation names')
+        keys = [C['pubkey']]
+        if t_creditor.get('id') == C['id'] and _is_pk(t_creditor.get('pubkey')):
+            keys.append(t_creditor['pubkey'])
+        if role == 'payee' and _is_pk(c.get('creditor_pubkey')):
+            keys.append(c['creditor_pubkey'])
+        call_text = _client.statement('guarantee-call', h, cid, str(a))
+        if not any(self.text_signed(k, call_text, c.get('signature')) for k in keys):
+            self.refuse('bad_proof', "the call is not the holder's signature over this guarantee, call and amount")
+        n = c.get('note')
+        if not (isinstance(n, dict) and n.get('issuer_pubkey') == G['pubkey'] and n.get('recipient_pubkey') == C['pubkey']
+                and _nat(n.get('total')) and n['total'] >= a and _nat(n.get('timestamp')) and n['timestamp'] < T
+                and isinstance(n.get('signature'), str)):
+            self.refuse('bad_proof', "the call's honor note is not a note from the backer's key to the holder's of at "
+                                     f'least {a} {self.unit}, earlier than this subrogation')
+        if not self.text_signed(G['pubkey'], _client.statement('guarantee-honor', h, cid, str(a)), c.get('honor_signature')):
+            self.refuse('bad_proof', "the honor of this call is not the backer's signature")
+        note = {'total': n['total'], 'timestamp': n['timestamp'], 'signature': n['signature']}
+        if not self.verified(G['pubkey'], C['pubkey'], note):
+            self.refuse('bad_proof', "the call's honor note is not the backer's signature")
+        if honor_note is not None and not (isinstance(honor_note, dict) and (honor_note.get('total'), honor_note.get('timestamp'),
+                                                                             honor_note.get('signature')) == (n['total'], n['timestamp'], n['signature'])):
+            self.refuse('bad_proof', "the item's honor note is not the one the guarantee shows")
+        if role == 'payee':
+            hon = self.ctx.get('guarantee_honors')
+            rec = hon.get(gid) if isinstance(hon, dict) else None
+            calls_rec = rec.get('calls') if isinstance(rec, dict) else None
+            mine = calls_rec.get(cid) if isinstance(calls_rec, dict) else None
+            if isinstance(mine, dict) and mine.get('amount') != a:
+                self.refuse('bad_proof', 'your own record of this honor names another amount')
+
+    def one_subrogation(self, cid, gid, role, a, edge, before, T, tid):
+        """One subrogation per call (ctx['subrogations'][cid]): refuse already_subrogated when my record shows the call
+        subrogated or an earlier attempt of mine applied (its edge shows that attempt's new state: the summary's
+        subrogation.applied, for apply_findings); bad_proof when I signed one for another guarantee, role or amount.
+        Every other earlier attempt x (prior state P on its edge, new state at its timestamp Tx) is weighed against this
+        one (acknowledging `before` S on `edge` at T):
+          - on the same edge, S older than Tx and P older than T: at most one of the two can apply (each applies only
+            from the state it acknowledges, PA binding total and timestamp, and an edge's timestamps only grow);
+          - else dead only on the server's word that it ended without applying (x server_ended in SERVER_UNAPPLIED);
+          - on another edge (a key changed) also once past its window (Tx + MAX_AGE_MS + FALLBACK_MARGIN_MS: it can no
+            longer apply) when a read-back shows its edge at a state older than Tx and not older than P or my confirmed
+            state (transfer_window_open while its window is open, or with needs_read_back when its edge was not read);
+          - else attempt_outcome_unknown (it may have applied). Both wait (SUBROGATION_WAIT_CODES).
+        Returns the transfer ids of the attempts weighed (write_ahead subrogation.seen)."""
+        subs = self.ctx.get(SUBROGATIONS_KEY)
+        subs = {} if subs is None else subs
+        if not isinstance(subs, dict):
+            self.unreadable()
+        rec = subs.get(cid)
+        if rec is None:
+            return []
+        if not _subrogation_ok(rec):
+            self.unreadable()
+        if (rec['guarantee_id'], rec['role'], rec['amount']) != (gid, role, a):
+            self.refuse('bad_proof', 'you signed a subrogation of this call before, for another guarantee, role or amount')
+        if rec.get('outcome') == 'applied':
+            self.refuse('already_subrogated', 'your records show this call subrogated already; refusing to sign it again')
+        S = before if before is not None else _ABSENT
+        seen = []
+        for x in rec['attempts']:
+            seen.append(x['transfer_id'])
+            if x['transfer_id'] == tid:
+                continue
+            here = x['edge'] == edge
+            sx = S if here else self.state_of(x['edge'])
+            if sx is not None and (sx['total'], sx['timestamp']) == (x['total'], x['timestamp']):
+                self.summary['subrogation']['applied'] = x['transfer_id']
+                self.refuse('already_subrogated', 'an earlier subrogation of this call that you signed applied; refusing '
+                                                  'to sign another')
+            if here and S['timestamp'] < x['timestamp'] and x['prior_timestamp'] < T:
+                continue
+            if not here:
+                until = x['timestamp'] + MAX_AGE_MS + FALLBACK_MARGIN_MS
+                if self.now <= until:
+                    self.summary['retry_after_ms'] = max(self.summary['retry_after_ms'] or 0, until + 1 - self.now)
+                    self.refuse('transfer_window_open', 'an earlier subrogation of this call that you signed on another '
+                                                        'edge can still apply; this one waits until its timestamp + 1 h '
+                                                        '+ 2 min')
+                conf = self.pair(x['edge'])[0]
+                floor = max(x['prior_timestamp'], conf['timestamp'] if conf is not None else 0)
+                if sx is None:
+                    self.summary['needs_read_back'] = sorted(set(self.summary['needs_read_back']) | {x['edge']})
+                    self.refuse('transfer_window_open', 'an earlier subrogation of this call that you signed on another '
+                                                        'edge is not known to be dead yet: its edge is read first')
+                if floor <= sx['timestamp'] < x['timestamp']:
+                    continue
+            if x.get('server_ended') in SERVER_UNAPPLIED:
+                continue
+            self.refuse('attempt_outcome_unknown', 'an earlier subrogation of this call that you signed may have applied; '
+                                                   'this one is signed once the server shows that one ended without '
+                                                   'applying')
+        return seen
+
+    def refused_issuer(self, p, m, issuer_pk, item_issuer_id):
+        """Fix inbox #139, the backer of a subrogation: R8's refusal lists only (the local refuse_issuers, participant
+        ids or public keys; the mandate's refuse_notes_from, participant ids), checked as issuer_accepted checks them
+        against the issuer's key and the id this client resolved for it (ctx issuer_ids); issuer_refused."""
+        ids = self.ctx.get('issuer_ids')
+        resolved = ids.get(issuer_pk) if isinstance(ids, dict) else None
+        resolved = resolved if _text(resolved) else None
+        if item_issuer_id is not None and resolved is not None and item_issuer_id != resolved:
+            self.refuse('issuer_refused', 'the item names another participant as the issuer than the directory lists for '
+                                          "the issuer's key")
+        names = {issuer_pk} | ({resolved} if resolved else set())
+        ok = True
+        refused = p.get('refuse_issuers')
+        if refused is not None:
+            s = _str_set(refused)
+            ok = ok and s is not None and not (s & names) and (resolved is not None or all(_is_pk(x) for x in s))
+        m_refused = m.get('refuse_notes_from')
+        if m_refused is not None:
+            s = _str_set(m_refused)
+            ok = ok and s is not None and (not s or (resolved is not None and resolved not in s))
+        if not ok:
+            self.refuse('issuer_refused', 'your policy or your owner refuses notes from this issuer (as the directory '
+                                          'names it)')
+
 
 # ---------- bound credit notes ----------
 def evaluate_bound_template(tpl, ctx):
@@ -1286,6 +1517,8 @@ def _consent(run, item):
         run.bad('the consent item is missing its tracker, unit or context')
     edges = _consent_edges(run, item)
     run.pins(nft, denom)
+    if role in ('payer', 'payee') and context.get('subrogation') is not None:     # fix inbox #139: it pays no deal
+        return _subrogation(run, item, edges, context, role)
     return {'member': _member, 'issuer': _issuer, 'payee': _payee, 'payer': _payer_consent}[role](run, item, edges, context)
 
 
@@ -1489,6 +1722,96 @@ def _payer_consent(run, item, edges, context):
     return _payer(run, v, consent=True)
 
 
+def _subrogation(run, item, edges, context, role):
+    """Fix inbox #139: the holder (role payer) or the backer (role payee) of a subrogation (see the module docstring)."""
+    me, s = run.me, run.summary
+    sc, a = context['subrogation'], context.get('amount')
+    if 'deal' in context or not isinstance(sc, dict):
+        run.bad('a subrogation names its guarantee and call, and no deal')
+    gid, cid = sc.get('guarantee_id'), sc.get('call_id')
+    parties = {k: sc.get(k) for k in ('issuer', 'holder', 'backer')}
+    if not (isinstance(gid, str) and GUARANTEE_ID_RE.match(gid) and isinstance(cid, str) and CALL_ID_RE.match(cid)
+            and _TRANSFER_ID_RE.match(item['id']) and _nat(a) and a > 0 and sc.get('amount') == a
+            and all(isinstance(x, dict) and _text(x.get('id')) and _is_pk(x.get('pubkey')) for x in parties.values())):
+        run.bad('a subrogation names its guarantee, its call, its amount and its three parties with their keys')
+    I, C, G = parties['issuer'], parties['holder'], parties['backer']
+    if len({I['id'], C['id'], G['id']}) != 3 or len({I['pubkey'], C['pubkey'], G['pubkey']}) != 3:
+        run.bad('a subrogation is between three different participants and keys')
+    if not (_same_id(context.get('issuer'), I['id']) and _same_id(context.get('payer'), C['id'])
+            and _same_id(context.get('payee'), G['id'])):
+        run.bad('the item names other parties than its subrogation')
+    s['subrogation'] = {'guarantee_id': gid, 'call_id': cid, 'amount': a, 'applied': None}
+    me_id = run.ctx.get('me_id')
+    if role == 'payer':
+        held = [e for e in edges if e['R'] == me]
+        if len(edges) != 2 or len(held) != 1:
+            run.refuse('not_my_edge', 'the item does not show exactly one held edge to your key and the edge to the backer')
+        fe = held[0]
+        te = edges[1] if edges[0] is fe else edges[0]
+        if fe['your_role'] != 'creditor' or sorted(fe['slots']) != ['new', 'prior'] or te['your_role'] != 'payer' \
+                or te['slots'] != ['new'] or te['I'] != fe['I'] or te['ts'] != fe['ts']:
+            run.bad('a holder signs prior and new on its held edge and new on the edge to the backer, one issuer, one '
+                    'timestamp')
+        mine, other = fe, te
+        if C['pubkey'] != me or (me_id is not None and C['id'] != me_id):
+            run.refuse('not_my_edge', 'you are not the holder this subrogation names')
+        if te['R'] != G['pubkey'] or (te['recipient_id'] is not None and te['recipient_id'] != G['id']):
+            run.bad("the edge to the backer is not to the backer's key")
+    else:
+        if len(edges) != 1 or edges[0]['your_role'] != 'creditor' or sorted(edges[0]['slots']) != ['new', 'prior']:
+            run.bad('a backer signs prior and new on its one edge')
+        mine, other = edges[0], None
+        if G['pubkey'] != me or mine['R'] != me or (me_id is not None and G['id'] != me_id):
+            run.refuse('not_my_edge', 'you are not the backer this subrogation names')
+    if mine['I'] != I['pubkey'] or (mine['issuer_id'] is not None and mine['issuer_id'] != I['id']):
+        run.bad("the edges are not the issuer's notes this subrogation names")
+    if mine['I'] == me:
+        run.refuse('self_edge', 'a transfer edge from your key to itself')
+    T = mine['ts']
+    s['timestamp'], s['amount'] = T, a
+    if T % 1000 != TRANSFER_MS:
+        run.refuse('timestamp_domain', f'a transfer has a timestamp ending in 999 ms, not {T % 1000}')
+    before = mine['before']
+    if role == 'payer':
+        if before is None or before['total'] < a or mine['new'] != before['total'] - a:
+            run.refuse('amount_mismatch', f'your held claim must fall by exactly {a} {run.unit} (and cover it)')
+        if other['new'] != _before_total(other) + a:
+            run.refuse('amount_mismatch', f"the backer's claim must rise by exactly {a} {run.unit}")
+    elif mine['new'] != _before_total(mine) + a:
+        run.refuse('amount_mismatch', f'your claim must rise by exactly {a} {run.unit}')
+    if (before is not None and not run.verified(I['pubkey'], me, before)) \
+            or (other is not None and other['before'] is not None and not run.verified(I['pubkey'], G['pubkey'], other['before'])):
+        run.refuse('bad_prior_signature', "an edge state shown is not the issuer's signature")
+    run.fresh(T, [e['before']['timestamp'] for e in (mine, other) if e is not None and e['before'] is not None])
+    run.show(mine['edge'], before, mine=True)
+    run.add_edge(mine['edge'], 'creditor', _before_total(mine), mine['new'], T)
+    if other is not None:
+        run.show(other['edge'], other['before'], mine=False)
+        run.add_edge(other['edge'], 'payer', _before_total(other), other['new'], T)
+    run.subrogation_proof(role, gid, cid, a, T, parties, sc.get('honor_note'))
+    seen = run.one_subrogation(cid, gid, role, a, mine['edge'], before, T, item['id'])
+    p, m = run.policy('setoff', 'auto_clear')
+    if role == 'payee':
+        if m.get('may_accept_credit') is False:
+            run.refuse('policy_off', "your owner's mandate does not allow accepting credit")
+        run.refused_issuer(p, m, I['pubkey'], mine['issuer_id'] or _id_of(context.get('issuer')))
+    run.cap(p, a)
+    run.contract()
+    op = 'subrogation:' + item['id']
+    P, pt = _before_total(mine), (before['timestamp'] if before is not None else 0)
+    slots = [(slot_key(mine['edge'], 'prior'), I['pubkey'], me, P, T, pt), (slot_key(mine['edge'], 'new'), I['pubkey'], me, mine['new'], T)]
+    if other is not None:
+        slots.append((slot_key(other['edge'], 'new'), I['pubkey'], G['pubkey'], other['new'], T))
+    signed = run.no_reuse(op, slots)
+    done = {slot_key(e['edge'], x) for e in (mine, other) if e is not None for x in e['done']}
+    attempt = {'transfer_id': item['id'], 'edge': mine['edge'], 'prior': P, 'prior_timestamp': pt,
+               'prior_signature': before['signature'] if before is not None else None, 'total': mine['new'], 'timestamp': T}
+    return ([x for x in slots if x[0] not in done],
+            {'op': op, 'signed': signed, 'pending': [_pending(mine['edge'], mine['new'], T, 'transfer', item['id'], 'in')],
+             'attempt': None, 'attempts_seen': [],
+             'subrogation': {'call_id': cid, 'guarantee_id': gid, 'role': role, 'amount': a, 'attempt': attempt, 'seen': seen}})
+
+
 # ---------- helpers for the caller's records (no clock: signed_at is passed in) ----------
 def _sub(state, key):
     v = state.get(key)
@@ -1537,6 +1860,19 @@ def apply_write_ahead(state, write_ahead, signed_at=None):
         if any(k != mine and k not in seen for k in _attempt_keys(state, a['deal_id'])):
             raise WriteAheadConflict('transfer_window_open', 'another payment attempt of this deal was recorded '
                                                              'meanwhile; evaluate it again; nothing was signed')
+    sw = write_ahead.get('subrogation')       # fix inbox #139: this client's attempt at the call's subrogation
+    if sw:
+        subs = _sub(state, SUBROGATIONS_KEY)
+        rec = subs.get(sw['call_id'])
+        if rec is not None and not _subrogation_ok(rec):
+            raise ValueError("records_unreadable: state['subrogations'] holds a call that is not of its shape")
+        if rec is not None and rec.get('outcome') == 'applied':
+            raise WriteAheadConflict('already_subrogated', 'this call is recorded as subrogated; nothing was signed')
+        seen = set(sw.get('seen') or [])
+        if rec is not None and any(x['transfer_id'] not in seen and x['transfer_id'] != sw['attempt']['transfer_id']
+                                   for x in rec['attempts']):
+            raise WriteAheadConflict('transfer_window_open', 'another subrogation of this call was recorded meanwhile; '
+                                                             'evaluate it again; nothing was signed')
     for g in write_ahead['signed']:
         ps = g.get('prior_state')
         signed.setdefault(g['edge'], {})[str(g['timestamp'])] = dict({'op': g['op'], 'slots': dict(g['slots'])},
@@ -1548,6 +1884,73 @@ def apply_write_ahead(state, write_ahead, signed_at=None):
         keys = ('route', 'edge', 'prior', 'total', 'timestamp')
         if not any(isinstance(x, dict) and all(x.get(k) == a[k] for k in keys) for x in lst):
             lst.append(dict(a, signed_at=signed_at))
+    if sw:
+        rec = subs.get(sw['call_id'])
+        if rec is None:
+            rec = subs[sw['call_id']] = {'guarantee_id': sw['guarantee_id'], 'role': sw['role'], 'amount': sw['amount'],
+                                         'attempts': []}
+        if not any(x['transfer_id'] == sw['attempt']['transfer_id'] for x in rec['attempts']):
+            rec['attempts'].append(dict(sw['attempt'], signed_at=signed_at))
+
+
+def mark_subrogated(state, call_id, transfer_id=None):
+    """Fix inbox #139: record that this client's subrogation of call `call_id` applied (outcome 'applied', with the
+    transfer that applied when known): every later subrogation of the call is refused (already_subrogated). A call with
+    no record of mine gets none. True when it was new."""
+    subs = state.get(SUBROGATIONS_KEY)
+    if subs is None:
+        return False
+    if not isinstance(subs, dict):
+        raise ValueError(f'records_unreadable: state[{SUBROGATIONS_KEY!r}] is not a JSON object')
+    rec = subs.get(call_id)
+    if rec is None:
+        return False
+    if not _subrogation_ok(rec):
+        raise ValueError("records_unreadable: state['subrogations'] holds a call that is not of its shape")
+    if rec.get('outcome') == 'applied':
+        return False
+    rec['outcome'] = 'applied'
+    if isinstance(transfer_id, str) and _TRANSFER_ID_RE.match(transfer_id):
+        rec['applied_transfer_id'] = transfer_id
+    return True
+
+
+def subrogation_ended(state, ended):
+    """Fix inbox #139: what the server says of transfers of my subrogation attempts that ended (`ended` {transfer id:
+    state}, from GET /consents recently_resolved): 'applied' marks the call subrogated (mark_subrogated); another state
+    is kept on the attempt as server_ended (one_subrogation weighs an attempt in SERVER_UNAPPLIED as dead). Records
+    that are not of their shape are left alone. Returns the call ids changed."""
+    subs = state.get(SUBROGATIONS_KEY)
+    changed = []
+    for cid, rec in (subs.items() if isinstance(subs, dict) else ()):
+        if not _subrogation_ok(rec) or rec.get('outcome') == 'applied':
+            continue
+        for x in rec['attempts']:
+            st = ended.get(x['transfer_id'])
+            if st == 'applied':
+                mark_subrogated(state, cid, x['transfer_id'])
+                changed.append(cid)
+                break
+            if isinstance(st, str) and st != x.get('server_ended'):
+                x['server_ended'] = st
+                if cid not in changed:
+                    changed.append(cid)
+    return changed
+
+
+def subrogations_seen(state, seen):
+    """Fix inbox #139: the edge states a read showed (`seen` {edge: {(total, timestamp), ...}}, client.sync_edges):
+    a subrogation attempt of mine whose new state is among them applied (mark_subrogated). Records that are not of
+    their shape are left alone. Returns the call ids newly marked."""
+    subs = state.get(SUBROGATIONS_KEY)
+    out = []
+    for cid, rec in (subs.items() if isinstance(subs, dict) else ()):
+        if not _subrogation_ok(rec) or rec.get('outcome') == 'applied':
+            continue
+        x = next((x for x in rec['attempts'] if (x['total'], x['timestamp']) in seen.get(x['edge'], ())), None)
+        if x is not None and mark_subrogated(state, cid, x['transfer_id']):
+            out.append(cid)
+    return out
 
 
 def apply_findings(state, summary, me_pk=None):
@@ -1564,6 +1967,9 @@ def apply_findings(state, summary, me_pk=None):
     for deal_id, info in (summary.get('paid_deals') or {}).items():
         if mark_paid(state, deal_id, info['route'], info['edge'], info['total'], info['timestamp']):
             new.append(deal_id)
+    sub = summary.get('subrogation')            # fix inbox #139: an earlier attempt of mine for the call applied
+    if isinstance(sub, dict) and sub.get('applied'):
+        mark_subrogated(state, sub['call_id'], sub['applied'])
     return new
 
 

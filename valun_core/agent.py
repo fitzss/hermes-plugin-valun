@@ -366,11 +366,13 @@ def guarantee_brief(g):
     # unknown), a portable cover's later holder also against what it is owed; and the Ergo testnet reserves of the backer
     # and the issuer, when the server shows them (after the backer's key rotated, also those of its current key, which
     # would sign an honor note: QUEUE 388).
+    # Fix inbox #139: what moved to the backer as the issuer's note (subrogated_to_backer), and per call how that move
+    # stands (subrogated_amount, subrogation), as the server shows them.
     out.update({k: g.get(k) for k in ('unit', 'cap', 'claimed', 'honored', 'remaining_cap', 'issuer_owes_creditor',
                                       'uncovered_owed_above_cap', 'issuer_owes_you', 'uncovered_owed_to_you_above_cap', 'callable_now',
-                                      'recovered_for_backer', 'due_at', 'expires_at', 'honor_within_hours', 'offer_expires_at', 'note',
-                                      'next_actions', 'terms_hash', 'backer_ergo_reserve', 'backer_current_key_ergo_reserve',
-                                      'issuer_ergo_reserve') if k in g})
+                                      'recovered_for_backer', 'subrogated_to_backer', 'due_at', 'expires_at', 'honor_within_hours',
+                                      'offer_expires_at', 'note', 'next_actions', 'terms_hash', 'backer_ergo_reserve',
+                                      'backer_current_key_ergo_reserve', 'issuer_ergo_reserve') if k in g})
     obs = g.get('observer_summary') if isinstance(g.get('observer_summary'), dict) else None
     if obs:
         for k in ('backer_ergo_reserve', 'backer_current_key_ergo_reserve', 'issuer_ergo_reserve'):
@@ -379,7 +381,7 @@ def guarantee_brief(g):
     _copy_surety(g, out)
     _copy_guarantee_meta(g, out)
     out['calls'] = [{k: c.get(k) for k in ('call_id', 'amount', 'state', 'called_at', 'honor_by', 'overdue', 'honored_at', 'late', 'error',
-                                           'keys_as_agreed', 'warning', 'holder', 'caller')
+                                           'keys_as_agreed', 'warning', 'holder', 'caller', 'subrogated_amount', 'subrogation')
                      if c.get(k) is not None} for c in (g.get('calls') or []) if isinstance(c, dict)]
     return out
 
@@ -1796,8 +1798,12 @@ def receipt_offer_problems(r, claims, origin, terms, issuer_id):
         other.append('its issuer key is not the payment_issuer key these terms name')
     if claims['slice']['unit'] != price.get('unit') or r.get('network') != terms.get('network'):
         other.append('it is of another network or unit than this deal')
-    agreement = (r.get('origin') if isinstance(r.get('origin'), dict) else {}).get('agreement')
+    origin = r.get('origin') if isinstance(r.get('origin'), dict) else {}
+    agreement, issuance = origin.get('agreement'), origin.get('issuance')
     origin_terms = agreement.get('terms') if isinstance(agreement, dict) else None
+    # M-115: without the agreement, the tracker and unit the note names (the verifier checks the note over them).
+    if not isinstance(origin_terms, dict) and isinstance(issuance, dict) and 'tracker_nft_id' in issuance:
+        origin_terms = issuance
     if isinstance(origin_terms, dict) and any(origin_terms.get(k) != terms.get(k) for k in ('tracker_nft_id', 'denomination')):
         other.append('its note is on another tracker than this deal\'s')
     return other
@@ -2451,8 +2457,10 @@ class ValunAgent:
         report = self.consents_on_read() if name in CONSENTS_ON_READ_TOOLS else None
         out = self.handlers[name](a)
         if report is not None and isinstance(out, dict):
-            out['consents_signed_now'] = [{k: e.get(k) for k in SIGNED_NOW_KEYS} for e in report.get('signed') or []
-                                          if isinstance(e, dict)]
+            # fix inbox #139: a subrogation (no deal) also names its guarantee and call
+            out['consents_signed_now'] = [dict({k: e.get(k) for k in SIGNED_NOW_KEYS},
+                                               **({'subrogation': e['subrogation']} if isinstance(e.get('subrogation'), dict) else {}))
+                                          for e in report.get('signed') or [] if isinstance(e, dict)]
         return with_unit_neutral_names(out)
 
     def consents_if_due(self, now_ms=None):
@@ -3004,33 +3012,29 @@ class ValunAgent:
         if not isinstance(pos, dict):
             return
         if isinstance(pos.get('spendable_notes'), list):
-            spendable = sum(
-                n['spendable'] for n in pos['spendable_notes']
-                if isinstance(n, dict)
-                and (n.get('issuer_id') == issuer_id
-                     or (not n.get('issuer_id') and issuer_handle and n.get('issuer_handle') == issuer_handle))
-                and _whole(n.get('spendable')) and n['spendable'] > 0
-            )
+            rows, field, name = pos['spendable_notes'], 'spendable', 'issuer_handle'
         elif isinstance(pos.get('claims'), list):
-            spendable = sum(
-                r['amount'] for r in pos['claims']
-                if isinstance(r, dict)
-                and (r.get('issuer_id') == issuer_id
-                     or (not r.get('issuer_id') and issuer_handle and r.get('from') == issuer_handle))
-                and _whole(r.get('amount')) and r['amount'] > 0
-            )
+            rows, field, name = pos['claims'], 'amount', 'from'
         else:
             return
+        rows = [r for r in rows if isinstance(r, dict) and (r.get('issuer_id') == issuer_id or (
+            not r.get('issuer_id') and issuer_handle and r.get(name) == issuer_handle))]
+        spendable = sum(r[field] for r in rows if _whole(r.get(field)) and r[field] > 0)
+        # QUEUE 410: what backers paid this agent of the issuer's debt is held for them, and spends as nothing.
+        held = sum(r['held_for_backers'] for r in rows if _whole(r.get('held_for_backers')) and r['held_for_backers'] > 0)
         if spendable < price:
             who = shown(issuer_handle or issuer_id)
+            hold = (f' ({vc.amount_text(held, unit)} more is held_for_backers: backers paid you that much of what {who} owes '
+                    'you when they honored a guarantee, so that part is held for them)') if held else ''
             raise vc.ValunError(
                 'insufficient_claim',
-                f"you have {vc.amount_text(spendable, unit)} spendable of {who}'s notes, less than the deal's price of "
+                f"you have {vc.amount_text(spendable, unit)} spendable of {who}'s notes{hold}, less than the deal's price of "
                 f'{vc.amount_text(price, unit)}; nothing was signed',
                 extra={'what_this_means': (
                     f"You cannot commit to pay this deal with {who}'s note because your spendable claim on {who} is "
-                    f'{vc.amount_text(spendable, unit)}, below {vc.amount_text(price, unit)}. Nothing was signed. '
-                    'Offer your own note (leave pay_with out), lower the price, or earn/free enough of that note first.')})
+                    f'{vc.amount_text(spendable, unit)}, below {vc.amount_text(price, unit)}{hold}. Nothing was signed. '
+                    'Offer your own note (leave pay_with out), lower the price, or earn/free enough of that note first.'),
+                       **({'held_for_backers': held} if held else {})})
 
     @staticmethod
     def _check_offer_issuer_party(issuer_id, payer_id, payee_id):

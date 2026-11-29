@@ -50,7 +50,22 @@ PROOF_MEANS = ('Checked by your own client, offline: the signatures and hashes o
                'guarantee it relies on. A signature shows what a key signed; it does not show that the units are still held, '
                'that a note will be paid or that any collateral exists (live_collateral_proven_offline is false). '
                'verified_offline is true only when every check that applies passed and, for a note passed on to you, every '
-               'offered unit has a verified receipt.')
+               'offered unit has a receipt whose note and cover signatures verified. The agreement of the deal that issued '
+               'a passed-on note is its two parties\' to show: when they keep it private it is no check that applies, '
+               'origin_agreement_disclosed is false and limitations say what that leaves unproven. '
+               'instrument_verified_offline: the signatures of the offer, of each offered note and of every guarantee '
+               'relied on verified, whatever else is missing.')
+# M-115: a passed-on note's receipt whose only gap is the origin agreement (its two parties' private terms).
+AGREEMENT_PRIVATE = ('receipt {origin}: origin.agreement is not disclosed by the original deal parties (private deal terms); '
+                     'the Basis note signature{cover} verified offline')
+# M-114: an ended deal's offer is no longer live, so the server attaches no receipt pointers to it.
+ENDED_NO_RECEIPTS = ('this deal has already ended (status {status}), so the server no longer attaches live offer receipt '
+                     "pointers; use valun_deal or valun verify-receipt on the holder's current slice")
+# QUEUE 410 (QUEUE 400's floor on the client's side): the smallest redemption on chain, of one holder's claim on one key.
+REDEMPTION_MIN_NANOERG = 1_000_000
+REDEMPTION_FLOOR_WARNING = ('Face amount is below the 1,000,000 nanoERG (0.001 tERG) Ergo on-chain redemption minimum (the miner '
+                            'fee): it cannot be redeemed on chain alone until your claim on that key reaches 1,000,000 nanoERG '
+                            '(transfers and set-offs work at any amount).')
 COVER_MEANS = ('covered_for_you counts only cover whose signatures your client verified: portable cover of the units the offered '
                'payment would move (which units move is the server\'s unsigned FIFO statement), and guarantees naming you, '
                'above what the note issuer already owes you. Cover is a backer\'s promise to pay with its own note, not money '
@@ -72,7 +87,8 @@ MATCH_MEANS = ('Ranked by the reason each note gives the payee to accept it at p
                'owes), portable_cover_and_reserve, portable_cover (cover certain to move with it), issuer_reserve, then '
                'unbacked_discount_needed. payee_accepts reads only the payee\'s published credit policy (null: not '
                'published); the payee decides. Nothing was signed: add the service fields (you_add) to a candidate\'s '
-               'propose_args and call valun_propose.')
+               'propose_args and call valun_propose. A note whose units are held for the backers who paid you for its '
+               'issuer is listed too, with why_not held_for_backers.')
 
 
 # ---------- small helpers ----------
@@ -456,28 +472,35 @@ class _Offer:
 
     def read_receipts(self):
         """For a note passed on to you: each origin lot the payment would move (the deal view's note_receipt pointer),
-        its receipt checked offline, and its origin deal."""
+        its receipt checked offline, and its origin deal. receipts_whole: every offered unit is in a receipt read here."""
         self.receipts, self.origins, self.without, self.offered_units, self.limitations = [], {}, 0, None, []
+        self.not_evaluated, self.receipts_whole = None, False
         if self.kind != 'second_hand_note':
             return
         pointer = va.note_receipt_pointer(self.d)
         if pointer is None:
+            if self.phase == 'ended':
+                self.not_evaluated, self.without = 'deal_ended', None
+                self.problems.append(ENDED_NO_RECEIPTS.format(status=va.shown(self.status)))
+                return
             self.problems.append('the server names no note receipt for the offered units')
             self.without = self.face
             return
         self.without = _n(pointer.get('units_without_receipt')) or 0
         self.offered_units = _n(pointer.get('offered_units'))
         entries = _l(pointer.get('receipts'))
-        if len(entries) > va.RECEIPTS_READ_MAX:
+        whole = len(entries) <= va.RECEIPTS_READ_MAX
+        if not whole:
             self.problems.append(f'{len(entries) - va.RECEIPTS_READ_MAX} receipts were not read (at most {va.RECEIPTS_READ_MAX})')
         for entry in entries[:va.RECEIPTS_READ_MAX]:
             entry = _d(entry)
             origin, units = _deal_id(entry.get('origin_deal_id')), _n(entry.get('units'))
             if not (origin and units):
+                whole = False
                 self.problems.append('a note receipt pointer names no deal or units')
                 continue
             if origin in self.origins:      # the server lists each origin lot once: again would count its cover twice
-                self.failed = True
+                self.failed, whole = True, False
                 self.problems.append(f'receipt {origin}: the server lists it twice')
                 continue
             self.receipts.append(self.read_receipt(origin, units))
@@ -487,6 +510,7 @@ class _Offer:
         listed_units = sum(x['units'] for x in self.receipts)
         if listed_units + self.without < self.face:
             self.problems.append('the note receipts name fewer units than the price')
+        self.receipts_whole = whole and not self.without and listed_units >= self.face
 
     def read_receipt(self, origin, units):
         item = {'origin_deal_id': origin, 'units_offered': units}
@@ -508,15 +532,23 @@ class _Offer:
             if self.pi is None and registered and claims['issuer']['pubkey'] != registered:
                 other.append('its issuer key is not the issuer\'s registered key')
         failed = v['status'] == 'invalid' or bool(other)
+        missing = [x['check'] for x in v['signature_checks'] if x['ok'] is None]
+        # M-115: the origin deal's two parties keep their terms private, and everything else of the note verified.
+        private = not failed and v['instrument_verified'] is True and missing == ['origin.agreement']
         if failed:
             self.failed = True
             self.problems += [f'receipt {origin}: {x}' for x in [*v['errors'], *other]]
-        elif v['status'] == 'incomplete':
-            missing = ', '.join(x['check'] for x in v['signature_checks'] if x['ok'] is None)
-            self.problems.append(f'receipt {origin}: not disclosed: {missing}')
+        elif v['status'] == 'incomplete' and not private:
+            self.problems.append(f'receipt {origin}: not disclosed: {", ".join(missing)}')
         self.limitations += [x for x in v['limitations'] if x not in self.limitations]
+        if private:
+            portable = _d(_d(r).get('backing')).get('type') in PORTABLE
+            self.limitations.append(AGREEMENT_PRIVATE.format(
+                origin=origin, cover=' and the portable guarantee signatures were' if portable else ' was'))
         passed = sum(1 for x in v['signature_checks'] if x['ok'] is True) + (1 if claims and not other else 0)
-        item = {**va.note_receipt_item(v, item, other), 'checks_passed': passed, 'checks_total': len(v['signature_checks']) + 1}
+        item = {**va.note_receipt_item(v, item, other), 'checks_passed': passed, 'checks_total': len(v['signature_checks']) + 1,
+                'instrument_verified': v['instrument_verified'],
+                'origin_agreement_disclosed': _d(_d(r).get('origin')).get('agreement') is not None}
         return {**entry, 'item': item, 'receipt': r if isinstance(r, dict) else None, 'v': v, 'failed': failed}
 
     def read_portable(self):
@@ -628,6 +660,9 @@ class _Offer:
 
     def count_cover(self):
         self.sources, self.not_counted, self.offered_to_me = [], [], []
+        self.covered = 0
+        if self.not_evaluated:              # an ended deal: no live receipts to count cover from (accounting says so)
+            return
         portable = 0
         for x in self.receipts:
             portable += self.cover_of_receipt(x)
@@ -756,9 +791,18 @@ class _Offer:
             if isinstance(claims.get('collateral_observation'), dict) and gid not in observed:
                 observed.add(gid)
                 observations.append({'guarantee_id': gid, **claims['collateral_observation'], 'signed': False})
+        # QUEUE 410: a new note below the redemption floor. Warned of where a reserve may stand behind it (one shown locked,
+        # being refunded or unreadable, a counted shared reserve, or the server's own floor fields), as the server does.
+        below = self.unit == 'nanoERG' and self.kind != 'rollover' and self.face < REDEMPTION_MIN_NANOERG
+        held = [issuer, *(b.get('backer_ergo_reserve') for b in backers)]
+        self.floor_warned = below and (
+            any(isinstance(x, dict) and x.get('status') in ('locked', 'refund_pending', 'unavailable') for x in held)
+            or self.backing_level() == 'shared_reserve' or self.d.get('below_min_redemption') is True
+            or self.pi_view.get('below_min_redemption') is True or bool(_s(_d(self.d.get('labels')).get('redemption_floor'))))
         return {'issuer_ergo_reserve': issuer, 'backer_ergo_reserves': backers, 'collateral_observations': observations,
                 'live_collateral_proven_offline': False,
                 **({} if issuer else {'issuer_reserve_note': 'the server showed no reserve figure here: unknown, not none'}),
+                **({'min_redemption_nanoerg': REDEMPTION_MIN_NANOERG, 'below_min_redemption': True} if below else {}),
                 'shared_pool_caveat': SHARED_POOL_CAVEAT}
 
     def mandate_fit(self):
@@ -904,7 +948,7 @@ class _Offer:
                     'An own note has no below-face consideration, so a counter asks for a higher price.'))}
 
     def cover_option(self):
-        uncovered = 0 if self.kind == 'rollover' else self.face - self.covered
+        uncovered = 0 if self.kind == 'rollover' or self.not_evaluated else self.face - self.covered
         issuer = _ref(self.issuer_handle, self.issuer_id)
         me = _ref(_d(self.me.get('participant')).get('handle'), self.c.participant_id)
         why = None
@@ -961,11 +1005,21 @@ class _Offer:
             + sum(1 for x in guarantees if x['verified'])
         total = (0 if self.offer_check.get('checked') is None else 1) + sum(x['checks_total'] for x in receipts) + len(guarantees)
         problems = [*self.problems, *self.checks.problems]
-        verified = (not failed and not problems and total > 0 and passed == total
-                    and (self.kind != 'second_hand_note'
-                         or (bool(receipts) and all(x.get('status') == 'verified' and x.get('matches_this_offer') for x in receipts))))
+        second = self.kind == 'second_hand_note'
+        # Every signature of the instrument: the offer, each offered note and its cover, each guarantee relied on.
+        instruments = (not failed and (self.offer_check.get('checked') is None or self.offer_check.get('ok') is True)
+                       and all(x['verified'] for x in guarantees)
+                       and (not second or (self.receipts_whole and bool(receipts) and all(
+                           x.get('instrument_verified') is True and x.get('matches_this_offer') for x in receipts))))
+        # M-115: an origin agreement its two parties keep private is no check that applies. When nothing else is left, it
+        # is the one unavailable check of its receipt (a receipt with any other gap is a problem).
+        withheld = sum(1 for x in receipts if x.get('origin_agreement_disclosed') is False)
+        verified = instruments and not problems and total > 0 and passed + withheld == total
         offer = {k: v for k, v in self.offer_check.items() if k != 'terms_hash'}
-        return {'verified_offline': verified, 'checks_passed': passed, 'checks_total': total,
+        return {'verified_offline': verified, 'instrument_verified_offline': instruments,
+                'origin_agreement_disclosed': not second or (bool(receipts) and all(
+                    x.get('origin_agreement_disclosed') is True for x in receipts)),
+                'checks_passed': passed, 'checks_total': total,
                 'live_collateral_proven_offline': False, 'failed': failed, 'problems': problems, 'offer': offer,
                 'receipts': receipts, 'units_without_receipt': self.without,
                 'guarantees': [{k: v for k, v in x.items() if k != 'terms_hash'} for x in guarantees],
@@ -976,6 +1030,8 @@ class _Offer:
         if self.failed or self.checks.failed:
             out.append('A CHECK FAILED (cryptographic_proof.problems): do not sign these terms. No cover is counted.')
         out += [x for x in _l(self.d.get('warnings')) if isinstance(x, str)]
+        if self.floor_warned:
+            out.append(REDEMPTION_FLOOR_WARNING)
         move = _d(self.d.get('movability'))
         if move.get('movable') is False:
             out.append(f'The server says the offered note cannot move to you now (why_not: {va.shown(move.get("why_not"))}).')
@@ -998,7 +1054,9 @@ class _Offer:
             out = [f'{payer} offers to pay you by passing on {face} of {issuer}\'s note{priced}.']
         else:
             out = [f'{payer} offers to pay you {face} with its own note, issued when it accepts your delivery.']
-        if self.kind != 'rollover':
+        if self.not_evaluated:
+            out.append(f'Cover not evaluated: this deal has already ended (status {va.shown(self.status)}).')
+        elif self.kind != 'rollover':
             out.append(f'Covered for you: {vc.amount_text(self.covered, self.unit)} ({self.backing_level()}); not covered: '
                        f'{vc.amount_text(self.face - self.covered, self.unit)}.')
         if loop['closes_loop'] is True:
@@ -1008,7 +1066,9 @@ class _Offer:
             out.append('No loop on the public ledger.')
         out.append(f'Proof: {proof["checks_passed"]} of {proof["checks_total"]} checks passed offline'
                    + ('; A CHECK FAILED: do not sign these terms.' if proof['failed'] else
-                      '.' if proof['verified_offline'] else '; not everything could be verified.'))
+                      '.' if proof['verified_offline'] and proof['origin_agreement_disclosed'] else
+                      "; the origin deal's agreement was not disclosed by its parties, and every other check passed."
+                      if proof['verified_offline'] else '; not everything could be verified.'))
         out.append('Your limits: fit.' if fit['fits'] is True else
                    f'Your limits refuse it ({", ".join(fit["blocking"])}).' if fit['fits'] is False else
                    'Your limits: not fully checked by your client.')
@@ -1025,12 +1085,15 @@ class _Offer:
         proof = self.proof()
         face, cons, covered = self.face, self.consideration, self.covered
         new = self.kind != 'rollover'
+        # M-114: an ended deal's cover is not evaluated (None), never shown as 0.
+        counted = self.not_evaluated is None
         accounting = {'unit': self.unit, 'face_amount': face, 'consideration_amount': cons, 'discount_spread': face - cons,
                       'implied_pct_of_face': va.pct_of_face(cons, face),
                       **({'implied_pct_display': va.pct_display(cons, face)} if va.below_pct_floor(cons, face) else {}),
-                      'covered_for_you': covered, 'backing_level': self.backing_level(),
-                      'uncovered_after_cover': face - covered if new else 0,
-                      'uncovered_consideration_after_cover': max(0, cons - covered) if new else 0,
+                      'covered_for_you': covered if counted else None, 'backing_level': self.backing_level(),
+                      'uncovered_after_cover': None if not counted else face - covered if new else 0,
+                      'uncovered_consideration_after_cover': None if not counted else max(0, cons - covered) if new else 0,
+                      **({} if counted else {'cover_not_evaluated_reason': self.not_evaluated}),
                       'cover_sources': self.sources, 'cover_not_counted': self.not_counted,
                       'cover_means': COVER_MEANS, 'loop_fit': loop, 'ergo_reserves': reserves, 'mandate_fit': fit,
                       'decision_options': self.options(fit), 'means': ACCOUNTING_MEANS}
@@ -1127,12 +1190,15 @@ class _Match:
                 'record': _d(card).get('record')}
 
     def spendable(self):
-        """The notes this agent holds that it can spend now (position.spendable_notes, else its claims)."""
+        """The notes this agent holds that it can spend now (position.spendable_notes, else its claims), and those it
+        cannot spend because their units are held for backers (QUEUE 410: listed, with why_not held_for_backers)."""
         rows = self.position.get('spendable_notes')
         if not isinstance(rows, list):
             rows = [{'issuer_id': x.get('issuer_id'), 'issuer_handle': x.get('from'), 'issuer_pubkey': x.get('issuer_pubkey'),
-                     'spendable': x.get('amount')} for x in _l(self.position.get('claims')) if isinstance(x, dict)]
-        return [x for x in rows if isinstance(x, dict) and _pid(x.get('issuer_id')) and (_n(x.get('spendable')) or 0) > 0
+                     'spendable': x.get('amount'), 'held_for_backers': x.get('held_for_backers')}
+                    for x in _l(self.position.get('claims')) if isinstance(x, dict)]
+        return [x for x in rows if isinstance(x, dict) and _pid(x.get('issuer_id'))
+                and ((_n(x.get('spendable')) or 0) > 0 or (_n(x.get('held_for_backers')) or 0) > 0)
                 and x['issuer_id'] != self.c.participant_id]
 
     def handle_of(self, pid, default=None):
@@ -1295,9 +1361,11 @@ class _Match:
         why = []
         if not _s(m.get('pay_with_held_notes')) or m.get('pay_with_held_notes') == 'never':
             why.append('pay_with_held_notes')
-        spendable = row['spendable']
+        spendable, for_backers = _n(row.get('spendable')) or 0, _n(row.get('held_for_backers')) or 0
         if spendable < self.amount:
             why.append('insufficient_claim')
+            if for_backers:                 # what backers paid you of this issuer's debt is held for them
+                why.append('held_for_backers')
         if row.get('issuer_consents') == 'unavailable':
             why.append('issuer_cannot_consent')
         parties = m.get('counterparties')
@@ -1307,7 +1375,10 @@ class _Match:
             why.append('pay_with_is_payee')
         handle = _s(row.get('issuer_handle')) or self.handle_of(issuer)
         pubkey = _s(row.get('issuer_pubkey')) or _d(self.people.get(issuer)).get('pubkey')
-        return self.candidate(issuer, handle, pubkey, spendable, why, False)
+        out = self.candidate(issuer, handle, pubkey, spendable, why, False)
+        if for_backers:
+            out['held_for_backers'] = for_backers
+        return out
 
     def rank_key(self, x):
         loop, cover = x['loop_fit'], x['portable_cover']

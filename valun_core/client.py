@@ -102,11 +102,15 @@ def retired_pilot(state, server_network):
 #   guarantee_honors (fix inbox #18) {guarantee_id: {cap, calls: {call_id: {amount, state ('pending', 'honored' or
 #             'failed'), total, timestamp}}}}: the calls this client honored or is honoring as a backer, so it never pays
 #             beyond the cap it signed, whatever a server shows.
+#   subrogations (fix inbox #139) {call_id: {guarantee_id, role ('payer': the holder; 'payee': the backer), amount,
+#             attempts [{transfer_id, edge, prior, prior_timestamp, prior_signature, total, timestamp, signed_at,
+#             server_ended?}], outcome? ('applied'), applied_transfer_id?}}: the subrogations of guarantee calls this
+#             client signed (novation.py), so it never signs a second one of a call that could also apply.
 #   sandbox_tour_done (for the agent layer, 0.7.2) the participant id whose sandbox tour valun_status saw done: its
 #             sandbox_next_steps then stays done (agent.TOUR_DONE_KEY).
 CORE_STATE_KEYS = ('issued', 'records', 'signed', 'novated_edges', 'transfer_attempts', 'approved_payments', 'consent_policy',
                    'consent_loop', 'consents_last_run_ms', 'consent_log', 'pins', 'journal_seq', 'consents_last_safe_run_ms',
-                   'consent_roles_declared', 'guarantee_honors', 'sandbox_tour_done')
+                   'consent_roles_declared', 'guarantee_honors', 'sandbox_tour_done', 'subrogations')
 # Timestamp residues (ts mod 1000) the v3 tracker keeps for other operations: an ordinary note never uses them.
 RESERVED_MS_FROM = 995
 
@@ -131,7 +135,10 @@ _ORIGIN_DEAL_ID_RE = re.compile(r'vd_[A-Za-z0-9_.:-]{1,61}\Z')
 GUARANTEE_HONORS_KEY = 'guarantee_honors'    # state[...][guarantee_id] = {cap, calls: {call_id: {amount, state, total, timestamp}}}
 # Circulating credit (PROTOCOL.md 18; design 4.1, 6.3, 6.6, 11).
 FEATURES_HEADER = 'X-Valun-Features'          # 'consents/1;roles=<roles>', sent once /info lists circulation/1
-CONSENT_ROLES = (('setoff', 'setoff'), ('as_issuer', 'issuer'), ('as_new_creditor', 'creditor'))   # (policy flag, header role)
+# (policy flag, header role). Fix inbox #139: the set-off flag also signs subrogations (the holder's and the backer's
+# consent to move what a backer paid for to it: like a set-off, it moves only what was paid for already), declared as
+# the role 'subrogation'; a server that does not know the role ignores it.
+CONSENT_ROLES = (('setoff', 'setoff'), ('as_issuer', 'issuer'), ('as_new_creditor', 'creditor'), ('setoff', 'subrogation'))
 # The consent roles (novation.ROLES) a run before a read-only tool may sign (decision D-3 a): a set-off (member; it
 # leaves the net position unchanged by construction) and a payment to me by transfer (payee: a new creditor, signed
 # only as the standing policy allows). Never issuer or payer. VALUE_SAFE_HEADER_ROLES: the same as header roles.
@@ -650,7 +657,8 @@ def verify_note(issuer_pubkey, recipient_pubkey, total, timestamp, signature, tr
 
 def consent_roles(policy):
     """The consent roles a local consent policy signs by itself, as the capability header names them: a subset of
-    ('setoff', 'issuer', 'creditor'), in that order. An absent or malformed policy signs none (design 6.6)."""
+    ('setoff', 'issuer', 'creditor', 'subrogation'), in that order (setoff also signs subrogations, fix inbox #139). An
+    absent or malformed policy signs none (design 6.6)."""
     if not isinstance(policy, dict):
         return []
     return [role for flag, role in CONSENT_ROLES if policy.get(flag) is True]
@@ -4459,9 +4467,14 @@ class Client:
         that are not collecting, that have nothing left for me to sign, whose deal could not be read now, whose posting
         failed, or whose signatures came back as stale revisions wait for a later run.
 
+        A subrogation (fix inbox #139; the payer is the holder of an honored guarantee call, the payee its backer, and
+        nothing pays a deal) is checked against the guarantee it names (_consent_subrogation) and this client's own
+        records; one that cannot be decided now waits (novation.SUBROGATION_WAIT_CODES), and the end states of the
+        subrogations this client signed are taken from the answer's recently_resolved (_subrogations_resolved).
+
         Returns {signed: [entry], refused: [entry], waiting: [entry]}, entry = {id, kind, role, deal_id, amount,
         your_net_change_PC, your_total_owed_change_PC, code, reason} (signed entries add state and rejected; an entry
-        whose request failed adds error). What the server wrote reaches an entry only in a checked form (_consent_entry:
+        whose request failed adds error; a subrogation's adds subrogation {guarantee_id, call_id}). What the server wrote reaches an entry only in a checked form (_consent_entry:
         ids as novation.shown_id, kind and role from their lists, error codes and states as plain words, ^[a-z_]{1,40}$,
         else None; a waiting item's own state is not quoted); a waiting entry's code may be internal_error (the item
         raised something unexpected). Each decision is appended to consent_log (the last CONSENT_LOG_MAX), and
@@ -4489,6 +4502,7 @@ class Client:
             items = data.get('consents') if isinstance(data, dict) else None
             if not isinstance(items, list):
                 raise ValunError('bad_response', 'GET /consents did not answer {consents: [...]}')
+            self._subrogations_resolved(data)
             if any(not skipped(item) for item in items):
                 mandate = _mandate_of(self.me())
                 run = {'deals': {}, 'edges': None, 'read': False, 'issuer_ids': None}
@@ -4521,21 +4535,30 @@ class Client:
 
     def _consent(self, item, policy, mandate, features, now, run, read_back, refuse=True):
         """process_consents() for one item: (bucket, entry). refuse False (a value_safe_only run): an item the evaluator
-        refuses is not refused at the server; it waits, with the evaluator's code, for a full run."""
+        refuses is not refused at the server; it waits, with the evaluator's code, for a full run. A subrogation (fix
+        inbox #139: a payer or payee item whose context names subrogation, no deal) is checked against the guarantee it
+        names, read and verified here (_consent_subrogation), with this client's own records of its subrogations and
+        honors; one the evaluator cannot decide now (novation.SUBROGATION_WAIT_CODES) waits instead of being refused,
+        and one the server answers applied is recorded as subrogated (novation.mark_subrogated)."""
         if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not item['id']:
             return 'waiting', self._consent_entry(item, None, code='bad_consent', reason='a consent item without an id')
         if item.get('state') != 'collecting':
             return 'waiting', self._consent_entry(item, None, reason='the item is not collecting signatures')
         roles = item.get('your_roles')
         role = roles[0] if isinstance(roles, list) and len(roles) == 1 else None
-        deal, payee_pk, issuer_ids = None, None, None
+        context = item.get('context')
+        subrogation = role in ('payer', 'payee') and isinstance(context, dict) and context.get('subrogation') is not None
+        deal, payee_pk, issuer_ids, proof = None, None, None, None
         problem = nv.contract_problem(getattr(self, '_novation', None)) if role in ('payer', 'payee') else None
         if problem:                             # tracker v3.2: a prior slot is signed for that contract only (fail closed)
             return 'waiting', self._consent_entry(item, None, code='feature_unavailable',
                                                   reason=problem + '; nothing was signed or refused')
         if role in ('payer', 'payee'):
             try:
-                deal, payee_pk = self._consent_deal(item, role, run)
+                if subrogation:
+                    proof = self._consent_subrogation(item, role, run)
+                else:
+                    deal, payee_pk = self._consent_deal(item, role, run)
                 if role == 'payee':
                     issuer_ids = self._consent_issuer_ids(run)
             except ValunError as e:             # the deal or the directory could not be read now: decide on a later run
@@ -4552,14 +4575,18 @@ class Client:
             if role == 'payer' and deal is not None:
                 ap = state.get('approved_payments')
                 approved = ap.get(deal['deal_id']) if isinstance(ap, dict) else None
+            extra = ({'subrogation': proof, 'subrogations': state.get(nv.SUBROGATIONS_KEY),
+                      'guarantee_honors': state.get(GUARANTEE_HONORS_KEY)} if subrogation else {})
             return nv.evaluate_consent(item, self._ctx(
                 state, now, features, consent_policy=eff_policy,
                 mandate=mandate, deal=deal, payee_current_pk=payee_pk, approved_quote_digest=approved, edges=edges,
-                issuer_ids=issuer_ids))
+                issuer_ids=issuer_ids, **extra))
         r = self._decide(evaluate, signed_at, edges=run['edges']['edges'] if run['edges'] else None, read_back=read_back)
-        if not r['ok'] and policy_absent[0] and r['code'] == 'policy_off' and role != 'payer':
+        if not r['ok'] and policy_absent[0] and r['code'] == 'policy_off' and (role != 'payer' or subrogation):
             return 'waiting', self._consent_entry(item, r, code='policy_absent',
                                                   reason='no local consent_policy in this store; nothing was signed or refused')
+        if not r['ok'] and subrogation and r['code'] in nv.SUBROGATION_WAIT_CODES:
+            return 'waiting', self._consent_entry(item, r)      # undecidable now: neither signed nor refused
         if not r['ok'] and not refuse:
             return 'waiting', self._consent_entry(item, r, reason='refused only by a consent run before a tool call that '
                                                                   'is not read-only')
@@ -4604,6 +4631,9 @@ class Client:
             self._settle(lambda st: _guarded(nv.mark_paid, st, a['deal_id'], a['route'], a['edge'], a['total'], a['timestamp']))
         if answer == 'applied' and not rejected:     # fix inbox #86: the item applied, so its new states are the edges' now
             self._settle(lambda st: self._applied_states(st, r['write_ahead']['pending'], sigs))
+        sw = r['write_ahead'].get('subrogation')
+        if answer == 'applied' and sw:               # fix inbox #139: the call is subrogated; never sign it again
+            self._settle(lambda st: _guarded(nv.mark_subrogated, st, sw['call_id'], item['id']))
         if rejected:
             return 'waiting', self._consent_entry(item, r, code='stale_revision', state=answer, rejected=rejected,
                                                   reason='an edge was regenerated while you signed; it is signed again on a later run')
@@ -4643,6 +4673,54 @@ class Client:
         run['deals'][key] = out
         return out
 
+    def _consent_subrogation(self, item, role, run):
+        """Fix inbox #139: the guarantee a subrogation consent names (context.subrogation.guarantee_id), read (GET
+        /guarantees/{id}, once per run) and checked here (verify_guarantee: its terms hash, protocol, network, tracker
+        and unit, the backer's offer and the creditor's acceptance signatures; this client its holder, the creditor or a
+        portable guarantee's holder, for the payer role, its backer for the payee role): {guarantee_id, terms_hash,
+        terms, role, calls}, for novation to check the call, the honor and the honor note against offline; or {problem:
+        code} when it does not check out (novation then refuses bad_proof). ValunError when the server cannot be read
+        now (the item then waits)."""
+        sc = item['context']['subrogation']
+        gid = sc.get('guarantee_id') if isinstance(sc, dict) else None
+        if not isinstance(gid, str) or not nv.GUARANTEE_ID_RE.match(gid):
+            return {'problem': 'bad_consent'}
+        cache = run.setdefault('guarantees', {})
+        if (gid, role) in cache:
+            return cache[(gid, role)]
+        try:
+            g = self.guarantee(gid)
+            chk = self.verify_guarantee(g, ('creditor', 'holder') if role == 'payer' else 'backer')
+            out = {'guarantee_id': gid, 'terms_hash': chk['terms_hash'], 'terms': chk['terms'], 'role': chk['role'],
+                   'calls': g['calls'] if isinstance(g.get('calls'), list) else []}
+        except ValunError as e:
+            if _transient(e):
+                raise
+            out = {'problem': _server_word(e.code) or 'bad_response'}
+        except (KeyError, TypeError, ValueError, AttributeError):
+            out = {'problem': 'bad_response'}
+        cache[(gid, role)] = out
+        return out
+
+    def _subrogations_resolved(self, data):
+        """Fix inbox #139: what GET /consents recently_resolved says of the transfers of the subrogation attempts this
+        client signed (novation.subrogation_ended: 'applied' marks the call subrogated; another end state is kept as
+        the attempt's server_ended). Written only when this profile records such an attempt and the answer names it."""
+        subs = self.state.get(nv.SUBROGATIONS_KEY)
+        resolved = data.get('recently_resolved') if isinstance(data, dict) else None
+        if not (isinstance(subs, dict) and subs and isinstance(resolved, list)):
+            return
+        mine = {x.get('transfer_id') for rec in subs.values() if isinstance(rec, dict) and isinstance(rec.get('attempts'), list)
+                for x in rec['attempts'] if isinstance(x, dict)}
+        ended = {}
+        for x in resolved:
+            if isinstance(x, dict) and x.get('kind') == 'transfer' and nv.shown_id(x.get('id')) and x['id'] in mine:
+                st = _server_word(x.get('state'))
+                if st:
+                    ended[x['id']] = st
+        if ended:
+            self._settle(lambda state: nv.subrogation_ended(state, ended))
+
     def _consent_issuer_ids(self, run):
         """{public key: participant id} of the active participants the public directory lists (GET /participants; one
         read per run), each key that exactly one of them holds: the ids a payee's issuer lists are checked against
@@ -4676,6 +4754,9 @@ class Client:
              'your_net_change_PC': s.get('your_net_change_PC'),
              'your_total_owed_change_PC': s.get('your_total_owed_change_PC'), 'code': (r or {}).get('code'),
              'reason': s.get('reason')}
+        sub = s.get('subrogation')              # fix inbox #139: ids the evaluator checked (vg_..., vgc_...)
+        if isinstance(sub, dict):
+            e['subrogation'] = {'guarantee_id': sub.get('guarantee_id'), 'call_id': sub.get('call_id')}
         e.update(more)
         return e
 
@@ -4898,6 +4979,7 @@ class Client:
                     if _attempt_shape(a) and (a['total'], a['timestamp']) in seen.get(a['edge'], ()) \
                             and _guarded(nv.mark_paid, state, deal_id, a['route'], a['edge'], a['total'], a['timestamp']):
                         out['paid_deals'].append(deal_id)
+            nv.subrogations_seen(state, seen)   # fix inbox #139: a subrogation of mine that applied
             out['pruned'] = self._prune(state, now, {edge: st for edge, (st, _b) in current.items()}, doubtful)
             state['journal_seq'] = next_seq
             return out

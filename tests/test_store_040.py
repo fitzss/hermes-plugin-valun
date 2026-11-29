@@ -68,6 +68,8 @@ VALUES = {
                                                                               'timestamp': 1700000000997}}}},
     # 0.7.2: the participant whose sandbox tour valun_status saw done (agent.TOUR_DONE_KEY)
     'sandbox_tour_done': 'vp_5a5a5a5a5a5a',
+    # 0.8.1 (fix inbox #139): one subrogation per honored guarantee call.
+    'subrogations': {'vg_' + '1' * 16 + ':vgc_' + '2' * 16: {'state': 'subrogated', 'amount': 5}},
 }
 
 
@@ -318,7 +320,7 @@ class ConsentPolicy(Folder):
         self.assertEqual(s.state['consent_policy'], self.POLICY)
         c = vc.Client(s)
         c._advertised = ['bound_notes/1', 'circulation/1']
-        self.assertEqual(c.features_header(), 'consents/1;roles=setoff,issuer')
+        self.assertEqual(c.features_header(), 'consents/1;roles=setoff,issuer,subrogation')
 
     def test_the_config_flags_are_the_owners_switches(self):
         tools.HermesStore(Ctx(process_consents=True)).update(lambda state: state.update(consent_policy=dict(self.POLICY)))

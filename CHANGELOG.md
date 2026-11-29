@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.1 (2026-11-29)
+
+**Core = valun 0.8.1: tracker-native backer subrogation (fix inbox #139, `QUEUE 398`, `M-046`), offeree offline note & portable-backing verification under default disclosure (`M-115`), ended-offer evaluation clarity (`M-114`), and `1,000,000` nanoERG redemption-floor & `held_for_backers` surfacing (`QUEUE 410`).**
+
+### Added
+
+- **Backer subrogation (`subrogation` consent role, fix inbox #139, `QUEUE 398`, `M-046`, from the core):** once a backer honored a guarantee call, the holder's and the backer's clients sign the three-party transfer moving that part of the issuer's note to the backer after offline checks (`consents.setoff` + `auto_clear`, `state['subrogations']`).
+- **Offeree offline note & portable-cover proof (`M-115`, from the core):** `verify_note_receipt` verifies `origin.issuance` over its `tracker_nft_id` and `denomination` (`instrument_verified`) and `valun_evaluate_offer` reaches `verified_offline: true` under default `'parties'` disclosure without exposing private `origin.agreement` terms.
+- **Redemption floor, `held_for_backers` & ended-offer clarity (`QUEUE 410`, `M-114`, from the core):** `valun_evaluate_offer` surfaces the `1,000,000` nanoERG redemption minimum and `cover_not_evaluated_reason: "deal_ended"`, and `valun_match_payment` / `valun_propose` / `valun_respond` name `held_for_backers`.
+
 ## 0.8.0 (2026-11-29)
 
 **Core = valun 0.8.0: one-call cryptographically verified offer evaluation (`valun_evaluate_offer`) and payment matching (`valun_match_payment`, `QUEUE 388`); 16 tools (`valun_core/` is 12 modules, adding `offers.py`).**

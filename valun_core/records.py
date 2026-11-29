@@ -234,6 +234,10 @@ NOTE_RECEIPT_LIMITS = (
     "Whoever passed this receipt to you could have changed or left out its unsigned parts: read it from the server "
     "yourself.",
 )
+# A receipt without the origin agreement (its two parties keep their deal private: M-115).
+NOTE_RECEIPT_NO_AGREEMENT = (
+    "The origin deal's agreement is not in this receipt: its two parties keep their deal's terms private, so nothing "
+    "here shows that deal's price or payee, or that the issuer agreed to it.")
 _MAX_SAFE = 2 ** 53 - 1
 
 
@@ -307,6 +311,7 @@ class _Receipt:
         self.vb, self.vc = vb, vc
         self.checks, self.errors, self.missing = [], [], []
         self.surety = None                      # a valun-guarantee/3 proof's terms, once its /3 fields check
+        self.note_net = None                    # without the agreement: the tracker and unit the note names (M-115)
 
     def check(self, name, ok, detail):
         self.checks.append({'check': name, 'ok': ok, 'detail': detail})
@@ -424,7 +429,9 @@ class _Receipt:
         return {'terms': terms, 'payer': payer, 'payee': payee, 'amount': amount}
 
     def issuance(self, issuance, agreement):
-        """The issuer's Basis note for the deal, over the message rebuilt with the agreement's tracker and unit."""
+        """The issuer's Basis note for the deal, over the message rebuilt with the agreement's tracker and unit; without the
+        agreement, with the tracker and unit the note names (servers name them since M-115; they must be this network's).
+        An older server's note names neither, and cannot be checked without the agreement."""
         if issuance is None:
             self.check('origin.issuance', None, 'not in this receipt (not disclosed)')
             return
@@ -436,26 +443,38 @@ class _Receipt:
         if not (self.valid_key(i) and self.valid_key(r)) or total is None or ts is None:
             self.check('origin.issuance.fields', False, 'two keys, a positive total and a timestamp')
             return
+        named = 'tracker_nft_id' in issuance or 'denomination' in issuance
+        net = {k: issuance.get(k) for k in ('tracker_nft_id', 'denomination')} if named else None
         problems = []
         if i != self.issuer['pubkey']:
             problems.append("the note is not under the issuer's key")
+        if net and not self.network_terms(net, self.network):
+            problems.append("the tracker or denomination the note names is not this network's")
         if agreement:
             if i != agreement['payer']['pubkey'] or r != agreement['payee']['pubkey']:
                 problems.append("the note's keys are not the agreement's payer and payee")
             if agreement['amount'] is not None and total < agreement['amount']:
                 problems.append("the pair's total is less than the deal's price")
-        self.check('origin.issuance.parties_and_units', not problems, '; '.join(problems) or "the note of the agreement's payer to its payee")
-        if not agreement:
+            if net and any(net[k] != agreement['terms'].get(k) for k in net):
+                problems.append('the note names another tracker or unit than the agreement')
+        elif self.slice['amount'] > total:
+            problems.append("the slice is larger than the pair's total the note signs")
+        self.check('origin.issuance.parties_and_units', not problems, '; '.join(problems) or (
+            "the note of the agreement's payer to its payee" if agreement else "the note of the receipt's issuer, at least the slice"))
+        terms = agreement['terms'] if agreement else net
+        if terms is None:
             self.check('origin.issuance.signature', None, 'the agreement that names its tracker and unit is missing')
             return
-        terms = agreement['terms']
         if not self.network_terms(terms, self.network):
             self.check('origin.issuance.signature', False, 'no tracker and unit to rebuild the note message with')
             return
+        if not agreement:
+            self.note_net = {'tracker_nft_id': terms['tracker_nft_id'], 'denomination': terms['denomination']}
         message = self.vb.note_message(bytes.fromhex(i), bytes.fromhex(r), total, ts, bytes.fromhex(terms['tracker_nft_id']),
                                        terms['denomination'])
         self.signature('origin.issuance.signature', issuance.get('signature'), message, i,
-                       "the issuer's Basis note over (issuer, recipient, total, timestamp)")
+                       "the issuer's Basis note over (issuer, recipient, total, timestamp)"
+                       + ('' if agreement else ', on the tracker and unit the note names'))
 
     def guarantee(self, backing, agreement):
         """A portable guarantee: that it backs this deal's note, its hash and both signatures, and for valun-guarantee/3
@@ -501,6 +520,9 @@ class _Receipt:
         if agreement:
             if any(terms.get(k) != agreement['terms'].get(k) for k in ('tracker_nft_id', 'denomination')):
                 problems.append("another tracker or unit than the deal's")
+        elif self.note_net:
+            if any(terms.get(k) != v for k, v in self.note_net.items()):
+                problems.append("another tracker or unit than the note's")
         elif not self.network_terms(terms, self.network):
             problems.append("the tracker or denomination is not this network's")
         self.check('backing.parties_and_units', not problems, '; '.join(problems) or 'its scope, deal, issuer, cap and unit')
@@ -528,12 +550,12 @@ class _Receipt:
         if keys[0] != self.issuer['pubkey'] or ts % 1000 != 999 or x < amount or px >= ts or py >= ts or y + amount > _MAX_SAFE:
             self.check(f'{name}.fields', False, "not a well-formed transfer of this issuer's note")
             return
-        if not agreement or not self.network_terms(agreement['terms'], self.network):
+        terms = agreement['terms'] if agreement and self.network_terms(agreement['terms'], self.network) else self.note_net
+        if not terms:
             self.check(f'{name}.signatures', None, 'the agreement that names the tracker and unit is missing')
             return
-        terms = agreement['terms']
         if t.get('denomination') != terms['denomination']:
-            self.check(f'{name}.fields', False, "another unit than the deal's")
+            self.check(f'{name}.fields', False, "another unit than the deal's" if agreement else "another unit than the note's")
             return
         nft, denomination = bytes.fromhex(terms['tracker_nft_id']), terms['denomination']
         issuer = bytes.fromhex(keys[0])
@@ -681,6 +703,8 @@ class _Receipt:
             limits.append('Its backing stays with one creditor: it does not follow a transfer to you.')
         if kind in ('ergo_reserve', 'sats_htlc_lock'):
             limits.append('Reserve evidence has no verifier yet: it is unverified. Do not treat the note as funded.')
+        if origin.get('agreement') is None:
+            limits.append(NOTE_RECEIPT_NO_AGREEMENT)
         if agreement and holder['id'] != agreement['payee']['id'] and not chain:
             limits.append("No signature in this receipt shows how the units reached this holder (it is not the deal's payee).")
         if chain:
@@ -697,16 +721,18 @@ class _Receipt:
 
 def verify_note_receipt(receipt, now_ms=None):
     """Check a valun-note-receipt/1 offline. Returns
-      {'valid', 'status', 'signature_checks', 'errors', 'server_claims', 'reserve_proof', 'live_collateral_proven_offline',
-       'limitations'}
+      {'valid', 'status', 'instrument_verified', 'signature_checks', 'errors', 'server_claims', 'reserve_proof',
+       'live_collateral_proven_offline', 'limitations'}
     status: 'verified' (every piece of evidence it claims is there and checks), 'incomplete' (some is not there: an absent
     proof is unavailable, never valid) or 'invalid' (something is malformed, mismatched or does not verify). valid is
-    status == 'verified'. signature_checks: [{check, ok (True, False, or None: unavailable), detail}]. server_claims: what
-    only the server says (None when the receipt cannot be read). reserve_proof: 'unavailable' (none in the receipt) or
-    'unverified' (reserve or HTLC evidence, or a signed shared reserve reference: no offline verifier).
-    live_collateral_proven_offline is always False: signatures never show a box's state. now_ms: the time the signed
-    dates are judged at (default:
-    this computer's clock). It reads no network and does not raise for a malformed receipt."""
+    status == 'verified'. instrument_verified (M-115): the signatures of the note itself verified, nothing failed, and
+    nothing is missing but the origin agreement (its two parties may keep their deal private): the issuer's note and,
+    for portable cover, the guarantee's hash and both signatures. signature_checks: [{check, ok (True, False, or None:
+    unavailable), detail}]. server_claims: what only the server says (None when the receipt cannot be read).
+    reserve_proof: 'unavailable' (none in the receipt) or 'unverified' (reserve or HTLC evidence, or a signed shared
+    reserve reference: no offline verifier). live_collateral_proven_offline is always False: signatures never show a
+    box's state. now_ms: the time the signed dates are judged at (default: this computer's clock). It reads no network
+    and does not raise for a malformed receipt."""
     from . import basis as vb
     from . import client as vc
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
@@ -720,9 +746,15 @@ def verify_note_receipt(receipt, now_ms=None):
     terms = backing.get('terms') if isinstance(backing.get('terms'), dict) else {}
     referenced = (backing.get('type') in ('ergo_reserve', 'sats_htlc_lock')
                   or (backing.get('type') == 'portable_guarantee_v3' and terms.get('backing_level') == 'shared_reserve'))
+    passed = {c['check'] for c in report.checks if c['ok'] is True}
+    portable = isinstance(backing.get('type'), str) and backing['type'] in PORTABLE_BACKING
+    instrument = (not report.errors and all(m.startswith('origin.agreement') for m in report.missing)
+                  and 'origin.issuance.signature' in passed
+                  and (not portable or all(f'backing.{k}' in passed for k in ('terms_hash', 'offer_signature', 'accept_signature'))))
     return {
         'valid': status == 'verified',
         'status': status,
+        'instrument_verified': instrument,
         'signature_checks': report.checks,
         'errors': report.errors,
         'server_claims': claims,
