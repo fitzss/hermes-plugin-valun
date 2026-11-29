@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.3 (2026-11-29)
+
+**Core = valun 0.8.3: `Client.card(who, proof=True)` & `Client.backer(who)` (#90 Phase 1, #93), plus explicit `offer_open` and `evaluated_terms_source` on `valun_evaluate_offer` (`QUEUE 418`).**
+
+### Added
+
+- **Card anchor-proof & backer underwriting reads (`#90`, `#93`, from the core):** `Client.card(..., proof=True)` requests `anchor_proof` (`valun-card-proof/1`) and `Client.backer(who)` reads public backer underwriting records.
+- **`QUEUE 418` offer state fields (`valun_evaluate_offer`, from the core):** full and `brief=true` evaluation packets include `offer_open` and `evaluated_terms_source`.
+
 ## 0.8.2 (2026-11-29)
 
 **Core = valun 0.8.2: compact `brief=true` mode for `valun_evaluate_offer` and `valun_match_payment` (`QUEUE 419`), plus `valun_guarantees` pass-throughs for `subrogation_note`, `callable_reason`, and `release_reason` (`QUEUE 421`, `QUEUE 428` / `M-117`, `QUEUE 430`).**

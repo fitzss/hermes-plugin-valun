@@ -2516,11 +2516,19 @@ class Client:
                                                         'GET /participants/{id}/card); nothing was read', 401) from None
             raise
 
-    def card(self, who):
+    def card(self, who, proof=False):
         """The budget card of the participant `who` names (a handle or participant id: resolve_participant), as GET
         /participants/{id}/card shows it: {card, network, unit, agent, mandate, room, backing, record, card_hash, check,
-        page}, amounts in the network's unit. card_not_public (404) when its owner has not published it."""
-        return self._card_read(f"/pilot/v1/participants/{_seg(self.resolve_participant(who)['id'])}/card")
+        page}, amounts in the network's unit. proof=True requests anchor_proof with AVL+ witnesses; proof must be a
+        boolean. card_not_public (404) when its owner has not published it."""
+        if not isinstance(proof, bool):
+            raise ValunError('bad_arguments', 'proof must be a boolean; nothing was read')
+        suffix = '?proof=1' if proof else ''
+        return self._card_read(f"/pilot/v1/participants/{_seg(self.resolve_participant(who)['id'])}/card{suffix}")
+
+    def backer(self, who):
+        """The public underwriting record of a handle or participant id; no token or joined profile is needed."""
+        return self.request('GET', f"/pilot/v1/participants/{_seg(self.resolve_participant(who)['id'])}/backer", auth=False)
 
     def check_payer(self, payer, amount, payee=None, deal_id=None):
         """May `payer` (a handle or participant id) owe `payee` (a handle or participant id; default: this participant)

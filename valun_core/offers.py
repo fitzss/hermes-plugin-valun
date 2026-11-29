@@ -1112,7 +1112,9 @@ class _Offer:
                         'operator_run': self.payer_record.get('operator_run') is True,
                         'record': self.d.get('counterparty_record')
                         or _d(self.payer_record.get('public_position')).get('deals')}
+        terms_source = 'current_offer' if self.status == 'open' else ('agreed_terms' if self.d.get('agreement') else 'current_version')
         out = {'summary': self.summary(proof, loop, fit), 'deal_id': self.deal_id, 'status': self.status, 'phase': self.phase,
+               'offer_open': self.phase == 'offer_to_you', 'evaluated_terms_source': terms_source,
                'your_role': 'payee', 'payment_kind': self.kind,
                **({'settlement_mode': self.settlement} if self.settlement else {}),
                'offer': offer, 'cryptographic_proof': proof, 'accounting': accounting, 'counterparty': counterparty}
@@ -1188,7 +1190,9 @@ def brief_evaluation(out):
     nir = _d(out.get('note_issuer_record'))
     return {
         'brief': True, 'summary': out.get('summary'), 'deal_id': out.get('deal_id'), 'status': out.get('status'),
-        'phase': out.get('phase'), 'your_role': out.get('your_role'), 'payment_kind': out.get('payment_kind'),
+        'phase': out.get('phase'), 'offer_open': out.get('offer_open'),
+        'evaluated_terms_source': out.get('evaluated_terms_source'),
+        'your_role': out.get('your_role'), 'payment_kind': out.get('payment_kind'),
         **({'settlement_mode': out['settlement_mode']} if 'settlement_mode' in out else {}),
         'offer': {'from': of.get('from'), 'note_issuer': {'id': ni.get('id'), 'handle': ni.get('handle')},
                   'deliver_by': of.get('deliver_by'), 'offer_expires_at': of.get('offer_expires_at'),
