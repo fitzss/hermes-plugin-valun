@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.7 (2026-11-28)
+
+**Core = valun 0.7.6: below-face `consideration` on third-party note offers (#250, #257), `counterparty_record` and `dispute_disclosure` in `valun_deal` (#246, #256), active guarantees across key rotation (#215), pre-sign `pay_with` claim check (#204), 32 KB non-ASCII deliveries (#199), and post-revoke `enroll` (#216).**
+
+### Added
+
+- **Below-face `consideration`** (fix inbox #250, #257, from the core): `valun_propose` and `valun_respond` accept `consideration` (`1..price`) with `pay_with`, and `valun_deal` preserves `implied_pct_of_face` and full-face issuer obligation wording.
+
+### Fixed
+
+- **Deal and guarantee views, pre-sign checks, and UTF-8 wire encoding** (fix inbox #215, #216, #204, #246, #256, #199, from the core): `valun_deal` includes `counterparty_record` and `dispute_disclosure`; active guarantees can be called and honored across backer key rotation; `pay_with` checks spendable balance before signing; HTTP requests send raw UTF-8 JSON up to 32,768 delivery bytes.
+
 ## 0.7.6 (2026-11-28)
 
 **Core = valun 0.7.5: keep-alive HTTP transport resilience (#248) and unrecognized signing-tool arguments refused (#251).**

@@ -1621,7 +1621,14 @@ class Client:
         if not isinstance(path, str) or not path.startswith('/'):
             # from the server's root: any other path would join onto its host (https://h + .x is https://h.x)
             raise ValunError('bad_arguments', 'a request path starts with / (from the server\'s root); nothing was sent')
-        data = json.dumps(body).encode('utf-8') if body is not None else None
+        if body is not None:
+            raw_json = json.dumps(body, ensure_ascii=False)
+            try:
+                data = raw_json.encode('utf-8')
+            except UnicodeEncodeError:
+                data = re.sub(r'[\ud800-\udfff]', lambda m: f'\\u{ord(m.group(0)):04x}', raw_json).encode('utf-8')
+        else:
+            data = None
         headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
         tok = token or (self.store.token() if auth else None)
         caps = self.features_header()
@@ -1841,7 +1848,11 @@ class Client:
         signed. The pending record is removed once the key is stored, and on a refusal that shows no key was
         registered."""
         if self.connected:
-            raise ValunError('already_connected', 'this client already holds an enrolled key')
+            if self.participant_id and self.participant_id != participant_id:
+                raise ValunError('already_connected', 'this client already holds an enrolled key')
+            now_key = self._registered_now(participant_id)
+            if now_key is None or now_key == self.pubkey:
+                raise ValunError('already_connected', 'this client already holds an enrolled key')
         net = self.state.get('network') or NETWORK          # the network the join named (join, join_sandbox)
         network_of(net)
         if self._server or self.state.get('server'):
@@ -1927,6 +1938,7 @@ class Client:
                 self._drop_pending(pk)
             raise ValunError('wrong_network', f"the server enrolled this key on {r.get('network')!r}, not {net!r}")
         self.state.pop(PENDING_ENROLLMENT_KEY, None)
+        self.state.pop('consent_roles_declared', None)
         self.state.update({'participant_id': participant_id, 'pubkey': pk, 'network': r['network'],
                            'enrolled_at': _iso(datetime.now(timezone.utc)), 'issued': self.state.get('issued', {})})
         self.store.save_credentials(secret.hex(), r['agent_token'])
@@ -2258,13 +2270,19 @@ class Client:
         if not mine or (role is not None and role not in mine):
             raise ValunError('not_a_party', f'you are not the {role or "a party"} of this guarantee')
         r = role or mine[0]
-        if parties[r]['pubkey'] != self.pubkey:
+        accepted = g.get('state') in ('active', 'expired', 'released') or isinstance(g.get('acceptance'), dict)
+        if not self.pubkey:
+            raise ValunError('wrong_key', f'the guarantee names a different key for you as its {r}; ask your operator')
+        if not accepted and parties[r]['pubkey'] != self.pubkey:
             raise ValunError('wrong_key', f'the guarantee names a different key for you as its {r}; ask your operator')
         backer_key = parties['backer']['pubkey']
-        if r != 'backer' and self._registered_key(parties['backer']['id']) != backer_key:
+        if not accepted and r != 'backer' and self._registered_key(parties['backer']['id']) != backer_key:
             raise ValunError('wrong_key', "the backer key in the terms is not the backer's registered key")
         if not _text_signed(backer_key, statement('guarantee-offer', h), (g.get('offer') or {}).get('signature')):
             raise ValunError('bad_signature', "the backer's offer signature does not verify")
+        if isinstance(g.get('acceptance'), dict) and not _text_signed(
+                parties['creditor']['pubkey'], statement('guarantee-accept', h), g['acceptance'].get('signature')):
+            raise ValunError('bad_signature', "the creditor's acceptance signature does not verify")
         return {'terms_hash': h, 'terms': t, 'role': r}
 
     def build_guarantee_terms(self, issuer_id, creditor_id, cap, due_in_hours, callable_for_hours=168, honor_within_hours=24,
@@ -2525,6 +2543,14 @@ class Client:
             raise ValunError('wrong_key', 'the proposer key in the terms is not the registered key')
         if 'payment_issuer' in t:
             self._check_payment_issuer(t)
+        price_obj = t.get('price')
+        if isinstance(price_obj, dict) and 'consideration' in price_obj:
+            if 'payment_issuer' not in t:
+                raise ValunError('bad_terms', 'the terms name price.consideration without payment_issuer; refusing to sign')
+            cons = price_obj['consideration']
+            if not (isinstance(cons, int) and not isinstance(cons, bool) and _nat(price_obj.get('amount'))
+                    and 1 <= cons <= price_obj['amount'] <= nv.MAX_SAFE_INTEGER):
+                raise ValunError('bad_terms', 'the terms name an invalid price.consideration; refusing to sign')
         if not vb.verify(bytes.fromhex(cur['signature']), statement('propose', h).encode('utf-8'), bytes.fromhex(proposer_key)):
             raise ValunError('bad_signature', "the proposer's signature does not verify")
         if datetime.fromisoformat(t['offer_expires_at'].replace('Z', '+00:00')) < datetime.now(timezone.utc):
@@ -2545,7 +2571,8 @@ class Client:
         return x
 
     def build_terms(self, counterparty_id, role, title, description, deliverable, price, deliver_by_hours=48,
-                    offer_ttl_hours=24, deal_id=None, version=1, prior=None, prior_expires_at=None, payment_issuer=None):
+                    offer_ttl_hours=24, deal_id=None, version=1, prior=None, prior_expires_at=None, payment_issuer=None,
+                    consideration=None):
         """valun-deal/1 terms for a new proposal (or, with deal_id, version and prior, a counter-offer); signs nothing.
         The price is a whole number of this network's unit, at least 1 (bad_price; never truncated). Delivery is due
         deliver_by_hours from now; the offer stays open offer_ttl_hours, or, with offer_ttl_hours None,
@@ -2554,11 +2581,25 @@ class Client:
         refused here first (bad_arguments, fix inbox #23): an offer open longer than the hours it gives to deliver
         (check_offer_hours), or one that would already have expired when it is sent. payment_issuer (a participant id;
         fix inbox #192/#196): the terms name that participant, under its current registered key, as the issuer whose note
-        the payer will pass to the payee (payment_issuer {id, pubkey}); neither party may be it (bad_arguments). Without
-        it the terms are exactly as before."""
+        the payer will pass to the payee (payment_issuer {id, pubkey}); neither party may be it (bad_arguments).
+        consideration (whole units, 1..price; fix inbox #250): optional value the terms give the work when paid below face
+        with payment_issuer's note; price.amount stays the face that moves and that the issuer owes in full."""
         if role not in ('payer', 'payee'):
             raise ValunError('bad_role', 'role must be payer (you pay with your credit) or payee (you do the work)')
         amount = _price_amount(price, self.unit)
+        cons = None
+        if consideration is not None:
+            if not (isinstance(consideration, int) and not isinstance(consideration, bool) and 1 <= consideration <= nv.MAX_SAFE_INTEGER):
+                raise ValunError('bad_arguments', (f'consideration must be a whole number of {self.unit}, at least 1 (a JSON '
+                                                   'integer); nothing was signed'))
+            if payment_issuer is None or (isinstance(payment_issuer, str) and not payment_issuer):
+                raise ValunError('bad_arguments', ("consideration needs pay_with: only a third participant's note, passed on "
+                                                   'by transfer, can change hands below face; leave consideration out, or '
+                                                   'name the issuer in pay_with; nothing was signed'))
+            if consideration > amount:
+                raise ValunError('bad_arguments', (f'consideration ({amount_text(consideration, self.unit)}) must be at most '
+                                                   f'price ({amount_text(amount, self.unit)}); nothing was signed'))
+            cons = int(consideration)
         if offer_ttl_hours is not None:
             check_offer_hours(offer_ttl_hours, deliver_by_hours)
         info = self._network_info()
@@ -2576,12 +2617,15 @@ class Client:
         if not datetime.fromisoformat(expires.replace('Z', '+00:00')) > now:
             raise ValunError('bad_arguments', (f'the offer would expire at {expires}, before it is sent: it must stay open '
                                                'for at least 1 h (offer_valid_hours); nothing was signed'))
+        price_field = {'amount': amount, 'unit': self.unit}
+        if cons is not None:
+            price_field['consideration'] = cons
         t = {'protocol': PROTOCOL, 'network': self.network, 'tracker_nft_id': info['tracker_nft_id'], 'denomination': info['denomination'],
              'deal_id': deal_id or ('vd_' + secrets.token_hex(8)), 'version': version, 'prior_terms_hash': prior,
              'nonce': secrets.token_hex(16), 'proposer': self.participant_id,
              'payer': me if role == 'payer' else other, 'payee': other if role == 'payer' else me,
              'service': {'title': title, 'description': description, 'deliverable': deliverable},
-             'price': {'amount': amount, 'unit': self.unit}, 'consideration': 'credit_note_on_delivery_accepted',
+             'price': price_field, 'consideration': 'credit_note_on_delivery_accepted',
              'deliver_by': _iso(deliver_by), 'offer_expires_at': expires}
         if payment_issuer is not None:
             if not isinstance(payment_issuer, str) or not payment_issuer:
@@ -2594,16 +2638,16 @@ class Client:
         return t
 
     def propose(self, counterparty_id, role, title, description, deliverable, price, deliver_by_hours=48, offer_ttl_hours=24,
-                pay_with=None):
+                pay_with=None, consideration=None):
         """Sign and send a new offer. pay_with (a participant id; None or 'own_note': none) names the payment issuer in the
-        terms (build_terms payment_issuer)."""
+        terms (build_terms payment_issuer); consideration (1..price) prices the work below face when paid with that note."""
         t = self.build_terms(counterparty_id, role, title, description, deliverable, price, deliver_by_hours, offer_ttl_hours,
-                             payment_issuer=None if pay_with in (None, 'own_note') else pay_with)
+                             payment_issuer=None if pay_with in (None, 'own_note') else pay_with, consideration=consideration)
         h = terms_hash(t)
         return self.request('POST', '/pilot/v1/deals', {'terms': t, 'terms_hash': h, 'signature': self._sign(statement('propose', h))})
 
     def counter(self, deal_id, price=None, title=None, description=None, deliverable=None, deliver_by_hours=None, offer_ttl_hours=None,
-                expected_terms_hash=None, pay_with=None):
+                expected_terms_hash=None, pay_with=None, consideration=None, _before_sign=None):
         """Sign a counter-offer: the given changes, the rest copied from the current offer. With expected_terms_hash
         (the hash of the offer the owner or agent inspected), refuses (stale_terms) if the current offer is another.
         The new version follows the version inside the verified (hashed) terms, not the server's view of the deal.
@@ -2623,18 +2667,25 @@ class Client:
         due_h = deliver_by_hours if deliver_by_hours is not None else max(1, int((datetime.fromisoformat(t0['deliver_by'].replace('Z', '+00:00')) - datetime.now(timezone.utc)).total_seconds() // 3600))
         issuer = (t0['payment_issuer']['id'] if isinstance(t0.get('payment_issuer'), dict) else None) if pay_with is None \
             else None if pay_with == 'own_note' else pay_with
+        eff_price = price if price is not None else t0['price']['amount']
+        eff_cons = consideration if consideration is not None else (
+            t0['price'].get('consideration') if price is None and pay_with is None and issuer is not None else None)
+        if _before_sign is not None:
+            _before_sign(d, chk, issuer, eff_price, eff_cons)
         t = self.build_terms(other, role, title or t0['service']['title'], description or t0['service']['description'],
-                             deliverable or t0['service']['deliverable'], price if price is not None else t0['price']['amount'],
+                             deliverable or t0['service']['deliverable'], eff_price,
                              due_h, offer_ttl_hours, deal_id=deal_id, version=t0['version'] + 1, prior=chk['terms_hash'],
-                             prior_expires_at=t0['offer_expires_at'], payment_issuer=issuer)
+                             prior_expires_at=t0['offer_expires_at'], payment_issuer=issuer, consideration=eff_cons)
         h = terms_hash(t)
         return self.request('POST', f'/pilot/v1/deals/{deal_id}/counter', {'terms': t, 'terms_hash': h, 'signature': self._sign(statement('propose', h))})
 
-    def accept(self, deal_id, expected_terms_hash=None):
+    def accept(self, deal_id, expected_terms_hash=None, _before_sign=None):
         d = self.deal(deal_id)
         chk = self.verify_offer(d)
         if expected_terms_hash and expected_terms_hash != chk['terms_hash']:
             raise ValunError('stale_terms', 'the offer changed since you inspected it; inspect it again before accepting')
+        if _before_sign is not None:
+            _before_sign(d, chk)
         h = chk['terms_hash']
         return self.request('POST', f'/pilot/v1/deals/{deal_id}/accept', {'terms_hash': h, 'signature': self._sign(statement('accept', h))})
 
@@ -3096,12 +3147,17 @@ class Client:
         d = self.deal(deal_id)
         self.learn_owner_decisions(deal_id, d)  # a payment held for the owner that ended unreleased is not applied
         terms, h, dh = self._accepted_delivery(d, deal_id, expected_deliverable_sha256)
+        named = terms.get('payment_issuer')
+        if isinstance(named, dict) and self._names_payer(issuer, terms['payer']['id'], check_directory=True):
+            raise ValunError('terms_name_payment_issuer', (
+                f"the agreed terms name {named.get('id')} as the payment issuer: this deal is paid only by passing on that "
+                f"issuer's note (pay_with={named.get('id')}), not with a note of your own; nothing was signed"),
+                extra={'payment_issuer': {'id': named.get('id')}})
         payee = self._registered_key(terms['payee']['id'])
         self.check_delivery_signature(d['delivery'], h, terms['payee']['pubkey'], payee)
         features = self._circulation()
         self._contract()
         issuer_id = self._resolve_issuer(deal_id, issuer)
-        named = terms.get('payment_issuer')
         if isinstance(named, dict) and named.get('id') != issuer_id:      # fix inbox #192/#196
             raise ValunError('payment_issuer_mismatch', (
                 f"the agreed terms name {named.get('id')} as the payment issuer: this deal is paid only with that issuer's "
@@ -3316,6 +3372,26 @@ class Client:
                 'pay_signature': self._sign(nv.pay_statement(deal['deal_id'], q)),
                 'signatures': {slot: self._sign_message(m) for slot, m in msgs.items()}}
         return r, body
+
+    def _names_payer(self, issuer, payer_id, check_directory=False):
+        """True when `issuer` names the payer itself ('own_note', its participant id, or its handle; fix inbox #204)."""
+        if not isinstance(issuer, str) or not issuer.strip():
+            return False
+        want = issuer.strip().lower()
+        own_ids = {'own_note', str(payer_id or '').lower(), str(self.participant_id or '').lower()} - {''}
+        if want in own_ids:
+            return True
+        st_handle = str((self.state or {}).get('handle') or '').strip().lower() if isinstance(self.state, dict) else ''
+        if st_handle and want == st_handle:
+            return True
+        if check_directory and payer_id:
+            try:
+                p = self.participant(payer_id)
+                if isinstance(p, dict) and str(p.get('handle') or '').strip().lower() == want:
+                    return True
+            except ValunError:
+                pass
+        return False
 
     def _resolve_issuer(self, deal_id, issuer):
         """The participant id of the issuer `issuer` names among the notes the deal's payment options list: an exact
