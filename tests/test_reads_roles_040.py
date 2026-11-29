@@ -554,7 +554,8 @@ class HermesCommands(Base):
         store = tools.HermesStore(Ctx())
         self.assertIsNone(getattr(store, 'profile_server', None))
         self.assertIsNone(vc.profile_name_of(store))
-        self.assertEqual(set(NOT_IN_HERMES.values()), {'rejoin_hint', 'file_store'})
+        self.assertEqual(tools.agent_for(Ctx()).approvals, 'none')       # MCP elicitation (approval_prompt_dismissed) never runs here
+        self.assertEqual(set(NOT_IN_HERMES.values()), {'rejoin_hint', 'file_store', 'mcp_elicitation'})
 
     def test_an_issued_ious_plain_ending_names_no_core_command(self):
         """0.7.2: the plain ending the core writes for an issued IOU when the server sends none (agent.note_summary, the
