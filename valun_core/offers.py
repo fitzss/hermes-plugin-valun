@@ -328,16 +328,19 @@ class _Checks:
 
 
 # ---------- evaluate_offer ----------
-def evaluate_offer(c, deal_id, now_ms=None):
+def evaluate_offer(c, deal_id, now_ms=None, brief=False):
     """The decision packet of the offer of deal `deal_id`, which would pay this agent (see the module docstring). Reads
     only. bad_arguments for a deal id that is not one; not_a_party or not_payee for a deal that does not pay this agent."""
     if not _deal_id(deal_id):
         raise vc.ValunError('bad_arguments', 'deal_id is the deal id of the offer (vd_ + 16 hex); nothing was read')
+    if not isinstance(brief, bool):
+        raise vc.ValunError('bad_arguments', 'brief must be true or false')
     if not c.participant_id:
         raise vc.ValunError('not_connected', 'this client is not joined: it has no offers to evaluate')
     now = int(vc.time.time() * 1000) if now_ms is None else now_ms
     with c.cached_reads():
-        return _Offer(c, deal_id, now).run()
+        out = _Offer(c, deal_id, now).run()
+    return brief_evaluation(out) if brief else out
 
 
 class _Offer:
@@ -1127,17 +1130,113 @@ class _Offer:
         return out
 
 
+BRIEF_EVAL_NOTE = ('Brief view (brief=true): same offline signature checks as full view; pass brief=false for '
+                   'per-receipt/guarantee check arrays, counter examples and full caveats.')
+BRIEF_MATCH_NOTE = ('Brief view (brief=true): same offline guarantee checks and ranking as full view; pass brief=false '
+                    'for full candidate explanations and published details.')
+
+
+def _compact_reserve(r):
+    if not isinstance(r, dict):
+        return None
+    return {k: r[k] for k in ('status', 'collateral_nanoerg', 'total_debt_nanoerg', 'collateralization_ratio', 'refunding') if k in r}
+
+
+def brief_evaluation(out):
+    """Compact (~3 KB) projection of evaluate_offer(c, deal_id): runs the exact same reads and offline signature checks,
+    and keeps every boolean, count, problem, figure and decision call while omitting static prose and per-check arrays."""
+    p, ac = _d(out.get('cryptographic_proof')), _d(out.get('accounting'))
+    lp, er, mf, opts = _d(ac.get('loop_fit')), _d(ac.get('ergo_reserves')), _d(ac.get('mandate_fit')), _d(ac.get('decision_options'))
+    of, cp = _d(out.get('offer')), _d(out.get('counterparty'))
+    ni = _d(of.get('note_issuer'))
+    proof = {k: p.get(k) for k in ('verified_offline', 'instrument_verified_offline', 'origin_agreement_disclosed',
+                                   'checks_passed', 'checks_total', 'live_collateral_proven_offline', 'failed',
+                                   'problems', 'units_without_receipt')}
+    loop = {k: lp.get(k) for k in ('closes_loop', 'hop_count', 'clears_your_debt_up_to', 'net_exposure_after_loop', 'path')}
+    reserves = {
+        'issuer_ergo_reserve': _compact_reserve(er.get('issuer_ergo_reserve')),
+        'backer_ergo_reserves': [{'guarantee_id': b.get('guarantee_id'), 'backer': b.get('backer'),
+                                  'backer_ergo_reserve': _compact_reserve(b.get('backer_ergo_reserve')),
+                                  **{k: True for k in ('backer_key_rotated', 'backer_key_revoked') if b.get(k) is True}}
+                                 for b in _l(er.get('backer_ergo_reserves')) if isinstance(b, dict)],
+        'shared_pool_not_locked_for_you': True, 'live_collateral_proven_offline': False,
+        **{k: er[k] for k in ('min_redemption_nanoerg', 'below_min_redemption') if k in er},
+    }
+    fit = {k: mf.get(k) for k in ('fits', 'needs_owner_approval', 'blocking', 'not_checked_by_your_client')}
+    if 'incoming_transfer_consent' in mf:
+        itc = _d(mf.get('incoming_transfer_consent'))
+        fit['incoming_transfer_consent'] = {'your_client_signs_by_itself': itc.get('your_client_signs_by_itself'),
+                                            'max_per_consent': itc.get('max_per_consent')}
+    decision_options = {
+        ok: {fk: _d(opts.get(ok))[fk] for fk in ('available', 'why_not', 'tool', 'run_by', 'args', 'needs_owner_approval',
+                                                 'or_decline', 'issuer_notes_changed_hands_at_pct_of_face')
+             if fk in _d(opts.get(ok))}
+        for ok in ('accept', 'counter', 'ask_for_cover', 'decline', 'withdraw') if ok in opts
+    }
+    accounting = {
+        **{k: ac[k] for k in ('unit', 'face_amount', 'consideration_amount', 'discount_spread', 'implied_pct_of_face',
+                              'implied_pct_display', 'covered_for_you', 'backing_level', 'uncovered_after_cover',
+                              'uncovered_consideration_after_cover', 'cover_not_evaluated_reason') if k in ac},
+        'cover_sources': [{'guarantee_id': s.get('guarantee_id'), 'kind': s.get('kind'), 'backer': s.get('backer'),
+                           'backing_level': s.get('backing_level'), 'covered_for_you': s.get('covered_for_you')}
+                          for s in _l(ac.get('cover_sources')) if isinstance(s, dict)],
+        **({'cover_not_counted': [{'guarantee_id': s.get('guarantee_id'), 'reason': s.get('reason')}
+                                  for s in _l(ac.get('cover_not_counted')) if isinstance(s, dict)]}
+           if _l(ac.get('cover_not_counted')) else {}),
+        'loop_fit': loop, 'ergo_reserves': reserves, 'mandate_fit': fit, 'decision_options': decision_options,
+    }
+    nir = _d(out.get('note_issuer_record'))
+    return {
+        'brief': True, 'summary': out.get('summary'), 'deal_id': out.get('deal_id'), 'status': out.get('status'),
+        'phase': out.get('phase'), 'your_role': out.get('your_role'), 'payment_kind': out.get('payment_kind'),
+        **({'settlement_mode': out['settlement_mode']} if 'settlement_mode' in out else {}),
+        'offer': {'from': of.get('from'), 'note_issuer': {'id': ni.get('id'), 'handle': ni.get('handle')},
+                  'deliver_by': of.get('deliver_by'), 'offer_expires_at': of.get('offer_expires_at'),
+                  'terms_hash': of.get('terms_hash')},
+        'cryptographic_proof': proof, 'accounting': accounting,
+        'counterparty': {'id': cp.get('id'), 'handle': cp.get('handle'), 'operator_run': cp.get('operator_run')},
+        **({'note_issuer_record': {k: nir.get(k) for k in ('id', 'handle', 'operator_run', 'claims_held', 'owes', 'net')}}
+           if 'note_issuer_record' in out else {}),
+        'warnings': out.get('warnings'), 'unavailable_reads': out.get('unavailable_reads'), 'note': BRIEF_EVAL_NOTE,
+    }
+
+
+def brief_match(out):
+    """Compact projection of match_payment(c, payee, amount)."""
+    candidates = [
+        {'rank': x.get('rank'), 'pay_with': x.get('pay_with'), 'issuer': x.get('issuer'),
+         'available': x.get('available'), 'why_not': x.get('why_not'), 'tier': x.get('tier'),
+         'spendable': x.get('spendable'), 'payee_accepts': x.get('payee_accepts'),
+         'clears_payee_debt_up_to': _d(x.get('loop_fit')).get('clears_payee_debt_up_to'),
+         'cover_moving_at_least': _d(x.get('portable_cover')).get('moving_at_least'),
+         'backing_level': _d(x.get('portable_cover')).get('backing_level'),
+         'issuer_reserve': _compact_reserve(x.get('issuer_reserve')),
+         **({'held_for_backers': x['held_for_backers']} if 'held_for_backers' in x else {}),
+         **({'adds_new_debt': x['adds_new_debt']} if 'adds_new_debt' in x else {}),
+         'propose_args': x.get('propose_args'),
+         **({'discount_alternative': x['discount_alternative']} if 'discount_alternative' in x else {})}
+        for x in _l(out.get('candidates')) if isinstance(x, dict)
+    ]
+    return {'brief': True, 'summary': out.get('summary'), 'payee': out.get('payee'),
+            'amount': out.get('amount'), 'unit': out.get('unit'), 'candidates': candidates,
+            'you_add': ['title', 'description', 'deliverable'],
+            'unavailable_reads': out.get('unavailable_reads'), 'note': BRIEF_MATCH_NOTE}
+
+
 # ---------- match_payment ----------
-def match_payment(c, payee, amount, now_ms=None):
+def match_payment(c, payee, amount, now_ms=None, brief=False):
     """Which of this agent's notes to offer `payee` for `amount` (see the module docstring). Reads only. bad_arguments for
     an amount that is not a whole number of at least 1, or a payee that is this agent."""
     if not (isinstance(amount, int) and not isinstance(amount, bool) and 1 <= amount <= nv.MAX_SAFE_INTEGER):
         raise vc.ValunError('bad_arguments', f'amount must be a whole number of {c.unit}, at least 1; nothing was read')
+    if not isinstance(brief, bool):
+        raise vc.ValunError('bad_arguments', 'brief must be true or false')
     if not c.participant_id:
         raise vc.ValunError('not_connected', 'this client is not joined: it has no notes to offer')
     now = int(vc.time.time() * 1000) if now_ms is None else now_ms
     with c.cached_reads():
-        return _Match(c, payee, amount, now).run()
+        out = _Match(c, payee, amount, now).run()
+    return brief_match(out) if brief else out
 
 
 class _Match:

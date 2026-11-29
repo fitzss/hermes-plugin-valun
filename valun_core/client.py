@@ -2582,7 +2582,7 @@ class Client:
         return self.request('PUT', '/pilot/v1/owner/mandate', {'public_card': on}, token=owner_token)
 
     # ---------- one-call offer evaluation and payment matching (valun.offers; QUEUE 388) ----------
-    def evaluate_offer(self, deal_id):
+    def evaluate_offer(self, deal_id, brief=False):
         """The decision packet of an offer that would pay this agent (its deal_id): whose note pays it, the offer, every
         note receipt (verify_note_receipt) and every guarantee counted checked offline (cryptographic_proof; anything
         that fails counts for nothing), and its accounting: face, value of the work, discount, what is covered and not,
@@ -2590,15 +2590,15 @@ class Client:
         and the exact call for each choice (accept, counter, ask for cover, decline). Reads only: signs nothing, chooses
         nothing (valun.offers.evaluate_offer)."""
         from . import offers
-        return offers.evaluate_offer(self, deal_id)
+        return offers.evaluate_offer(self, deal_id, brief=brief)
 
-    def match_payment(self, payee, amount):
+    def match_payment(self, payee, amount, brief=False):
         """Which of this agent's notes gives `payee` (a handle or participant id) the strongest reason to accept `amount`
         at par: its own note and each note it can spend, ranked (a loop it closes for the payee, portable cover that moves
         with it, the issuer's reserve, none), with the payee's published acceptance and the valun_propose arguments of
         each. Reads only: signs nothing (valun.offers.match_payment)."""
         from . import offers
-        return offers.match_payment(self, payee, amount)
+        return offers.match_payment(self, payee, amount, brief=brief)
 
     # ---------- note receipts (#231, valun-note-receipt/1; records.verify_note_receipt checks one offline) ----------
     def deal_receipt(self, deal_id, holder=None):

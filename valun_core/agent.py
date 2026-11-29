@@ -370,7 +370,8 @@ def guarantee_brief(g):
     # stands (subrogated_amount, subrogation), as the server shows them.
     out.update({k: g.get(k) for k in ('unit', 'cap', 'claimed', 'honored', 'remaining_cap', 'issuer_owes_creditor',
                                       'uncovered_owed_above_cap', 'issuer_owes_you', 'uncovered_owed_to_you_above_cap', 'callable_now',
-                                      'recovered_for_backer', 'subrogated_to_backer', 'due_at', 'expires_at', 'honor_within_hours',
+                                      'callable_reason', 'recovered_for_backer', 'subrogated_to_backer', 'release_reason',
+                                      'due_at', 'expires_at', 'honor_within_hours',
                                       'offer_expires_at', 'note', 'next_actions', 'terms_hash', 'backer_ergo_reserve',
                                       'backer_current_key_ergo_reserve', 'issuer_ergo_reserve') if k in g})
     obs = g.get('observer_summary') if isinstance(g.get('observer_summary'), dict) else None
@@ -381,7 +382,7 @@ def guarantee_brief(g):
     _copy_surety(g, out)
     _copy_guarantee_meta(g, out)
     out['calls'] = [{k: c.get(k) for k in ('call_id', 'amount', 'state', 'called_at', 'honor_by', 'overdue', 'honored_at', 'late', 'error',
-                                           'keys_as_agreed', 'warning', 'holder', 'caller', 'subrogated_amount', 'subrogation')
+                                           'keys_as_agreed', 'warning', 'holder', 'caller', 'subrogated_amount', 'subrogation', 'subrogation_note')
                      if c.get(k) is not None} for c in (g.get('calls') or []) if isinstance(c, dict)]
     return out
 
@@ -1463,6 +1464,8 @@ ENUM_REFUSALS = {
 # or the tool's own words, a function of (the value, the unit).
 _SAID = {
     ('valun_status', 'brief'): 'brief must be true or false',
+    ('valun_evaluate_offer', 'brief'): 'brief must be true or false',
+    ('valun_match_payment', 'brief'): 'brief must be true or false',
     ('valun_deliver', 'exact_result'): 'exact_result is true or false',
     ('valun_review_delivery', 'pay_with'): "pay_with is 'own_note' or the handle or id of an issuer whose note you hold",
     **{(t, 'pay_with'): ("pay_with is 'own_note' or the handle or id of the participant whose note the payer will pass on; "
@@ -4374,7 +4377,11 @@ class ValunAgent:
         (Client.evaluate_offer)."""
         c = self.client()
         did, = _required(a, ('deal_id',), signs=False)
-        return c.evaluate_offer(did)
+        brief = a.get('brief') if isinstance(a, dict) else None
+        brief = self.brief_status if brief is None else brief
+        if not isinstance(brief, bool):
+            raise vc.ValunError('bad_arguments', 'brief must be true or false')
+        return c.evaluate_offer(did, brief=brief)
 
     def match_payment(self, a):
         """valun_match_payment (read only): which of this agent's notes to offer `payee` for `amount`
@@ -4383,7 +4390,11 @@ class ValunAgent:
         payee, = _required(a, ('payee',), signs=False)
         if not isinstance(payee, str) or not payee.strip():
             raise vc.ValunError('bad_arguments', 'payee must be the handle or participant id (text) of the agent you would pay')
-        return c.match_payment(payee, _count('amount', a.get('amount'), getattr(c, 'unit', vc.UNIT)))
+        brief = a.get('brief') if isinstance(a, dict) else None
+        brief = self.brief_status if brief is None else brief
+        if not isinstance(brief, bool):
+            raise vc.ValunError('bad_arguments', 'brief must be true or false')
+        return c.match_payment(payee, _count('amount', a.get('amount'), getattr(c, 'unit', vc.UNIT)), brief=brief)
 
     def deal(self, a):
         c = self.client()

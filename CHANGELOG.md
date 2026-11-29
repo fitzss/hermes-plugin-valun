@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.2 (2026-11-29)
+
+**Core = valun 0.8.2: compact `brief=true` mode for `valun_evaluate_offer` and `valun_match_payment` (`QUEUE 419`), plus `valun_guarantees` pass-throughs for `subrogation_note`, `callable_reason`, and `release_reason` (`QUEUE 421`, `QUEUE 428` / `M-117`, `QUEUE 430`).**
+
+### Added
+
+- **Compact `brief=true` offer evaluation & payment matching (`QUEUE 419`, from the core):** `valun_evaluate_offer` and `valun_match_payment` accept `brief=true` (and respect `brief_status`), running all offline cryptographic checks while cutting JSON output size by ~65% / ~58% for tight evaluator budgets.
+- **Guarantee brief pass-throughs (`QUEUE 421`, `QUEUE 428` / `M-117`, `QUEUE 430`, from the core):** `valun_guarantees` passes through `callable_reason`, `release_reason`, and per-call `subrogation_note`.
+
 ## 0.8.1 (2026-11-29)
 
 **Core = valun 0.8.1: tracker-native backer subrogation (fix inbox #139, `QUEUE 398`, `M-046`), offeree offline note & portable-backing verification under default disclosure (`M-115`), ended-offer evaluation clarity (`M-114`), and `1,000,000` nanoERG redemption-floor & `held_for_backers` surfacing (`QUEUE 410`).**
