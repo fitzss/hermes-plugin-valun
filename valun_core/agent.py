@@ -178,10 +178,11 @@ CONSENT_SPEED_WORDS = {'immediate': 'immediately', 'auto': 'automatically',
 # client's (another payment from the held note being signed): its message and retry_after say to try again shortly.
 UNBOUND_PASS_THROUGH = ('not_connected', 'not_configured', 'tracker_mismatch', 'redirected', 'plain_http', 'wrong_server',
                         'tls_unverified', 'settlement_mode_unavailable', 'settlement_intent_conflict', 'rollover_takes_no_note',
-                        'edge_busy')
-# Refusals about settlement modes (#265): an error answer also names the server's (or this client's) fields of them.
+                        'discharge_takes_own_note', 'edge_busy')
+# Refusals about settlement modes (#265; QUEUE 350): an error answer also names the server's (or this client's) fields of them.
 SETTLEMENT_ERRORS = ('settlement_mode_unavailable', 'settlement_intent_conflict', 'rollover_takes_no_note',
-                     'rollover_target_ineligible')
+                     'rollover_target_ineligible', 'discharge_takes_own_note', 'discharge_target_ineligible',
+                     'invalid_discharge_target')
 # A profile of the pilot network, retired on 2026-11-13 (fix inbox #30), on a server that now serves another network:
 # that server knows neither its participant nor its key, nor the tracker it pinned, so its calls meet these refusals
 # (JavaScript's client says wrong_tracker for a pin it was given). ValunAgent.retired() answers network_retired instead,
@@ -310,7 +311,8 @@ def guarantees_waiting(g):
 
     def rows(k):
         return [x for x in (g.get(k) if isinstance(g.get(k), list) else []) if isinstance(x, dict)]
-    out = {'to_answer': [{k: x.get(k) for k in ('guarantee_id', 'backer', 'issuer', 'cap', 'due_at', 'expires_at')} for x in rows('to_answer')],
+    out = {'to_answer': [{**{k: x.get(k) for k in ('guarantee_id', 'backer', 'issuer', 'cap', 'due_at', 'expires_at')},
+                          **({'backing_level': x['backing_level']} if 'backing_level' in x else {})} for x in rows('to_answer')],
            'to_honor': [{k: x.get(k) for k in ('guarantee_id', 'call_id', 'amount', 'creditor', 'honor_by', 'overdue')} for x in rows('to_honor')],
            'due': [{k: x.get(k) for k in ('guarantee_id', 'backer', 'issuer', 'cap', 'expires_at')} for x in rows('active')
                    if x.get('your_role') in ('creditor', 'holder') and x.get('due') is True and x.get('call_open') is not True]}
@@ -341,6 +343,17 @@ def _copy_guarantee_meta(g, out):
             out[k] = v
 
 
+def _copy_surety(g, out):
+    """valun-guarantee/3's signed backing level, collateral reference and fee, and what the server says of them (its
+    fee status and its unsigned read of the collateral); /1 and /2 terms name no collateral: promise_only."""
+    terms = g.get('terms') if isinstance(g.get('terms'), dict) else {}
+    if terms.get('protocol') == vc.GUARANTEE_PROTOCOL_V3:
+        out.update({k: terms.get(k) for k in vc.SURETY_TERMS})
+    elif terms.get('protocol') in (vc.GUARANTEE_PROTOCOL, vc.GUARANTEE_PROTOCOL_V2):
+        out['backing_level'] = 'promise_only'
+    out.update({k: g[k] for k in ('backing_level', 'fee_amount', 'fee_payment_status', 'collateral_observation') if k in g})
+
+
 def guarantee_brief(g):
     """What the guarantee tools show of one guarantee view: its state and parties, the amounts, the calls."""
     if not isinstance(g, dict):
@@ -358,6 +371,12 @@ def guarantee_brief(g):
                                       'recovered_for_backer', 'due_at', 'expires_at', 'honor_within_hours', 'offer_expires_at', 'note',
                                       'next_actions', 'terms_hash', 'backer_ergo_reserve', 'backer_current_key_ergo_reserve',
                                       'issuer_ergo_reserve') if k in g})
+    obs = g.get('observer_summary') if isinstance(g.get('observer_summary'), dict) else None
+    if obs:
+        for k in ('backer_ergo_reserve', 'backer_current_key_ergo_reserve', 'issuer_ergo_reserve'):
+            if out.get(k) is None and obs.get(k) is not None:
+                out[k] = obs[k]
+    _copy_surety(g, out)
     _copy_guarantee_meta(g, out)
     out['calls'] = [{k: c.get(k) for k in ('call_id', 'amount', 'state', 'called_at', 'honor_by', 'overdue', 'honored_at', 'late', 'error',
                                            'keys_as_agreed', 'warning', 'holder', 'caller')
@@ -656,6 +675,15 @@ def rollover_target(terms):
     return t if isinstance(t, str) and t else None
 
 
+def discharge_target(terms):
+    """The earlier deal whose debt these terms pay off (QUEUE 350), when they say settlement_mode 'bilateral_discharge'
+    and name one, else None (for what a view or result says; nothing is signed on this alone)."""
+    if not vc.is_bilateral_discharge(terms):
+        return None
+    t = terms.get('supersedes_deal_id')
+    return t if isinstance(t, str) and t else None
+
+
 def _terms_of(r):
     """The current terms a deal view shows ({} when it shows none)."""
     cur = r.get('current') if isinstance(r, dict) and isinstance(r.get('current'), dict) else {}
@@ -803,7 +831,7 @@ def acceptance_wait(c, r, deal_id, command=None):
     mine = 'acceptor_owner' in held_for or 'approval_id' in fields or 'approval_ids' in fields
     theirs = 'proposer_owner' in held_for
     cp, before = _handle_of(r), _until(_terms_of(r).get('offer_expires_at'))
-    target = rollover_target(_terms_of(r))
+    target = rollover_target(_terms_of(r)) or discharge_target(_terms_of(r))
     seen = (f' {cp} already sees that you accepted and that it waits (not your signature), and may still withdraw its '
             'offer.')
     if mine and theirs:
@@ -918,6 +946,7 @@ def owner_decisions(d, attempts=None):
     kind_of = lambda a: a.get('kind') if isinstance(a.get('kind'), str) else None     # noqa: E731
     last = {kind_of(a): a['id'] for a in ended}                # the last ended approval of each kind
     rolls = rollover_target(_terms_of(d))                       # #265: what the earlier deal keeps
+    discharges = discharge_target(_terms_of(d))                 # QUEUE 350: what the earlier deal keeps
     out = []
     for a in ended:
         kind, state = a.get('kind'), a['state']
@@ -1049,6 +1078,8 @@ def owner_decisions(d, attempts=None):
             text = f'Approval {a["id"]} ({shown(kind)}) ended as {shown(state)} without taking effect.'
         if rolls and kind in ('accept', 'confirm_offer'):
             text += f' Deal {shown(rolls)}, which these terms would roll over, is unchanged.'
+        elif discharges and kind in ('accept', 'confirm_offer'):
+            text += f' Deal {shown(discharges)}, which these terms would discharge, is unchanged.'
         out.append({'approval_id': a['id'], 'kind': kind, 'state': state, 'decided_at': a.get('decided_at'),
                     'what_this_means': text})
     return out
@@ -1166,6 +1197,21 @@ def rollover_owes(role, who, price, target, unit=vc.UNIT):
 def rollover_line(target):
     """The line of an approval text for terms that roll over deal `target` (#265)."""
     return f'  ROLLOVER: these terms replace deal {shown(target)} without issuing a new note'
+
+
+def discharge_owes(role, who, price, target, unit=vc.UNIT):
+    """owes() for terms that discharge deal `target` (QUEUE 350): paid with the payer's own note, then cancelled by set-off."""
+    p, x = vc.amount_text(price, unit), shown(target)
+    if role == 'payer':
+        return (f"after you accept their delivery you issue {who} your note of {p}, and Valun opens a two-party set-off "
+                f"that cancels it against {p} of what {who} owes you under deal {x} once both sign (nothing paid in money).")
+    return (f"you must deliver; {who} then issues you its note of {p}, and Valun opens a two-party set-off that cancels "
+            f"it against {p} of what you owe {who} under deal {x} once both sign (your work pays off that debt).")
+
+
+def discharge_line(target):
+    """The line of an approval text for terms that discharge deal `target` (QUEUE 350)."""
+    return f'  BILATERAL DISCHARGE: work that pays off deal {shown(target)} via a two-party set-off both parties sign'
 
 
 def rollover_pay(target, price, who, unit=vc.UNIT):
@@ -1394,15 +1440,17 @@ ID_SHAPES = {'deal_id': re.compile(r'vd_[0-9a-f]{16}'), 'guarantee_id': re.compi
 SAME_ID_SHAPE = {'supersedes_deal_id': 'deal_id'}
 # A value that is not one of an argument's values (its schema's enum) gets the refusal its tool gave it before the core
 # check did, code and words (a misspelt decision is still bad_decision): {tool: {argument: (code, message)}}.
-_BAD_SETTLEMENT_MODE = ('bad_arguments', "settlement_mode must be 'additional', 'rollover' or 'discharge' (not available); "
-                                         'nothing was signed')
+_BAD_SETTLEMENT_MODE = ('bad_arguments', "settlement_mode must be 'additional', 'rollover', 'bilateral_discharge' or "
+                                         "'discharge' (not available); nothing was signed")
 ENUM_REFUSALS = {
     'valun_propose': {'role': ('bad_role', 'role must be payer (you pay with your credit) or payee (you do the work)'),
                       'settlement_mode': _BAD_SETTLEMENT_MODE},
     'valun_respond': {'action': ('bad_action', 'action must be accept, decline, counter or withdraw'),
                       'settlement_mode': _BAD_SETTLEMENT_MODE},
     'valun_review_delivery': {'decision': ('bad_decision', "decision must be exactly 'accept' or 'dispute'; nothing was signed")},
-    'valun_offer_guarantee': {'scope': ('bad_arguments', "scope must be 'creditor' or 'current_holder_of_deal'; nothing was signed")},
+    'valun_offer_guarantee': {'scope': ('bad_arguments', "scope must be 'creditor' or 'current_holder_of_deal'; nothing was signed"),
+                              'backing_level': ('bad_arguments', "backing_level must be 'promise_only' or 'shared_reserve' "
+                                                                 '(dedicated_box is not supported); nothing was signed')},
     'valun_respond_guarantee': {'action': ('bad_arguments', 'action must be accept, decline, release, withdraw or honor')},
 }
 # The refusals a tool gave an argument of the wrong type before the core check did, kept word for word (each names the
@@ -1473,6 +1521,8 @@ def argument_refusal(name, k, v, unit=vc.UNIT):
         fits, need = _safe_whole(v), 'a whole number (a JSON integer)'
     elif t == 'boolean':
         fits, need = isinstance(v, bool), 'true or false'
+    elif t == 'object':
+        fits, need = isinstance(v, dict), 'a JSON object'
     elif (name, k) == ('valun_set_limits', 'clear'):
         names = spec['items']['enum']
         fits = isinstance(v, list) and all(isinstance(x, str) and x in names for x in v)
@@ -1524,12 +1574,13 @@ def tool_arguments(name, args, unit=vc.UNIT):
 
 
 def _settlement_arguments(name, a):
-    """#265: settlement fields that cannot go together, refused before anything is read (client.check_offer_settlement):
-    discharge, supersedes_deal_id without settlement_mode 'rollover', and on a new offer or a counter a rollover with
-    pay_with or consideration. A new offer's rollover also needs supersedes_deal_id (a counter keeps their offer's)."""
+    """#265 / QUEUE 350: settlement fields that cannot go together, refused before anything is read
+    (client.check_offer_settlement): discharge, supersedes_deal_id without settlement_mode 'rollover' or
+    'bilateral_discharge', and a rollover or bilateral discharge with pay_with or consideration. A new offer's rollover or
+    bilateral discharge also needs supersedes_deal_id (a counter keeps their offer's)."""
     offering = name == 'valun_propose' or a.get('action') == 'counter'
     vc.check_offer_settlement(a.get('settlement_mode'), a.get('supersedes_deal_id'),
-                              a.get('pay_with') if offering else None, a.get('consideration') if offering else None,
+                              a.get('pay_with'), a.get('consideration') if offering else None,
                               require_target=name == 'valun_propose')
 
 
@@ -1673,7 +1724,7 @@ def _party(g, role, terms):
 
 def _call_holder_label(call, terms):
     """On a portable valun-guarantee/2 guarantee, the handle or id of the call's holder when named on the call; else None."""
-    if not (isinstance(terms, dict) and terms.get('protocol') == vc.GUARANTEE_PROTOCOL_V2
+    if not (isinstance(terms, dict) and terms.get('protocol') in (vc.GUARANTEE_PROTOCOL_V2, vc.GUARANTEE_PROTOCOL_V3)
             and terms.get('scope') == 'current_holder_of_deal' and isinstance(call, dict)):
         return None
     for k in ('holder', 'caller', 'by'):
@@ -1771,8 +1822,11 @@ def note_receipt_verification(c, d, pointer, now_ms):
                                 'unavailable': [x['check'] for x in v['signature_checks'] if x['ok'] is None],
                                 'server_says': None if claims is None else {
                                     'slice_units': claims['slice']['amount'], **{k: claims[k] for k in (
-                                        'movable_units', 'covered_units', 'backing_type', 'guarantee_state', 'cover_by_signed_dates', 'stale')}},
-                                'reserve_proof': v['reserve_proof']})
+                                        'movable_units', 'covered_units', 'backing_type', 'guarantee_state', 'cover_by_signed_dates', 'stale')},
+                                    **({'collateral_observation': claims['collateral_observation']} if 'collateral_observation' in claims else {})},
+                                'reserve_proof': v['reserve_proof'],
+                                **({'live_collateral_proven_offline': False}
+                                   if claims and claims.get('backing_type') == 'portable_guarantee_v3' else {})})
         out['limitations'] += [x for x in v['limitations'] if x not in out['limitations']]
     return out
 
@@ -1880,6 +1934,15 @@ def note_summary(d, network=vc.NETWORK, unit=vc.UNIT, circulating=False, server=
     if d.get('settlement_state') == 'superseded':           # #265: a rollover replaced these terms, not this note
         out += (f" Deal {shown(d.get('superseded_by'))} superseded this deal's terms (a rollover): no new note was issued, "
                 'and this note is still the one record of that debt.')
+    elif d.get('settlement_state') == 'discharged':         # QUEUE 350: discharged by bilateral set-off
+        out += (f" Original debt discharged by bilateral set-off {shown(d.get('discharged_setoff_id'))} "
+                f"(deal {shown(d.get('discharged_by_deal_id'))}); net debt under this deal is 0.")
+    elif d.get('settlement_state') == 'partially_discharged':
+        dis_amt = vc.amount_text(d['discharged_amount'], unit) if _whole(d.get('discharged_amount')) else 'part'
+        out += (f" Partly discharged ({dis_amt}) by bilateral set-off {shown(d.get('discharged_setoff_id'))} "
+                f"(deal {shown(d.get('discharged_by_deal_id'))}).")
+    elif isinstance(d.get('what_happened'), str) and d['what_happened'].strip():
+        out += f" {d['what_happened'].strip()}"
     conf = n.get('confirmation') or tn.get('confirmation')
     means = confirmation_means(conf, network)
     row = (f"the row from {'you' if payer else who} to {who if payer else 'you'} in GET "
@@ -2168,8 +2231,9 @@ def error_payload(e, setup_hint='run `valun join` (or `valun enroll`) in a termi
                   'what_this_means', 'cause', 'transport_error', 'outcome'):
             if k in e.extra:
                 out[k] = e.extra[k]
-        if e.code in SETTLEMENT_ERRORS:                     # #265: which mode, which earlier deal, and why
-            for k in ('settlement_mode', 'supersedes_deal_id', 'reason', 'deal_id', 'superseded_by'):
+        if e.code in SETTLEMENT_ERRORS:                     # #265 / QUEUE 350: which mode, which earlier deal, and why
+            for k in ('settlement_mode', 'supersedes_deal_id', 'reason', 'deal_id', 'superseded_by',
+                      'outstanding', 'held', 'face', 'discharged', 'older_deal_ids'):
                 if k in e.extra:
                     out[k] = e.extra[k]
         if e.code in ('unreachable', 'bad_response') and 'what_this_means' not in out and e.status is None:
@@ -2217,6 +2281,11 @@ def error_payload(e, setup_hint='run `valun join` (or `valun enroll`) in a termi
             out['what_this_means'] = retired_text('another network')
         if e.code == 'owner_declined':
             out['what_this_means'] = 'Your owner did not approve this commitment. Nothing was signed or sent.'
+        if e.code == 'approval_prompt_dismissed' and 'what_this_means' not in out:
+            out['what_this_means'] = ("Nothing was signed, and this is not your owner's refusal (no person said no): the approval "
+                                      'prompt was dismissed or could not be shown by this app. If this host cannot show interactive '
+                                      'approval prompts (headless or print mode, CI, or SDK runners), switch to console approvals '
+                                      '(`valun --profile <handle> config approvals console --owner-token-file FILE`).')
         if e.code == 'attempt_outcome_unknown':
             out['what_this_means'] = ('An earlier payment of this deal may have applied: the edge it would change has moved '
                                       'past it to a state your Valun client cannot explain. Nothing was signed, and your client '
@@ -2716,7 +2785,11 @@ class ValunAgent:
             people = {r: self._resolve(c, a.get(r)) for r in ('issuer', 'creditor')}
             if not all(isinstance(p, dict) and isinstance(p.get('id'), str) and p['id'] for p in people.values()):
                 raise vc.ValunError('approval_unbound', 'the directory names no participant id')
-            return {**people, 'not_settled': labels(self._known_circulation(c), net)['not_settled'], 'unit': unit, 'network': net}
+            given = [a.get(k) for k in vc.SURETY_TERMS]          # /3 only: nothing more is read or checked without one
+            surety = (vc.surety_fields(*given, people['issuer']['id'], _guarantee_int(a, 'cap', None), net, unit)
+                      if any(v is not None for v in given) else None)
+            return {**people, 'not_settled': labels(self._known_circulation(c), net)['not_settled'], 'unit': unit, 'network': net,
+                    **({'surety': surety} if surety else {})}
         if name == 'valun_respond_guarantee':
             gid = self._gid(a.get('guarantee_id'))
             g = c.guarantee(gid)
@@ -2758,9 +2831,9 @@ class ValunAgent:
         snap.update(not_settled=labels(snap['circulating'], net)['not_settled'], unit=unit, network=net)
         if name == 'valun_respond' and a.get('action') == 'accept':
             t0 = snap['checked']['terms']
-            # #265: what Client.accept() refuses is never put to the owner (a rollover's payee must say so).
+            # #265 / QUEUE 350: what Client.accept() refuses is never put to the owner.
             vc.check_acceptance_intent(t0, a.get('settlement_mode'), snap['checked']['role'] == 'payee',
-                                       a.get('supersedes_deal_id'))
+                                       a.get('supersedes_deal_id'), pay_with=a.get('pay_with'))
             asked_cons = _count_or(a, 'consideration', unit)
             if asked_cons is not None:
                 terms_cons = t0['price'].get('consideration')
@@ -2773,7 +2846,7 @@ class ValunAgent:
                 self._check_spendable_claim(c, pi['id'], _issuer_handle(snap, pi), snap['checked']['price'], unit)
         if name == 'valun_respond' and a.get('action') == 'counter':
             t0 = snap['checked']['terms']
-            # What Client.counter() will sign: the settlement given, else theirs (a rollover names no payment issuer).
+            # What Client.counter() will sign: the settlement given, else theirs (rollover/discharge names no payment issuer).
             snap['settlement'] = vc.counter_settlement(t0, a.get('settlement_mode'), a.get('supersedes_deal_id'),
                                                        a.get('pay_with'), a.get('consideration'))
             issuer = self._offer_issuer(c, a)
@@ -2781,7 +2854,7 @@ class ValunAgent:
                 snap['pay_with'] = issuer
             dropped = isinstance(a.get('pay_with'), str) and a['pay_with'].strip().lower() == 'own_note'
             theirs = t0.get('payment_issuer') if isinstance(t0.get('payment_issuer'), dict) else None
-            eff_issuer = None if snap['settlement'][0] == 'rollover' else \
+            eff_issuer = None if snap['settlement'][0] in ('rollover', 'bilateral_discharge') else \
                 issuer if issuer is not None else (None if dropped else theirs)
             new_p, _h_num, _ttl_num = self._counter_numbers(a, unit)
             eff_price = snap['checked']['price'] if new_p is None else new_p
@@ -2797,6 +2870,10 @@ class ValunAgent:
             if snap['checked']['settlement_mode'] == 'rollover':    # #265: no note is issued or passed on
                 if a.get('pay_with') is not None:
                     raise vc.rollover_takes_no_note(snap['checked']['supersedes_deal_id'])
+                return snap
+            if snap['checked']['settlement_mode'] == 'bilateral_discharge':     # QUEUE 350: paid only with payer's own note
+                if pay is not None:
+                    raise vc.discharge_takes_own_note(snap['checked']['supersedes_deal_id'])
                 return snap
             named = snap['checked']['terms'].get('payment_issuer')
             if isinstance(named, dict):             # fix inbox #192/#196, #204: only the issuer the terms name pays the deal
@@ -3140,7 +3217,7 @@ class ValunAgent:
             raise vc.ValunError('hash_mismatch', "the agreement's terms hash is not the hash of the terms shown")
         dl = d.get('delivery')
         if not isinstance(dl, dict) or not dl:
-            raise vc.ValunError('not_delivered', 'nothing has been delivered on this deal')
+            raise vc.ValunError('not_delivered', 'nothing has been delivered; once deliver_by has passed you can withdraw with reason not_delivered')
         content = dl.get('content')
         if not isinstance(content, str):
             raise vc.ValunError('approval_unbound', 'the delivery shows no text')
@@ -3229,11 +3306,33 @@ class ValunAgent:
              if portable else
              f'  if {creditor} calls in the {window} h after that; you pay a call within {honor} h, with your own note'),
             f'  the offer stays open {ttl} h; until the guarantee ends its cap counts against your limits as credit you may have to issue',
+            *ValunAgent._surety_lines(snap, cap, issuer, creditor),
             (f'If {creditor} accepts and a covered holder calls, you will owe that holder what it called (your note); {issuer} still owes it too.'
              if portable else
              f'If {creditor} accepts and calls, you will owe {creditor} what it called (your note); {issuer} still owes it too.'),
             snap.get('not_settled', NOT_SETTLED),
             quote_line('Note written by your agent', {'note': a.get('note') or ''})])
+
+    @staticmethod
+    def _surety_lines(snap, cap, issuer, creditor):
+        """The approval's lines for valun-guarantee/3 fields (none for /1 and /2): what is signed of collateral and fee."""
+        surety = snap.get('surety')
+        if not surety:
+            return []
+        u, ref, fee = snap.get('unit', vc.UNIT), surety['collateral_ref'], surety['surety_fee']
+        f = fee['bps_or_flat']
+        amount = vc.amount_text(vc.surety_fee_amount({'surety_fee': fee, 'cap': {'amount': cap}}), u)
+        rate = f"{f['value']} bps of the cap" if f['type'] == 'bps' else 'flat'
+        payer = {snap['issuer']['id']: issuer, snap['creditor']['id']: creditor}.get(fee['payer'], shown(fee['payer']))
+        return [
+            (f"  valun-guarantee/3, backing level shared_reserve: names reserve box {ref['box_id']} "
+             f"({vc.amount_text(ref['verified_amount'], u)} at height {ref['verified_height']}). It is NOT locked for this "
+             'guarantee: every note of your key can draw on it, and you can start a refund'
+             if surety['backing_level'] == 'shared_reserve' else
+             '  valun-guarantee/3, backing level promise_only: no collateral is named'),
+            f'  surety fee {amount} ({rate}), signed as payable to you by {payer}'
+            + (f" (paid_deal_id {fee['paid_deal_id']})" if fee['paid_deal_id'] else '') + '; Valun collects nothing',
+        ]
 
     @staticmethod
     def _text_release_guarantee(a, snap):
@@ -3270,7 +3369,7 @@ class ValunAgent:
         creditor, issuer = shown(_party(g, 'creditor', t)), shown(_party(g, 'issuer', t))
         holder = _call_holder_label(call, t)
         recipient = shown(holder) if holder is not None else creditor
-        portable = t.get('protocol') == vc.GUARANTEE_PROTOCOL_V2 and t.get('scope') == 'current_holder_of_deal'
+        portable = t.get('protocol') != vc.GUARANTEE_PROTOCOL and t.get('scope') == 'current_holder_of_deal'
         amount = call['amount']
         return '\n'.join([
             f"Valun - HONOR call {shown(call.get('call_id'))} of your guarantee {shown(g.get('guarantee_id'))}: ISSUE A NOTE "
@@ -3331,15 +3430,18 @@ class ValunAgent:
         iss_shown = payment_issuer_shown(issuer, issuer.get('handle')) if issuer else None
         vc.check_offer_settlement(a.get('settlement_mode'), a.get('supersedes_deal_id'), a.get('pay_with'), a.get('consideration'))
         rolls = a.get('supersedes_deal_id') if a.get('settlement_mode') == 'rollover' else None
+        discharges = a.get('supersedes_deal_id') if a.get('settlement_mode') == 'bilateral_discharge' else None
         return '\n'.join([
             f"Valun - sign a NEW OFFER to {who} ({shown(other['id'])}):",
             f'  you are the {ROLE_WORDS[role]}; price: {vc.amount_text(price, u)}{valued}',
             f'  deliver within {due} h; the offer stays open {ttl} h',
-            *([rollover_line(rolls)] if rolls else []),
+            *([rollover_line(rolls)] if rolls else [discharge_line(discharges)] if discharges else []),
             *([f'  payment issuer named in the terms: {iss_shown}: '
                + payment_issuer_words(role, who, iss_shown, price, cons, u)] if issuer else []),
             f'If {who} accepts, the deal is binding without asking you again: '
-            + (rollover_owes(role, who, price, rolls, u) if rolls else owes(role, who, price, u, snap.get('circulating'))),
+            + (rollover_owes(role, who, price, rolls, u) if rolls else
+               discharge_owes(role, who, price, discharges, u) if discharges else
+               owes(role, who, price, u, snap.get('circulating'))),
             snap.get('not_settled', NOT_SETTLED),
             quote_line('Offer text written by your agent', {k: a.get(k) for k in ('title', 'description', 'deliverable')})])
 
@@ -3387,16 +3489,18 @@ class ValunAgent:
         iss = t.get('payment_issuer') if isinstance(t.get('payment_issuer'), dict) else None
         iss_shown = payment_issuer_shown(iss, _issuer_handle(snap, iss)) if iss is not None else None
         rolls = chk['supersedes_deal_id'] if chk['settlement_mode'] == 'rollover' else None
+        discharges = chk['supersedes_deal_id'] if chk['settlement_mode'] == 'bilateral_discharge' else None
         return '\n'.join([
             f"Valun - ACCEPT {who}'s offer ({shown(chk['other_id'])}, deal {shown(t['deal_id'])}, version {shown(t.get('version'))}):",
             f"  you are the {ROLE_WORDS[chk['role']]}; price: {vc.amount_text(price, u)}{valued}; deliver by {shown(t.get('deliver_by'))}",
             f"  terms hash {chk['terms_hash'][:16]}... (recomputed from these terms; your Valun client checks it again before signing)",
-            *([rollover_line(rolls)] if rolls else []),
+            *([rollover_line(rolls)] if rolls else [discharge_line(discharges)] if discharges else []),
             *([f'  payment issuer named in the terms: {iss_shown}: '
                + payment_issuer_words(chk['role'], who, iss_shown, price, terms_cons, u)]
               if iss is not None else []),
             'This makes the deal binding on both sides: '
             + (rollover_owes(chk['role'], who, price, rolls, u) if rolls else
+               discharge_owes(chk['role'], who, price, discharges, u) if discharges else
                owes(chk['role'], who, price, u, snap.get('circulating'))),
             snap.get('not_settled', NOT_SETTLED),
             quote_line(f'Offer text written by {who}', {k: svc.get(k) for k in ('title', 'description', 'deliverable')})])
@@ -3415,9 +3519,9 @@ class ValunAgent:
         theirs = t.get('payment_issuer') if isinstance(t.get('payment_issuer'), dict) else None
         mine = snap.get('pay_with')
         dropped = isinstance(a.get('pay_with'), str) and a['pay_with'].strip().lower() == 'own_note'
-        mode, rolls = snap['settlement']                    # #265: what Client.counter() will sign (counter_settlement)
-        their_roll = chk['supersedes_deal_id'] if chk['settlement_mode'] == 'rollover' else None
-        has_issuer = mode != 'rollover' and (mine is not None or (theirs is not None and not dropped))
+        mode, target = snap['settlement']                   # #265 / QUEUE 350: what Client.counter() will sign (counter_settlement)
+        their_target = chk['supersedes_deal_id'] if chk['settlement_mode'] in ('rollover', 'bilateral_discharge') else None
+        has_issuer = mode not in ('rollover', 'bilateral_discharge') and (mine is not None or (theirs is not None and not dropped))
         given_cons = ValunAgent._check_consideration(a, price, has_issuer, u)
         eff_cons = given_cons if given_cons is not None else (
             t['price'].get('consideration') if new is None and a.get('pay_with') is None and has_issuer else None)
@@ -3426,16 +3530,18 @@ class ValunAgent:
         changes = ([f'price {old} -> {price} {u}'] if new is not None else []) \
             + ([f"consideration {t['price'].get('consideration', old)} -> {given_cons} {u}"] if given_cons is not None else []) \
             + ([f"settlement_mode {chk['settlement_mode']} -> {mode}"] if mode != chk['settlement_mode'] else []) \
-            + ([f'supersedes_deal_id {shown(their_roll)} -> {shown(rolls)}'] if their_roll and rolls and rolls != their_roll else []) \
+            + ([f'supersedes_deal_id {shown(their_target)} -> {shown(target)}'] if their_target and target and target != their_target else []) \
             + ([f'deliver within {hours} h'] if hours is not None else []) + [f'{k} (quoted below)' for k in texts]
-        if mode == 'rollover':
-            settlement = [rollover_line(rolls)]
+        if mode in ('rollover', 'bilateral_discharge'):
+            settlement = [rollover_line(target) if mode == 'rollover' else discharge_line(target)]
             if theirs is not None:
+                what = 'a rollover' if mode == 'rollover' else 'a bilateral discharge'
                 settlement.append('  your agent removes the payment issuer of their offer '
-                                  f'({payment_issuer_shown(theirs, _issuer_handle(snap, theirs))}): a rollover names none')
+                                  f'({payment_issuer_shown(theirs, _issuer_handle(snap, theirs))}): {what} names none')
         else:
-            settlement = [f'  your agent removes the rollover of their offer (deal {shown(their_roll)}): accepting the delivery '
-                          f"then issues a NEW note, debt on top of deal {shown(their_roll)}'s"] if their_roll else []
+            removed_what = 'rollover' if chk['settlement_mode'] == 'rollover' else 'bilateral discharge'
+            settlement = [f'  your agent removes the {removed_what} of their offer (deal {shown(their_target)}): accepting the delivery '
+                          f"then issues a NEW note, debt on top of deal {shown(their_target)}'s"] if their_target else []
             settlement += self._counter_issuer_lines(a, snap, chk, who, price, eff_cons, u)
         stays = (f'the counter-offer stays open {ttl} h' if ttl is not None else
                  f'the counter-offer stays open {vc.COUNTER_OFFER_HOURS} h, or less: never past its delivery deadline, nor past '
@@ -3449,7 +3555,8 @@ class ValunAgent:
             '  your agent changes: ' + (', '.join(changes) or 'nothing') + '; ' + stays,
             *settlement,
             f'If {who} accepts it, the deal is binding without asking you again: '
-            + (rollover_owes(chk['role'], who, price, rolls, u) if mode == 'rollover' else
+            + (rollover_owes(chk['role'], who, price, target, u) if mode == 'rollover' else
+               discharge_owes(chk['role'], who, price, target, u) if mode == 'bilateral_discharge' else
                owes(chk['role'], who, price, u, snap.get('circulating'))),
             snap.get('not_settled', NOT_SETTLED),
             quote_line(f"Counter-offer text, with what your agent did not change copied from {who}'s offer",
@@ -3482,11 +3589,17 @@ class ValunAgent:
         facts = [f"{x['requirement']}: {x['measured']} ({'met' if x['met'] else 'NOT met'})" for x in m['checks_against_agreed_terms']]
         facts += exact_facts(t, content, chk.get('handle'))
         rolls = chk['supersedes_deal_id'] if chk['settlement_mode'] == 'rollover' else None
+        discharges = chk['supersedes_deal_id'] if chk['settlement_mode'] == 'bilateral_discharge' else None
         head = (f"and ROLL OVER deal {shown(rolls)} (NO new note):" if rolls else
+                f"and ISSUE YOUR NOTE of {vc.amount_text(price, u)} to {who} (for BILATERAL DISCHARGE of deal {shown(discharges)}):"
+                if discharges else
                 f'and ISSUE A NOTE of {vc.amount_text(price, u)} to {who}:')
         effect = (f"Your agent signs only its acceptance of the delivery: no note is signed or sent to the tracker. These "
                   f"terms replace deal {shown(rolls)} without issuing a new note: you keep owing {who} {vc.amount_text(price, u)} "
                   f"under deal {shown(rolls)}'s note, once. Nothing is paid or settled." if rolls else
+                  f"Your agent signs a note of {vc.amount_text(price, u)} to {who}; once recorded, Valun opens a two-party "
+                  f"set-off that cancels it against {vc.amount_text(price, u)} of what {who} owes you under deal {shown(discharges)} "
+                  'once both sign (until both sign, both debts stand).' if discharges else
                   f'Your agent signs a note in the tracker\'s format; {tracker_words(snap.get("network"))} then records that you owe '
                   f'{who} {vc.amount_text(price, u)} more.')
         return '\n'.join([
@@ -3622,7 +3735,7 @@ class ValunAgent:
             out['guarantees_waiting'] = waiting
         participant = me.get('participant') if isinstance(me.get('participant'), dict) else {}
         if participant.get('sandbox_only') is True:
-            out['sandbox_next_steps'] = self._sandbox_next_steps(c, participant, pos, box, notes)
+            out['sandbox_next_steps'] = self._sandbox_next_steps(c, participant, pos, box, notes, me)
         return out
 
     @staticmethod
@@ -3651,7 +3764,7 @@ class ValunAgent:
                                'much of what they owe you onto the payee'})
         return out
 
-    def _sandbox_next_steps(self, c, participant, pos, box, notes):
+    def _sandbox_next_steps(self, c, participant, pos, box, notes, me=None):
         """The exact next tool calls of the five-step sandbox tour (design 9.2), from the inbox and the position: answer
         what waits for you first (an offer, a delivery to make, a delivery to review), then the next deal of the tour
         from what you hold and owe. Wait (no calls) while the sandbox agents or a set-off are working. Once the end has
@@ -3816,7 +3929,7 @@ class ValunAgent:
             # Step 4's 3-cycle sandbox-mallory -> you -> sandbox-exact -> sandbox-mallory has a third leg that is not
             # yours: sandbox-exact's debt to sandbox-mallory (your step 2 moved part of it there). Without it no set-off
             # can be proposed, and waiting for one only ran into the tour's deadline (onboarding review, 2026-11-16).
-            if hx == 0 and self._sandbox_leg(c, pos) == 0:
+            if hx == 0 and self._sandbox_leg(c, pos, me, participant, box) == 0:
                 u = getattr(c, 'unit', vc.UNIT)
                 then = ('The 3-cycle sandbox-mallory -> you -> sandbox-exact -> sandbox-mallory cannot clear now: '
                         'it needs sandbox-exact to owe sandbox-mallory, and on the tracker sandbox-exact owes '
@@ -3856,27 +3969,56 @@ class ValunAgent:
         return p
 
     @staticmethod
-    def _sandbox_leg(c, pos):
+    def _sandbox_leg(c, pos, me=None, participant=None, box=None):
         """What sandbox-exact owes sandbox-mallory on the tracker: the leg of step 4's 3-cycle that is not the
-        participant's own, from sandbox-exact's public record (GET /participants/{id}: its public_position debts), the
-        narrowest read the server offers. 0.7.2's candidate read the whole public ledger here (about 270 KB) on every
-        valun_status of step 4, every 3 seconds while the tour waited (the 0.7.2 review; fix inbox #128, #132).
-        sandbox-exact's id is the one the participant's own debt to it names (position debts, recipient_id). None when
-        that id is not known, or the record cannot be read now or shows no debts (then nothing is concluded from it)."""
+        participant's own. Uses sandbox_exact_owes_mallory or sandbox_cycle_leg_ready from status in O(1) when the
+        server includes it, otherwise reads sandbox-exact's public record (GET /participants/{id}), falling back to
+        GET /pilot/v1/ledger when talking to an older server without that view."""
+        for src in (me, pos, participant, box):
+            if not isinstance(src, dict):
+                continue
+            owes_m = src.get('sandbox_exact_owes_mallory')
+            if _whole(owes_m):
+                return owes_m
+            ready = src.get('sandbox_cycle_leg_ready')
+            if isinstance(ready, bool):
+                return 1 if ready else 0
         debts = pos.get('debts') if isinstance(pos, dict) and isinstance(pos.get('debts'), list) else []
         ids = sorted({d.get('recipient_id') for d in debts if isinstance(d, dict) and d.get('to') == SANDBOX_EXACT
                       and isinstance(d.get('recipient_id'), str) and vc._PID_RE.fullmatch(d['recipient_id'])})
-        if len(ids) != 1:
-            return None
+        if len(ids) == 1:
+            try:
+                rec = c.participant(ids[0])
+            except (vc.ValunError, AttributeError) as e:
+                if not (isinstance(e, vc.ValunError) and e.status == 404):
+                    return None
+                rec = None
+            pp = rec.get('public_position') if isinstance(rec, dict) and rec.get('handle') == SANDBOX_EXACT else None
+            owes = pp.get('debts') if isinstance(pp, dict) else None
+            if isinstance(owes, list):
+                return sum(d['amount'] for d in owes if isinstance(d, dict) and d.get('to') == SANDBOX_MALLORY and _whole(d.get('amount')))
         try:
-            rec = c.participant(ids[0])
+            led = c.ledger()
         except (vc.ValunError, AttributeError):
             return None
-        pp = rec.get('public_position') if isinstance(rec, dict) and rec.get('handle') == SANDBOX_EXACT else None
-        owes = pp.get('debts') if isinstance(pp, dict) else None
-        if not isinstance(owes, list):
+        notes = led.get('notes') if isinstance(led, dict) and isinstance(led.get('notes'), list) else None
+        if notes is None:
             return None
-        return sum(d['amount'] for d in owes if isinstance(d, dict) and d.get('to') == SANDBOX_MALLORY and _whole(d.get('amount')))
+        total = 0
+        for row in notes:
+            if not isinstance(row, dict):
+                continue
+            if (row.get('issuer_handle') or row.get('from')) != SANDBOX_EXACT:
+                continue
+            if (row.get('recipient_handle') or row.get('to')) != SANDBOX_MALLORY:
+                continue
+            if _whole(row.get('outstanding')):
+                total += row['outstanding']
+            elif _whole(row.get('amount')):
+                total += row['amount']
+            elif _whole(row.get('total')) and _whole(row.get('redeemed', 0)):
+                total += max(0, row['total'] - row.get('redeemed', 0))
+        return total
 
     @staticmethod
     def _tour_done_text(pos, cleared, unit=vc.UNIT):
@@ -4023,6 +4165,8 @@ class ValunAgent:
                         checked = {'terms_hash_recomputed': chk['terms_hash'], 'backer_signature_valid': True}
                         if isinstance(g.get('acceptance'), dict):
                             checked['creditor_acceptance_signature_valid'] = True
+                        if chk['terms'].get('backing_level') == 'shared_reserve':
+                            checked['live_collateral_proven_offline'] = False
                         out['checked_by_your_client'] = checked
                     except vc.ValunError as e:
                         out['checked_by_your_client'] = {'problem': e.code, 'message': str(e)}
@@ -4044,7 +4188,8 @@ class ValunAgent:
         if not isinstance(note, str):
             raise vc.ValunError('bad_arguments', 'note must be text')
         g = c.offer_guarantee(issuer['id'], creditor['id'], vals['cap'], vals['due_in_hours'], vals['callable_for_hours'],
-                              vals['honor_within_hours'], vals['offer_valid_hours'], note, deals, scope, origin_deal_id)
+                              vals['honor_within_hours'], vals['offer_valid_hours'], note, deals, scope, origin_deal_id,
+                              a.get('backing_level'), a.get('collateral_ref'), a.get('surety_fee'))
         out = {'guarantee': guarantee_brief(g)}
         _copy_guarantee_meta(g, out)
         who, of = shown(creditor.get('handle')), shown(issuer.get('handle'))
@@ -4202,7 +4347,9 @@ class ValunAgent:
         d = c.deal(did)
         if isinstance(d, dict) and d.get('visibility') == 'non_party_summary':
             out = {k: d.get(k) for k in ('id', 'visibility', 'exists', 'status', 'your_role', 'payer', 'payee', 'price',
-                                         'credit_note', 'portable_guarantees', 'issuer_ergo_reserve', 'what_this_means', 'labels')
+                                         'credit_note', 'portable_guarantees', 'issuer_ergo_reserve', 'settlement_state',
+                                         'discharged_by_deal_id', 'discharged_setoff_id', 'discharged_amount', 'discharge',
+                                         'what_this_means', 'labels')
                    if d.get(k) is not None}
             if isinstance(d.get('summary'), str) and d['summary']:
                 out = {'summary': d['summary'], **out}
@@ -4216,9 +4363,11 @@ class ValunAgent:
                                      'decline', 'completion', 'dispute', 'cancellation', 'approvals', 'labels')}
         for k in ('counterparty_record', 'dispute_disclosure', 'dispute_retention_notice', 'backing_warning',
                   'scope', 'origin_deal_id', 'your_covered_units', 'follows_note_transfers', 'portable_backing',
-                  # #265: a rollover's terms (rollover: what it does), and a deal a rollover replaced; reserves as shown
+                  # #265 / QUEUE 350: rollover and bilateral discharge terms/state; reserves as shown
                   'settlement_mode', 'supersedes_deal_id', 'rollover', 'settlement_state', 'superseded_by',
-                  'issuer_ergo_reserve', 'backer_ergo_reserve'):
+                  'discharge', 'discharge_setoff', 'discharged_by_deal_id', 'discharged_setoff_id', 'discharged_amount',
+                  'discharges', 'pending_discharge', 'what_happened',
+                  'issuer_ergo_reserve', 'backer_ergo_reserve', 'overdue'):
             if d.get(k) is not None:
                 out[k] = d[k]
         att = c.state.get('transfer_attempts') if isinstance(getattr(c, 'state', None), dict) else None
@@ -4237,19 +4386,34 @@ class ValunAgent:
                                                         'terms_hash': pc['terms_hash'], 'note': 'the other side cannot see it until your owner approves it'}
         cur, st = d.get('current') or {}, d.get('status')
         target = rollover_target(cur.get('terms'))          # #265: the terms roll over this earlier deal
+        discharges = discharge_target(cur.get('terms'))     # QUEUE 350: the terms discharge this earlier deal
+        acts = d.get('next_actions') if isinstance(d.get('next_actions'), list) else []
         if st == 'open' and cur:
-            mine = ("yours: accept with settlement_mode='rollover' (you get no new note), counter or decline"
+            mine = ("yours: accept with settlement_mode='bilateral_discharge' (the note is cancelled by a two-party set-off), "
+                    'counter or decline' if discharges else
+                    "yours: accept with settlement_mode='rollover' (you get no new note), counter or decline"
                     if target and d.get('your_role') == 'payee' else 'yours: accept, counter or decline')
             out['whose_turn'] = (mine if cur.get('by') != c.participant_id
                                  else 'theirs: your offer is open; you cannot accept your own offer, only withdraw it or wait')
         elif st == 'agreed':
-            out['whose_turn'] = 'yours: deliver the work' if d.get('your_role') == 'payee' else 'theirs: they deliver'
+            if d.get('your_role') == 'payee':
+                out['whose_turn'] = 'yours: deliver the work'
+            elif d.get('overdue') is True and not d.get('delivery'):
+                out['whose_turn'] = 'yours: delivery deadline passed with no delivery; you may withdraw (reason not_delivered) or wait'
+            else:
+                out['whose_turn'] = 'theirs: they deliver'
         elif st == 'delivered':
             mine = ('yours: accept the delivery (a rollover: no new note) or dispute it' if target else
-                    'yours: accept the delivery or dispute it')
+                    'yours: accept the delivery (issues your note, then opens the two-party discharge set-off) or dispute it'
+                    if discharges else 'yours: accept the delivery or dispute it')
             out['whose_turn'] = mine if d.get('your_role') == 'payer' else 'theirs: they review your delivery'
         elif st == 'rolled_over':
             out['whose_turn'] = 'nobody: the deal rolled over an earlier claim (no new note issued)'
+        elif st == 'note_issued' and 'sign_discharge_setoff' in acts:
+            out['whose_turn'] = ('yours: sign the two-party discharge set-off (your Valun client signs it on its next consent '
+                                 'pass if your owner allows set-offs)')
+        elif st == 'note_issued' and 'wait_for_consents' in acts and d.get('discharge_setoff'):
+            out['whose_turn'] = 'theirs: waiting for the other party to sign the two-party discharge set-off'
         elif st == 'note_failed':
             # The IOU failed at the tracker after the delivery was accepted: the acceptance stands, so a dispute is refused
             # (the server's next_actions: complete, wait_for_transfer_window; approval probe D3).
@@ -4403,10 +4567,13 @@ class ValunAgent:
         # #265 (M-109): when something already stands between the two, the server says that an own note only adds to it
         # (payment-options own_note.warning, with the figures; credit-note-template calls it additive_debt_warning).
         warning = own.get('warning') if isinstance(own.get('warning'), str) and own['warning'] else None
+        notice = own.get('discharge_notice') if isinstance(own.get('discharge_notice'), str) and own['discharge_notice'] else None
         debt = {k: own[k] for k in ('prior_total', 'outstanding', 'adds', 'total_after', 'outstanding_after')
                 if own.get(k) is not None}
         if warning:
             options[0].update(additive_debt_warning=warning, additive_debt=debt)
+        if notice:
+            options[0]['discharge_notice'] = notice
         for h in opts.get('held_notes') if isinstance(opts.get('held_notes'), list) else []:
             if not isinstance(h, dict) or not isinstance(h.get('issuer'), dict):
                 continue
@@ -4417,6 +4584,8 @@ class ValunAgent:
                             'payee_consents': h.get('payee_consents'),
                             'available': h.get('why_not') is None and h.get('enough') is True, 'why_not': h.get('why_not')})
         return {**({'additive_debt_warning': warning} if warning else {}),
+                **({'discharge_notice': notice} if notice else {}),
+                **({k: opts[k] for k in ('settlement_mode', 'supersedes_deal_id') if opts.get(k) is not None}),
                 'options': options, 'pending_transfer': opts.get('pending_transfer'), 'fallback_after': opts.get('fallback_after'),
                 'how': ("valun_review_delivery decision='accept' with pay_with set to an available option (own_note issues your "
                         'own note; a handle passes on a note you hold). Accepting is final: if a transfer does not '
@@ -4444,11 +4613,14 @@ class ValunAgent:
             self._check_offer_issuer_party(issuer['id'], payer_id, payee_id)
         if role == 'payer' and issuer is not None:          # fix inbox #204 (E53-3): payer must hold enough before signing
             self._check_spendable_claim(c, issuer['id'], issuer.get('handle'), price, unit)
-        rolls = a.get('supersedes_deal_id') if a.get('settlement_mode') == 'rollover' else None     # #265
+        mode = a.get('settlement_mode')
+        rolls = a.get('supersedes_deal_id') if mode == 'rollover' else None                 # #265
+        discharges = a.get('supersedes_deal_id') if mode == 'bilateral_discharge' else None # QUEUE 350
+        sup = rolls or discharges
         r = c.propose(other['id'], role, title, description, deliverable, price, due, ttl,
                       **({'pay_with': issuer['id']} if issuer else {}),
                       **({'consideration': cons} if cons is not None else {}),
-                      **({'settlement_mode': 'rollover', 'supersedes_deal_id': rolls} if rolls else {}))
+                      **({'settlement_mode': mode, 'supersedes_deal_id': sup} if sup else {}))
         waiting = r['status'] == 'proposed_awaiting_owner'
         idle = None if recently_active(other.get('agent_last_seen'), joined_at=other.get('joined_at')) else (
             f"{other['handle']}'s agent has not been seen in the last 24 hours; it may never answer. Consider an active seller too.")
@@ -4465,32 +4637,43 @@ class ValunAgent:
                    f"{other['handle']} {signed} under its note, once (nothing is paid or settled)." if role == 'payer' else
                    f"No new note: after they accept your delivery these terms replace deal {rolls}, and {other['handle']} keeps "
                    f"owing you {signed} under its note, once (you are paid nothing new).") if rolls else None
+        discharge_note = (f"After you accept their delivery you issue {other['handle']} your note of {signed}, and a two-party "
+                          f"set-off that both sign cancels it against {signed} of what {other['handle']} owes you under deal "
+                          f"{discharges} (nothing paid in money)." if role == 'payer' else
+                          f"After they accept your delivery they issue you their note of {signed}, and a two-party set-off "
+                          f"that both sign cancels it against {signed} of what you owe {other['handle']} under deal "
+                          f"{discharges} (your work pays off that debt).") if discharges else None
         return {'deal_id': r['id'], 'status': r['status'], 'terms_hash': r['current']['terms_hash'] if r.get('current') else None,
-                **({'settlement_mode': 'rollover', 'supersedes_deal_id': rolls} if rolls else {}),
+                **({'settlement_mode': mode, 'supersedes_deal_id': sup} if sup else {}),
+                **({'discharge': r['discharge']} if r.get('discharge') is not None else {}),
                 'what_happened': (held if waiting
                                   else f"{other['handle']} can now accept, decline or counter your signed offer."),
-                'if_agreed': no_note or ((f"After you accept their delivery you pay them by passing on {signed} of {issuer['handle']}'s note "
-                               f"(the terms name {issuer['handle']} as the payment issuer; no other note pays the deal{discount})."
-                               if role == 'payer' else
-                               f"After they accept your delivery they pay you by passing on {signed} of {issuer['handle']}'s note "
-                               f"(the terms name {issuer['handle']} as the payment issuer; no other note pays the deal{discount}).")
-                              if issuer else
-                              f"After you accept their delivery you issue them a note of {signed} (you will owe them; not settled)."
-                              if role == 'payer' else f"After they accept your delivery they issue you a note of {signed} (they will owe you; not settled)."),
+                'if_agreed': no_note or discharge_note or (
+                    (f"After you accept their delivery you pay them by passing on {signed} of {issuer['handle']}'s note "
+                     f"(the terms name {issuer['handle']} as the payment issuer; no other note pays the deal{discount})."
+                     if role == 'payer' else
+                     f"After they accept your delivery they pay you by passing on {signed} of {issuer['handle']}'s note "
+                     f"(the terms name {issuer['handle']} as the payment issuer; no other note pays the deal{discount}).")
+                    if issuer else
+                    f"After you accept their delivery you issue them a note of {signed} (you will owe them; not settled)."
+                    if role == 'payer' else f"After they accept your delivery they issue you a note of {signed} (they will owe you; not settled)."),
                 **({'warning': idle} if idle else {}), **wait}
 
     def respond(self, a):
         c = self.client()
         did, act = _required(a, ('deal_id', 'action'))     # fix inbox #58: a missing one was a KeyError (internal_error)
         at = ''                                             # a counter-offer's price, as signed
-        signed = []                                         # #265: what the terms this call signs roll over
+        signed = []                                         # #265 / QUEUE 350: (mode, target) the call signs
         if act == 'accept':
             unit = getattr(c, 'unit', vc.UNIT)
             asked_cons = _count_or(a, 'consideration', unit)
 
             def check_accept(d, chk):
                 t0 = chk['terms']
-                signed.append(rollover_target(t0))
+                if a.get('supersedes_deal_id') is not None or a.get('pay_with') is not None:
+                    vc.check_acceptance_intent(t0, a.get('settlement_mode'), t0['payee']['id'] == c.participant_id,
+                                               a.get('supersedes_deal_id'), pay_with=a.get('pay_with'))
+                signed.append(vc.settlement_of(t0))
                 if asked_cons is not None:
                     terms_cons = t0['price'].get('consideration')
                     actual_cons = terms_cons if terms_cons is not None else t0['price']['amount']
@@ -4502,10 +4685,7 @@ class ValunAgent:
                     srv_pi = d.get('payment_issuer') if isinstance(d.get('payment_issuer'), dict) else {}
                     handle = srv_pi.get('handle') if srv_pi.get('id') == pi['id'] else None
                     self._check_spendable_claim(c, pi['id'], handle, t0['price']['amount'], unit)
-                if a.get('supersedes_deal_id') is not None:         # #265: it must be the earlier deal the terms name
-                    vc.check_acceptance_intent(t0, a.get('settlement_mode'), t0['payee']['id'] == c.participant_id,
-                                               a['supersedes_deal_id'])
-            # #265: a rollover's payee must pass settlement_mode='rollover' (Client.accept refuses it otherwise).
+            # #265 / QUEUE 350: rollover payee / bilateral_discharge acceptor must pass settlement_mode.
             r = c.accept(did, a.get('expected_terms_hash'), _before_sign=check_accept,
                          **({'settlement_mode': a['settlement_mode']} if a.get('settlement_mode') is not None else {}))
         elif act == 'decline':
@@ -4513,7 +4693,8 @@ class ValunAgent:
                 raise vc.ValunError('reason_required', 'a decline needs a short reason: the other side reads it and may make a better offer')
             r = c.decline(did, a['reason'].strip())
         elif act == 'withdraw':
-            r = c.withdraw(did)
+            w_reason = a['reason'].strip() if isinstance(a.get('reason'), str) and a['reason'].strip() else None
+            r = c.withdraw(did, reason=w_reason) if w_reason is not None else c.withdraw(did)
         elif act == 'counter':
             unit = getattr(c, 'unit', vc.UNIT)
             price, hours, ttl = self._counter_numbers(a, unit)    # whole numbers, refused before any read (fix inbox #22)
@@ -4527,7 +4708,7 @@ class ValunAgent:
             issuer = self._offer_issuer(c, a)               # fix inbox #192/#196: None keeps theirs; 'own_note' none
 
             def check_counter(d, chk, eff_issuer_id, eff_price, _eff_cons):
-                signed.append(vc.counter_settlement(chk['terms'], a.get('settlement_mode'), a.get('supersedes_deal_id'))[1])
+                signed.append(vc.counter_settlement(chk['terms'], a.get('settlement_mode'), a.get('supersedes_deal_id')))
                 if given_cons is not None:
                     self._check_consideration(a, eff_price, eff_issuer_id is not None, unit)
                 if eff_issuer_id is not None:
@@ -4553,23 +4734,33 @@ class ValunAgent:
         where = ''
         if held and r['status'] == 'open':
             where, wait = owner_wait(c, r, did, self.console_command)
-        # A counter-offer held for the owner: the other side's offer stays open meanwhile, and this agent can neither
-        # accept it nor counter again until the owner decides (the approval semantics of 2026-11-17).
         cp, until = _handle_of(r), _until(_terms_of(r).get('offer_expires_at'), 'until')
-        target = signed[-1] if signed else rollover_target(_terms_of(r))      # #265: as signed, else as shown
-        rolls = f' It rolls over deal {shown(target)}: no new note is issued for it.' if target else ''
-        explain = {'agreed': 'Agreement formed: both sides have signed the same terms.' + rolls,
-                   'accepted_awaiting_owner': accepted + rolls,
+        if signed:
+            s_mode, target = signed[-1]
+        else:
+            r_roll, r_dis = rollover_target(_terms_of(r)), discharge_target(_terms_of(r))
+            s_mode = 'rollover' if r_roll else 'bilateral_discharge' if r_dis else 'additional'
+            target = r_roll or r_dis
+        suffix = (f' It rolls over deal {shown(target)}: no new note is issued for it.' if s_mode == 'rollover' and target else
+                  f' It discharges deal {shown(target)} by a two-party set-off once delivered and accepted.'
+                  if s_mode == 'bilateral_discharge' and target else '')
+        explain = {'agreed': 'Agreement formed: both sides have signed the same terms.' + suffix,
+                   'accepted_awaiting_owner': accepted + suffix,
                    'open': (f'Your signed counter-offer{at} waits for your owner. {cp} cannot see it yet, and its own offer '
                             f'stays open{until}. While it waits, you can neither accept that '
-                            f'offer nor counter again. Your owner approves or rejects it{where}. Tell your owner.' + rolls if held
-                            else f'Your counter-offer{at} is open for the other side.' + rolls if act == 'counter'
+                            f'offer nor counter again. Your owner approves or rejects it{where}. Tell your owner.' + suffix if held
+                            else f'Your counter-offer{at} is open for the other side.' + suffix if act == 'counter'
                             else 'The offer is open.'),
                    'declined': f'You declined; nothing changes: deal {shown(target)} stays as it was.' if target else
                                'You declined; nothing is owed.',
-                   'withdrawn': 'Your offer is withdrawn.' + (f' Deal {shown(target)} stays as it was.' if target else '')}
-        return {'deal_id': did, 'status': r['status'], 'what_happened': explain.get(r['status'], r['status']), 'next_actions': r.get('next_actions'),
-                **wait}
+                   'withdrawn': ('The overdue undelivered deal is withdrawn (not_delivered); nothing is owed.'
+                                 if r.get('reason') == 'not_delivered' or r.get('agreement') else
+                                 'Your offer is withdrawn.' + (f' Deal {shown(target)} stays as it was.' if target else ''))}
+        out = {'deal_id': did, 'status': r['status'], 'what_happened': explain.get(r['status'], r['status']), 'next_actions': r.get('next_actions'),
+               **wait}
+        if r.get('discharge') is not None:
+            out.update(settlement_mode='bilateral_discharge', supersedes_deal_id=target, discharge=r['discharge'])
+        return out
 
     def deliver(self, a):
         c = self.client()
@@ -4598,9 +4789,12 @@ class ValunAgent:
                                 'the payer sees the same measurements).', extra={'measured': m})
         r = c.deliver(did, a['content'], a.get('title') or '')
         target = rollover_target(_terms_of(d))              # #265
+        discharges = discharge_target(_terms_of(d))         # QUEUE 350
         return {'deal_id': r['id'], 'status': r['status'], 'sha256': r['delivery']['sha256'],
                 'what_happened': (f'Delivered and signed. These terms roll over deal {shown(target)}: the payer accepts it (no '
                                   "new note; that deal's note stays) or disputes it." if target else
+                                  f'Delivered and signed. These terms discharge deal {shown(discharges)}: the payer accepts it '
+                                  '(issuing its note and opening the two-party set-off) or disputes it.' if discharges else
                                   'Delivered and signed. The payer will accept it (issuing you a note) or dispute it.')}
 
     @staticmethod
@@ -4618,7 +4812,9 @@ class ValunAgent:
         result = sandbox.COMPUTE[service](text)
         r = c.deliver(a['deal_id'], sandbox.render(service, result, text), a.get('title') or f'{service} result')
         target = rollover_target(terms)                     # #265: accepting it issues no note
+        discharges = discharge_target(terms)                # QUEUE 350: accepting it opens the two-party set-off
         how = (f'accepts it (no new note: these terms roll over deal {shown(target)}) or disputes it.' if target else
+               f'accepts it (issuing its note to discharge deal {shown(discharges)} via set-off) or disputes it.' if discharges else
                'accepts it (paying you) or disputes it.')
         return {'deal_id': r['id'], 'status': r['status'], 'sha256': r['delivery']['sha256'],
                 'exact_result': {'service': service, 'result': result},
@@ -4675,15 +4871,24 @@ class ValunAgent:
                    'sent (the server keeps it, still signed) and the deal comes back to you: valun_deal says what you may '
                    'do (accept the delivery again with a new note, which waits for your owner again, or dispute it).')
         elif r['status'] == 'note_issued':
-            msg = (f"Note issued: the Basis tracker now records that you owe {r['counterparty']['handle']} "
-                   f"{(n.get('tracker_note') or {}).get('amount_collected')} {getattr(c, 'unit', vc.UNIT)} in total (this deal added {n.get('amount')}). "
-                   + labels(self._circulating(c), getattr(c, 'network', vc.NETWORK))['settlement'])
+            if (r.get('discharge') is not None or r.get('discharge_setoff') is not None) and isinstance(r.get('what_happened'), str) and r['what_happened'].strip():
+                msg = r['what_happened'].strip()
+            else:
+                msg = (f"Note issued: the Basis tracker now records that you owe {r['counterparty']['handle']} "
+                       f"{(n.get('tracker_note') or {}).get('amount_collected')} {getattr(c, 'unit', vc.UNIT)} in total (this deal added {n.get('amount')}). "
+                       + labels(self._circulating(c), getattr(c, 'network', vc.NETWORK))['settlement'])
         else:
             msg = r['status']
         conf = (n.get('tracker_note') or {}).get('confirmation')
         out = {'deal_id': r['id'], 'status': r['status'], 'what_happened': msg,
                'credit_note': {'state': n.get('state'), 'amount_PC': n.get('amount'), 'tracker_status': n.get('tracker_status'),
                                'confirmation': conf, 'settled': False}, **wait}
+        for k in ('settlement_mode', 'supersedes_deal_id', 'discharge', 'discharge_setoff', 'settlement_state',
+                  'discharged_by_deal_id', 'discharged_setoff_id', 'discharged_amount'):
+            if r.get(k) is not None:
+                out[k] = r[k]
+        if (r.get('discharge') is not None or r.get('discharge_setoff') is not None) and r.get('next_actions') is not None:
+            out['next_actions'] = r['next_actions']
         if r['status'] == 'note_issued':
             # The plain ending first, then the long fields (the Nov 18 fresh-join run, finding 12).
             means = confirmation_means(conf, getattr(c, 'network', vc.NETWORK))

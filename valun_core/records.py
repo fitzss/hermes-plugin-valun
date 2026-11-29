@@ -201,7 +201,11 @@ def accept_prior(recs, pair, prior_note, my_pubkey, verify):
 # for a malformed receipt. The JavaScript verifyNoteReceipt is the same, check for check (shared test vectors).
 
 NOTE_RECEIPT_PROTOCOL = 'valun-note-receipt/1'
-NOTE_RECEIPT_BACKING = ('none', 'creditor_bound_not_portable', 'portable_guarantee_v2', 'ergo_reserve', 'sats_htlc_lock')
+NOTE_RECEIPT_BACKING = ('none', 'creditor_bound_not_portable', 'portable_guarantee_v2', 'portable_guarantee_v3',
+                        'ergo_reserve', 'sats_htlc_lock')
+# The portable kinds and the terms protocol each proves (valun-guarantee/3: fix inbox #92, #105).
+PORTABLE_BACKING = {'portable_guarantee_v2': 'valun-guarantee/2', 'portable_guarantee_v3': 'valun-guarantee/3'}
+OBSERVATION_STATUSES = ('verified', 'unavailable', 'unconfirmed', 'unknown')
 NOTE_RECEIPT_MAX_TRANSFERS = 64
 NOTE_RECEIPT_STALE_MS = 300_000
 GUARANTEE_STATES = ('awaiting_owner', 'offered', 'active', 'expired', 'released', 'declined', 'withdrawn',
@@ -302,6 +306,7 @@ class _Receipt:
     def __init__(self, vb, vc):
         self.vb, self.vc = vb, vc
         self.checks, self.errors, self.missing = [], [], []
+        self.surety = None                      # a valun-guarantee/3 proof's terms, once its /3 fields check
 
     def check(self, name, ok, detail):
         self.checks.append({'check': name, 'ok': ok, 'detail': detail})
@@ -453,9 +458,11 @@ class _Receipt:
                        "the issuer's Basis note over (issuer, recipient, total, timestamp)")
 
     def guarantee(self, backing, agreement):
-        """A portable valun-guarantee/2: that it backs this deal's note, its hash and both signatures. Returns its
-        signed window {due_at, expires_at} in ms when the terms could be read."""
+        """A portable guarantee: that it backs this deal's note, its hash and both signatures, and for valun-guarantee/3
+        its signed backing level, collateral reference and fee. Returns its signed window {due_at, expires_at} in ms when
+        the terms could be read."""
         sl, issuer = self.slice, self.issuer
+        protocol = PORTABLE_BACKING[backing['type']]
         covered = _positive(backing.get('covered_units'))
         self.check('backing.covered_units', covered is not None and covered <= sl['amount'], 'a positive amount within the slice')
         if any(backing.get(k) is None for k in ('terms', 'terms_hash', 'offer_signature', 'accept_signature')):
@@ -469,8 +476,8 @@ class _Receipt:
         cap_amount = _positive(cap.get('amount'))
         due, expires = _iso_ms(terms.get('due_at')), _iso_ms(terms.get('expires_at'))
         problems = []
-        if terms.get('protocol') != 'valun-guarantee/2' or terms.get('scope') != 'current_holder_of_deal':
-            problems.append('not a portable valun-guarantee/2 (scope current_holder_of_deal)')
+        if terms.get('protocol') != protocol or terms.get('scope') != 'current_holder_of_deal':
+            problems.append(f'not a portable {protocol} (scope current_holder_of_deal)')
         if terms.get('covers') != 'issuer_payment_for_deal' or terms.get('allocation') != 'fifo':
             problems.append('it must cover issuer_payment_for_deal, allocated fifo')
         if terms.get('origin_deal_id') != sl['origin_deal_id']:
@@ -497,6 +504,10 @@ class _Receipt:
         elif not self.network_terms(terms, self.network):
             problems.append("the tracker or denomination is not this network's")
         self.check('backing.parties_and_units', not problems, '; '.join(problems) or 'its scope, deal, issuer, cap and unit')
+        if protocol == 'valun-guarantee/3':
+            surety = self.vc.surety_problems(terms, self.network, sl['unit'])
+            self.check('backing.surety_terms', not surety, '; '.join(surety) or 'the signed backing level, collateral reference and fee')
+            self.surety = None if surety else terms
         if h is not None and backer and creditor:
             self.statement('backing.offer_signature', backing['offer_signature'], 'guarantee-offer', h, backer['pubkey'], backer['id'])
             self.statement('backing.accept_signature', backing['accept_signature'], 'guarantee-accept', h, creditor['pubkey'], creditor['id'])
@@ -535,6 +546,27 @@ class _Receipt:
                 message = self.vb.note_message(issuer, recipient[edge], after[edge], ts, nft, denomination)
             self.signature(f'{name}.{field}', t.get(field), message, t[signer], 'prior acknowledgment' if slot == 'prior' else 'note')
 
+    def observation(self, backing, contradictions):
+        """The server's unsigned read of a shared reserve, strictly read: never an amount for one holder, nothing locked."""
+        o = backing.get('collateral_observation')
+        if o is None:
+            return None
+        terms = self.surety
+        if not (isinstance(o, dict) and terms and terms.get('backing_level') == 'shared_reserve'):
+            contradictions.append('a collateral observation without signed shared_reserve terms')
+            return None
+        status, tip, at = o.get('status'), _natural(o.get('tip_height')), _iso_ms(o.get('checked_at'))
+        amounts = [o.get('available_amount'), o.get('exclusively_locked')]
+        if status not in OBSERVATION_STATUSES or at is None:
+            contradictions.append('the collateral observation has no known status and time')
+        if o.get('box_id') != terms['collateral_ref']['box_id']:
+            contradictions.append('the collateral observation is of another box than the signed one')
+        if any(v is not None and _safe_int(v) != 0 for v in amounts):
+            contradictions.append('a shared reserve has no amount available to one holder and nothing locked for it')
+        return {'status': status if status in OBSERVATION_STATUSES else None, 'checked_at': o['checked_at'] if at is not None else None,
+                'tip_height': tip, 'box_id': o.get('box_id') if _match(r'[0-9a-f]{64}', o.get('box_id')) else None,
+                'reason': o.get('reason') if _match(r'[a-z_]{1,40}', o.get('reason')) else None, 'signed': False}
+
     def server_claims(self, attestation, backing, window, agreement, now_ms):
         """What only the server says, read strictly (no free text is passed on), and where it contradicts the receipt."""
         sl, holder = self.slice, self.holder
@@ -552,7 +584,7 @@ class _Receipt:
         if state is not None and known_state is None:
             problems.append('guarantee_state is not a guarantee state')
         self.check('server_attestation', not problems, '; '.join(problems) or 'an unsigned server statement')
-        portable = backing['type'] == 'portable_guarantee_v2'
+        portable = backing['type'] in PORTABLE_BACKING
         claimed = _positive(backing.get('covered_units')) if portable else 0
         contradictions = []
         if movable is not None and movable > sl['amount']:
@@ -570,6 +602,7 @@ class _Receipt:
         original = attestation.get('holder_is_original_creditor')
         if agreement and isinstance(original, bool) and original != (holder['id'] == agreement['payee']['id']):
             contradictions.append('holder_is_original_creditor contradicts the agreement')
+        observed = self.observation(backing, contradictions) if backing['type'] == 'portable_guarantee_v3' else None
         self.check('server_claims.consistent', not contradictions, '; '.join(contradictions) or 'no contradiction within the receipt')
         cover = None
         if portable and window:
@@ -582,6 +615,7 @@ class _Receipt:
             'tracker_state': tracker_state if _match(r'(?:ergo-box|tracker-digest):[0-9a-f]{2,80}', tracker_state) else None,
             'movable_units': movable, 'covered_units': covered, 'guarantee_state': known_state,
             'cover_by_signed_dates': cover, 'contradictions': contradictions,
+            **({'collateral_observation': observed} if backing['type'] == 'portable_guarantee_v3' else {}),
         }
 
     def run(self, receipt, now_ms):
@@ -620,7 +654,7 @@ class _Receipt:
             return None, []
         agreement = self.agreement(origin.get('agreement'))
         self.issuance(origin.get('issuance'), agreement)
-        window = self.guarantee(backing, agreement) if kind == 'portable_guarantee_v2' else None
+        window = self.guarantee(backing, agreement) if kind in PORTABLE_BACKING else None
         for n, t in enumerate(chain):
             self.transfer(n, t, agreement)
         claims = self.server_claims(attestation, backing, window, agreement, now_ms)
@@ -629,9 +663,20 @@ class _Receipt:
             limits.append("By your clock the guarantee's signed expires_at has passed: it takes no new call.")
         if claims['cover_by_signed_dates'] == 'before_due':
             limits.append('The guarantee can be called only from its signed due_at.')
-        if kind == 'portable_guarantee_v2':
+        if kind in PORTABLE_BACKING:
             limits.append("covered_units is the server's FIFO allocation, not signed by the backer; calls, releases and "
                           "other holders' cover are not shown.")
+        if self.surety and self.surety['backing_level'] == 'shared_reserve':
+            limits.append(f"The signatures cover a shared reserve reference (box {self.surety['collateral_ref']['box_id']}), "
+                          'which is not locked for this guarantee: every note of the backer\'s key can draw on it, and its owner '
+                          'can start a refund. Nothing offline shows that the box exists, is a reserve, is unspent, confirmed, free '
+                          'of a refund or collectible: on a trusted Ergo testnet node check its contract (contract_hash), that '
+                          "its owner (R4) is the backer's key and that it is unspent, and read the tracker and the lots, before "
+                          "relying on it. collateral_observation is the server's unsigned read.")
+        if self.surety and self.surety['backing_level'] == 'promise_only':
+            limits.append('Backing level promise_only: the signed terms name no collateral.')
+        if self.surety:
+            limits.append('The surety fee is a signed term: nothing here shows it was paid.')
         if kind == 'creditor_bound_not_portable':
             limits.append('Its backing stays with one creditor: it does not follow a transfer to you.')
         if kind in ('ergo_reserve', 'sats_htlc_lock'):
@@ -652,12 +697,15 @@ class _Receipt:
 
 def verify_note_receipt(receipt, now_ms=None):
     """Check a valun-note-receipt/1 offline. Returns
-      {'valid', 'status', 'signature_checks', 'errors', 'server_claims', 'reserve_proof', 'limitations'}
+      {'valid', 'status', 'signature_checks', 'errors', 'server_claims', 'reserve_proof', 'live_collateral_proven_offline',
+       'limitations'}
     status: 'verified' (every piece of evidence it claims is there and checks), 'incomplete' (some is not there: an absent
     proof is unavailable, never valid) or 'invalid' (something is malformed, mismatched or does not verify). valid is
     status == 'verified'. signature_checks: [{check, ok (True, False, or None: unavailable), detail}]. server_claims: what
     only the server says (None when the receipt cannot be read). reserve_proof: 'unavailable' (none in the receipt) or
-    'unverified' (reserve or HTLC evidence: no verifier yet). now_ms: the time the signed dates are judged at (default:
+    'unverified' (reserve or HTLC evidence, or a signed shared reserve reference: no offline verifier).
+    live_collateral_proven_offline is always False: signatures never show a box's state. now_ms: the time the signed
+    dates are judged at (default:
     this computer's clock). It reads no network and does not raise for a malformed receipt."""
     from . import basis as vb
     from . import client as vc
@@ -669,12 +717,16 @@ def verify_note_receipt(receipt, now_ms=None):
         report.check('receipt', False, 'it cannot be read')
     status = 'invalid' if report.errors else 'incomplete' if report.missing else 'verified'
     backing = receipt.get('backing') if isinstance(receipt, dict) and isinstance(receipt.get('backing'), dict) else {}
+    terms = backing.get('terms') if isinstance(backing.get('terms'), dict) else {}
+    referenced = (backing.get('type') in ('ergo_reserve', 'sats_htlc_lock')
+                  or (backing.get('type') == 'portable_guarantee_v3' and terms.get('backing_level') == 'shared_reserve'))
     return {
         'valid': status == 'verified',
         'status': status,
         'signature_checks': report.checks,
         'errors': report.errors,
         'server_claims': claims,
-        'reserve_proof': 'unverified' if backing.get('type') in ('ergo_reserve', 'sats_htlc_lock') else 'unavailable',
+        'reserve_proof': 'unverified' if referenced else 'unavailable',
+        'live_collateral_proven_offline': False,
         'limitations': [*limits, *NOTE_RECEIPT_LIMITS],
     }

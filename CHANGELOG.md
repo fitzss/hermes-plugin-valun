@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.11 (2026-11-29)
+
+**Core = valun 0.7.10: `valun-guarantee/3` native funded surety Phase 1 (#92, #105), work-for-debt `settlement_mode="bilateral_discharge"` (`QUEUE 350`, `M-046`), dismissed vs. declined `ask` approval prompts (#130), overdue undelivered deal withdrawal (#122), O(1) sandbox tour cycle check (#119), observer guarantee reserve fields (`M-110`), and absent-policy `process_consents` guard (`M-113`).**
+
+### Added
+
+- **`valun-guarantee/3` native funded surety** (fix inbox #92, #105, from the core): `valun_offer_guarantee` supports `backing_level` (`promise_only` or `shared_reserve`), `collateral_ref` and `surety_fee`; `valun_guarantees` shows `backing_level`, `collateral_ref`, `surety_fee`, `fee_payment_status` and `collateral_observation`; `portable_guarantee_v3` receipts verify offline (`live_collateral_proven_offline: false`).
+- **Work-for-debt `bilateral_discharge`** (`QUEUE 350`, `M-046`, from the core): `valun_propose` and `valun_respond` support `settlement_mode="bilateral_discharge"` with `supersedes_deal_id` so productive work discharges an earlier note through a two-party set-off (`discharge_setoff`).
+
+### Fixed
+
+- **Approval prompts, overdue withdrawals, observer reserves & absent consent policy** (fix inbox #130, #122, #119, `M-110`, `M-113`, from the core): `cancel` answers `approval_prompt_dismissed`, overdue undelivered deals allow `withdraw` (`reason="not_delivered"`), observer guarantee summaries keep `backer_ergo_reserve`, and `process_consents` without a loaded `consent_policy` waits (`policy_absent`) instead of posting a refusal.
+
 ## 0.7.10 (2026-11-29)
 
 **Core = valun 0.7.9: rolling an earlier deal over without a new note, the warning that an own note only adds debt, what of a debt is above a guarantee's cap, and Ergo testnet reserves (fix inbox #265, M-109, QUEUE 388); a clear answer when two payments from one held note are signed at once (#201); and a below-face `consideration` never shown as 0% (#267). Rollover needs a server that has it.**

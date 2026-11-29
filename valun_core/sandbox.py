@@ -205,8 +205,11 @@ def check_built_in(terms, content, counterparty=None):
     return check_delivery(terms, content)
 
 
-# What this agent's sellers and buyer answer to a rollover offer (#265): its jobs are paid with new notes only.
+# What this agent's sellers and buyer answer to a rollover (#265) or bilateral discharge (QUEUE 350) offer: its jobs are
+# paid with new notes only (matching the server's lib/pilot/sandbox.mjs).
 NO_ROLLOVER = 'I do not take rollover offers (settlement_mode rollover): offer the job without settlement_mode.'
+NO_DISCHARGE = ('I do not take bilateral discharge offers (settlement_mode bilateral_discharge): offer the job without '
+                'settlement_mode.')
 
 
 class Seller:
@@ -233,6 +236,9 @@ class Seller:
         if vc.is_rollover(terms):           # #265: no new note would pay the job (the server's sandbox agents decline too)
             self.c.decline(did, NO_ROLLOVER)
             return self.note(deal=did, action='decline', why='rollover')
+        if vc.is_bilateral_discharge(terms):    # QUEUE 350: note cancelled against an earlier claim
+            self.c.decline(did, NO_DISCHARGE)
+            return self.note(deal=did, action='decline', why='bilateral_discharge')
         if d.get('your_role') != 'payee':
             self.c.decline(did, 'I only sell (I do the work); I do not buy. ' + services_text(self.c.network))
             return self.note(deal=did, action='decline', why='not_payee')
@@ -368,6 +374,8 @@ def buy(store, seller, service, text, price=None, server=None, wait_s=600, log=p
             amount = d['current']['terms']['price']['amount']
             if vc.is_rollover(d['current']['terms']):       # #265: this buyer orders a job it pays with a new note
                 c.decline(did, NO_ROLLOVER)
+            elif vc.is_bilateral_discharge(d['current']['terms']):  # QUEUE 350
+                c.decline(did, NO_DISCHARGE)
             elif amount <= price_of(service, c.network):
                 c.accept(did, c.verify_offer(d)['terms_hash'])
             else:
@@ -428,7 +436,8 @@ def tour_wait_s(plan, poll_s):
 
 
 # Refusals the tour stops on (any other error of one call is shown, and the next status decides again).
-TOUR_STOPS = ('owner_declined', 'approval_cancelled', 'not_sandbox_only', 'feature_unavailable', 'attempt_outcome_unknown',
+TOUR_STOPS = ('owner_declined', 'approval_cancelled', 'approval_prompt_dismissed', 'not_sandbox_only',
+              'feature_unavailable', 'attempt_outcome_unknown',
               'records_unreadable', 'tracker_mismatch', 'not_connected', 'not_configured', 'tour_unverified')
 
 
@@ -599,6 +608,8 @@ def tour_rules_problem(ag, name, args, ids):
         cp, role, price = args.get('counterparty'), args.get('role'), args.get('price')
         if args.get('settlement_mode') == 'rollover':      # #265: the tour pays every job with a new note
             return 'the tour makes no rollover offer'
+        if args.get('settlement_mode') == 'bilateral_discharge':    # QUEUE 350
+            return 'the tour makes no bilateral discharge offer'
         if cp not in agents:
             return 'the offer is not for one of the sandbox agents'
         if role not in ('payer', 'payee') or not _whole_pc(price) or (role == 'payer' and price > top):
@@ -619,6 +630,8 @@ def tour_rules_problem(ag, name, args, ids):
         return 'the terms read now are not the ones prepared'
     if vc.is_rollover(t):
         return 'the tour makes no rollover'
+    if vc.is_bilateral_discharge(t):
+        return 'the tour makes no bilateral discharge'
     me = c.participant_id
     role = 'payer' if t['payer']['id'] == me else 'payee' if t['payee']['id'] == me else None
     other = (t['payee'] if role == 'payer' else t['payer'])['id'] if role else None
