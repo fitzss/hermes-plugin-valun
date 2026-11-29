@@ -79,7 +79,6 @@ CORE_COMMANDS = (
 # before it (the pair's row in GET /ledger, which the server's own summary names too) stays.
 CORE_PHRASES = (
     (', and `valun audit --mine`, which checks your records against the box once the next box commits them.', '.'),
-    (' (`valun --profile <handle> config approvals console --owner-token-file FILE`).', ' in the owner console.'),
 )
 # 0.7.2 (agent.retired_text, network_retired): how the owner of a profile of the retired pilot network joins the network
 # the server now serves, in a new Hermes profile set up as the README says (the core's default names its CLI's join).

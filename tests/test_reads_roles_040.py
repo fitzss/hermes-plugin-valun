@@ -470,6 +470,7 @@ NOT_IN_HERMES = {
     '`valun --profile {name} config server URL`': 'file_store',
     '`valun --profile {name} config server {server}`': 'file_store',
     '`valun config server URL`': 'file_store',
+    '`valun --profile <handle> config approvals console --owner-token-file FILE`': 'mcp_elicitation',
 }
 
 
