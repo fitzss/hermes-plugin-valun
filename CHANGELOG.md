@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.5 (2026-11-29)
+
+**Core = valun 0.8.5: ended-guarantee clarity pass-throughs (`M-120` / `QUEUE 435` / `QUEUE 439`).**
+
+### Added
+
+- **Ended-guarantee deal & guarantee pass-throughs (`M-120`, from the core):** `valun_deal` preserves `ended_portable_guarantees` on `non_party_summary` responses alongside `portable_guarantees`, and `valun_guarantees` preserves top-level `release_reason` and ended-guarantee `status_note` / `what_this_means` summaries across full and brief views.
+
 ## 0.8.4 (2026-11-29)
 
 **Core = valun 0.8.4: own-edge continuous client monitor & >30-day anchored-signature retention (`#66` item 3), bilateral tab statements & preimage receipts (`#94` Phase 2), and `what_happened` + `note_scope_caveat` pass-throughs (`M-118`, `M-119`).**

@@ -3,4 +3,4 @@ plugin is self-contained. Do not edit here: change valun-open and copy the files
 home, measure, novation, offers, records, sandbox, schemas). These are the files of the `valun` package at the version
 below, unchanged (valun-open's CI checks this).
 """
-__version__ = '0.8.4'
+__version__ = '0.8.5'

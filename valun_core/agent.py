@@ -4402,7 +4402,8 @@ class ValunAgent:
         d = c.deal(did)
         if isinstance(d, dict) and d.get('visibility') == 'non_party_summary':
             out = {k: d.get(k) for k in ('id', 'visibility', 'exists', 'status', 'your_role', 'payer', 'payee', 'price',
-                                         'credit_note', 'portable_guarantees', 'issuer_ergo_reserve', 'settlement_state',
+                                         'credit_note', 'portable_guarantees', 'ended_portable_guarantees',
+                                         'issuer_ergo_reserve', 'settlement_state',
                                          'discharged_by_deal_id', 'discharged_setoff_id', 'discharged_amount', 'discharge',
                                          'what_happened', 'what_this_means', 'labels')
                    if d.get(k) is not None}
