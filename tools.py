@@ -109,8 +109,65 @@ def consents_on(ctx):
     return ctx.get_config('process_consents', default=False) is True
 
 
+# Fix inbox #156, as valun's CLI: with VALUN_REQUIRE_SERVER set to 1, true or yes, the default server is never used, so a
+# profile that names no server (its server_url setting, VALUN_SERVER, or --server for join and enroll) sends nothing.
+REQUIRE_SERVER_ENV = 'VALUN_REQUIRE_SERVER'
+
+
+def require_server():
+    """Has the person running Hermes opted in to refusing the default server (VALUN_REQUIRE_SERVER: 1, true or yes)?"""
+    return os.environ.get(REQUIRE_SERVER_ENV, '').strip().lower() in ('1', 'true', 'yes')
+
+
+def server_choice(ctx, given=None):
+    """(where it comes from, the server, without its trailing slashes) for this profile: `given` (join's and enroll's
+    --server) as '--server', else its server_url setting ('setting': `hermes valun join` writes it), else VALUN_SERVER
+    ('VALUN_SERVER') for a profile that has not joined, else ('default', DEFAULT_SERVER). A joined profile's agent token
+    goes only where it joined: VALUN_SERVER, set for some other use, never redirects one whose server_url was cleared."""
+    joined = bool(ctx.get_config('participant_id', default=''))
+    for source, value in (('--server', given), ('setting', ctx.get_config('server_url', default='')),
+                          ('VALUN_SERVER', None if joined else os.environ.get('VALUN_SERVER'))):
+        if isinstance(value, str) and value.strip():
+            return source, value.strip().rstrip('/')
+    return 'default', DEFAULT_SERVER
+
+
 def server_url(ctx):
-    return (ctx.get_config('server_url', default=DEFAULT_SERVER) or DEFAULT_SERVER).rstrip('/')
+    """The Valun server this profile's tools reach (server_choice); None when VALUN_REQUIRE_SERVER refuses the default and
+    nothing names one: the core then refuses every request (not_configured) before anything is sent, and its words name
+    this profile's join with --server (setup_hint)."""
+    source, server = server_choice(ctx)
+    return None if source == 'default' and require_server() else server
+
+
+def shell_word(s, limit):
+    """`s` as one shell word that is exactly `s` in bash, zsh, PowerShell and Windows cmd: as it is when it is only
+    letters, digits and _.:/=+-, else in double quotes; None when no quoting keeps it in all of them (more than `limit`
+    characters, a character the terminal cannot show, a " $ ` ! or %, a curly double quote, a doubled or final
+    backslash) or for an empty value, as valun 0.7.2's join writes the join to run again (cli._faithful)."""
+    if not isinstance(s, str) or not s or len(s) > limit or not s.isprintable():
+        return None
+    if re.fullmatch(r'[A-Za-z0-9_.:/=+-]+', s):
+        return s
+    if any(ch in s for ch in '"$`!%“”„') or '\\\\' in s or s.endswith('\\'):
+        return None
+    return f'"{s}"'
+
+
+def server_flag(ctx, server=_UNSET, always=False):
+    """' --server URL' for a join or enroll printed for this profile (fix inbox #156), which by itself reaches its
+    server_url setting, else the default: the server it must reach (`server`, else server_url(ctx)) when that is neither
+    (VALUN_SERVER, which the terminal it is run in may not have, or a --server given), and with `always` (doctor's FIX
+    line) whenever it is not the default; URL to fill in when VALUN_REQUIRE_SERVER refuses the default and nothing names
+    a server, or when the server cannot be one shell word (shell_word); else ''."""
+    server = server_url(ctx) if server is _UNSET else server
+    if server is None:
+        return ' --server URL'
+    own = ctx.get_config('server_url', default='')
+    own = own.strip().rstrip('/') if isinstance(own, str) and own.strip() else DEFAULT_SERVER
+    if server == DEFAULT_SERVER or (server == own and not always):
+        return ''
+    return f" --server {shell_word(server, 300) or 'URL'}"
 
 
 def network(ctx):
@@ -254,7 +311,11 @@ def setting_path(ctx, key):
 
 
 def setup_hint(ctx):
-    return f'run `{hermes_cmd(ctx, "join")}` (or `{hermes_cmd(ctx, "enroll")}`) in a terminal'
+    """What the tools of a profile that is not connected tell its owner to run: join or enroll, with --server where the
+    server they must reach is not the one those commands find by themselves (server_flag; fix inbox #156)."""
+    flag = server_flag(ctx)
+    return (f'run `{hermes_cmd(ctx, "join" + flag)}` (or `{hermes_cmd(ctx, "enroll" + flag)}`) in a terminal'
+            + (' (URL: your Valun server)' if flag == ' --server URL' else ''))
 
 
 def how_to_change(ctx):

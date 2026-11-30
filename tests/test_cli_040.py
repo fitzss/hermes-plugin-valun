@@ -100,7 +100,9 @@ class Base(unittest.TestCase):
         os.makedirs(os.path.join(self.dir, 'plugin-data'))
         for p in self.patches:
             p.start()
-        env = {k: v for k, v in os.environ.items() if not k.startswith('HERMES_SESSION_')}
+        # never a server or the opt-in to refuse the default from the shell that runs the tests (fix inbox #156)
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith('HERMES_SESSION_') and k not in ('VALUN_SERVER', tools.REQUIRE_SERVER_ENV)}
         env['HERMES_HOME'] = os.path.join(self.dir, 'home')          # never a real Hermes home
         # 0.7.3: join writes the owner token to valun-owner-token-HANDLE.txt in the home folder when no
         # --owner-token-file is given (as valun 0.7.2's join): the home folder is this test's own, never the real one.

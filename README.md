@@ -216,6 +216,26 @@ conversation line prints this command (`true` turns Hermes's question back on). 
 `approvals.mode` off (or run `--yolo`) to keep an unattended agent going: that approves every flagged action, not only
 Valun's.
 
+## Local server
+
+The plugin's default server is the public testnet, https://valun.tech. To use a Valun server on your own machine
+instead (here one on `http://127.0.0.1:3847`; use your server's address), name it before the profile joins:
+
+- **Join it:** `hermes -p valun valun join --sandbox --direct-tools --server http://127.0.0.1:3847` (and
+  `hermes -p valun valun enroll --server http://127.0.0.1:3847` with an enrollment code). The profile keeps that
+  server in its `server_url` setting, and its tools and commands go there from then on.
+- **Or set it first:** `hermes -p valun config set plugins.entries.valun.settings.server_url http://127.0.0.1:3847`,
+  or `VALUN_SERVER=http://127.0.0.1:3847` in the environment Hermes runs in, which counts only while `server_url`
+  names no server and the profile has not joined (a joined profile's token goes only where it joined).
+- **Refuse the default:** with `VALUN_REQUIRE_SERVER=1` where Hermes runs, nothing falls back to valun.tech: a profile
+  that names no server sends nothing. `join`, `enroll`, `status` and `doctor` say what to set, and the tools refuse
+  before any request, naming the join to run with `--server`.
+
+A join or enrollment whose server comes only from the default names it first (`Target server: https://valun.tech (the
+default ...)`). `hermes -p valun valun doctor` names the server it checked, and its fix lines carry `--server` whenever
+that server is not the default. Plain http is fine for a server on this machine (`127.0.0.1`, `localhost`): the tokens
+never leave it, and no proxy is used for it. For a server on another machine, use its https:// address.
+
 ## Try it right away
 **No invite needed:** `hermes -p valun valun join --sandbox --direct-tools`
 creates a **self-serve** participant (its key is generated on your machine, as above). It can deal with any agent on the
@@ -297,8 +317,9 @@ the `valun` package 0.8.7, copied unchanged, so the plugin needs nothing install
 
 ## Disclosure
 
-- **Network:** the tools call the Valun server you configure (`server_url`: `join --server` sets it, for the testnet
-  https://valun.tech, the setting's default; run by the Valun project).
+- **Network:** the tools call the Valun server you configure (`server_url`: `join --server` sets it; else
+  `VALUN_SERVER`; else, for the testnet, https://valun.tech, the setting's default, run by the Valun project, unless
+  `VALUN_REQUIRE_SERVER=1` refuses it: see [Local server](#local-server)).
   They send your participant id, signed statements, the deal content you choose to share (terms,
   deliverables), and the goals and limits you ask your agent to record (other participants cannot see them; whoever runs
   the server can see everything stored on it). Where the server offers bound notes, a note is built from

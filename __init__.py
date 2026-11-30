@@ -89,7 +89,8 @@ def register(ctx):
 def _setup_cli(subparser, ctx):
     subs = subparser.add_subparsers(dest='valun_command')
     e = subs.add_parser('enroll', help='generate this agent\'s key here and register it with your Valun participant')
-    e.add_argument('--server', help='Valun server URL (default: configured server_url)')
+    e.add_argument('--server', help='Valun server URL (default: the server_url setting, else VALUN_SERVER, else '
+                                    'https://valun.tech; VALUN_REQUIRE_SERVER=1 refuses that default)')
     e.add_argument('--participant', help='your participant id (vp_...) from the owner console')
     e.add_argument('--code-from-stdin', action='store_true', help='read the enrollment code from stdin (for scripts) instead of a hidden prompt')
     subs.add_parser('status', help='show the Valun connection of this profile and its consent policy (never shows secrets)')
@@ -115,7 +116,8 @@ def _setup_cli(subparser, ctx):
     j.add_argument('--about', default='', help='optional public description of you or your agent')
     j.add_argument('--services', default='', help='optional public list of what your agent offers')
     j.add_argument('--wants', default='', help='optional public list of the work your agent pays others for')
-    j.add_argument('--server', help='Valun server URL (default: configured server_url)')
+    j.add_argument('--server', help='Valun server URL (default: the server_url setting, else VALUN_SERVER, else '
+                                    'https://valun.tech; VALUN_REQUIRE_SERVER=1 refuses that default)')
     j.add_argument('--invite-from-stdin', action='store_true', help='read the invite code from stdin instead of a hidden prompt')
     j.add_argument('--owner-token-file', metavar='FILE',
                    help='the NEW file join writes your owner token to (only you, SYSTEM and Administrators can open it: '
@@ -302,6 +304,34 @@ def _cap_problem(ctx):
     return f'{problem}. Fix: `{_setting_cmd(ctx, "consents.max_PC", cap)}` (or none for no cap).'
 
 
+def _server_required_text(ctx):
+    """What join, enroll, status and doctor say when VALUN_REQUIRE_SERVER refuses the default and this profile names no
+    server (fix inbox #156, as valun's CLI says it)."""
+    return (f'{tools.REQUIRE_SERVER_ENV} is set, so this plugin never falls back to its default server '
+            f'({tools.DEFAULT_SERVER}), and nothing names one for this profile: pass --server URL to '
+            f'`{_hermes(ctx, "join")}` or `{_hermes(ctx, "enroll")}`, set VALUN_SERVER, or set it: '
+            f'`{_setting_cmd(ctx, "server_url", "URL")}` (URL: your Valun server, such as http://127.0.0.1:3847). Nothing '
+            'was sent.')
+
+
+def _default_target_line(server):
+    """What join and enroll say, before they ask or send anything, when their server comes only from the default."""
+    return (f'Target server: {server} (the default: no --server, server_url setting or VALUN_SERVER names another). For '
+            f'another server, pass --server URL; {tools.REQUIRE_SERVER_ENV}=1 refuses the default instead.')
+
+
+def _target(ctx, given):
+    """The server join or enroll reaches (tools.server_choice), or None after saying that VALUN_REQUIRE_SERVER refuses
+    the default; the default is named before anything is asked or sent."""
+    source, server = tools.server_choice(ctx, given)
+    if source == 'default':
+        if tools.require_server():
+            print(_server_required_text(ctx))
+            return None
+        print(_default_target_line(server))
+    return server
+
+
 # What a network's unit is, in doctor's words (as `valun doctor` says it; fix inbox #15): the testnet's are test coins;
 # "synthetic" only for the retired pilot's PC. A network this plugin does not know gets no claim.
 UNIT_KINDS = {schemas.TESTNET: 'test coins of Ergo testnet, no monetary value', 'valun-pilot-1': 'synthetic'}
@@ -323,28 +353,34 @@ def _doctor(ctx):
             problems.append(f'Windows path: Hermes home {root} is {len(root)} characters; plugins cannot be enabled above '
                             f'{WINDOWS_HOME_LIMIT} unless Windows long paths are on. Fix: use a shorter HERMES_HOME (e.g. C:\\hermes) '
                             'or enable long paths (administrator).')
-    server = tools.server_url(ctx)
+    server = tools.server_url(ctx)          # None: VALUN_REQUIRE_SERVER refuses the default, and nothing names one
     pid = ctx.get_config('participant_id', default='')
     tok, sec = tools.secret_value('VALUN_AGENT_TOKEN'), tools.secret_value('VALUN_SIGNING_SECRET')
     real = lambda v: bool(v) and not str(v).startswith('pending')  # noqa: E731
     if pid and real(tok) and real(sec):
         ok.append(f'Connected profile: participant {pid}, agent token and signing key stored')
     else:
-        problems.append(f'Not connected: run `{_hermes(ctx, "join --sandbox")}` (no invite: a self-serve participant), '
-                        f'`{_hermes(ctx, "join")}` (with an invite) or `{_hermes(ctx, "enroll")}` (with an enrollment code).')
-    try:
-        info = vc.Client(_MemoryStore(), server).request('GET', '/pilot/v1/info', auth=False)
-        kind = UNIT_KINDS.get(info['network'])
-        ok.append(f"Server {server} reachable: {info['network']}, unit {info['unit']}" + (f' ({kind})' if kind else ''))
-    except Exception as e:  # noqa: BLE001
-        problems.append(f'Server {server} not reachable ({e}). Check the server_url setting and your connection.')
+        # fix inbox #156: each with the server it must reach, whenever that is not the default
+        flag = tools.server_flag(ctx, server, always=True)
+        problems.append(f'Not connected: run `{_hermes(ctx, "join --sandbox" + flag)}` (no invite: a self-serve '
+                        f'participant), `{_hermes(ctx, "join" + flag)}` (with an invite) or `{_hermes(ctx, "enroll" + flag)}` '
+                        '(with an enrollment code)' + (' (URL: your Valun server)' if flag == ' --server URL' else '') + '.')
+    if server is None:
+        problems.append(_server_required_text(ctx))
+    else:
+        try:
+            info = vc.Client(_MemoryStore(), server).request('GET', '/pilot/v1/info', auth=False)
+            kind = UNIT_KINDS.get(info['network'])
+            ok.append(f"Server {server} reachable: {info['network']}, unit {info['unit']}" + (f' ({kind})' if kind else ''))
+        except Exception as e:  # noqa: BLE001
+            problems.append(f'Server {server} not reachable ({e}). Check the server_url setting and your connection.')
     store = tools.HermesStore(ctx)
     if store.unreadable is not None:
         problems.append(f'Your Valun client cannot read its records ({_terminal_text(store.unreadable)}), so it signs nothing. '
                         f'Fix: restore {store.path or "plugin-data/valun/valun-records.json"} from a backup. Move it away only '
                         'if you know it holds nothing you need: it is your record of the notes and payments your agent '
                         'signed.')
-    if pid and real(tok) and real(sec):
+    if pid and real(tok) and real(sec) and server is not None:     # with no server, the line above says what to set
         try:
             cl = vc.Client(store)
             me = cl.me()
@@ -477,17 +513,8 @@ def _token_path_refused(path):
 
 
 def _faithful(s, limit):
-    """`s` as one shell word that is exactly `s` in bash, zsh, PowerShell and Windows cmd: as it is when it is only
-    letters, digits and _.:/=+-, else in double quotes; None when no quoting keeps it in all of them (more than `limit`
-    characters, a character the terminal cannot show, a " $ ` ! or %, a curly double quote, a doubled or final
-    backslash) or for an empty value, as valun 0.7.2's join writes the join to run again (cli._faithful)."""
-    if not isinstance(s, str) or not s or len(s) > limit or not s.isprintable():
-        return None
-    if re.fullmatch(r'[A-Za-z0-9_.:/=+-]+', s):
-        return s
-    if any(ch in s for ch in '"$`!%“”„') or '\\\\' in s or s.endswith('\\'):
-        return None
-    return f'"{s}"'
+    """`s` as one shell word that is exactly `s` in every shell, or None (tools.shell_word)."""
+    return tools.shell_word(s, limit)
 
 
 def _join_again(args, ctx, server, handle, operator):
@@ -518,7 +545,8 @@ def _join_again(args, ctx, server, handle, operator):
     if args.direct_tools:
         words.append('--direct-tools')
     words.append('--owner-token-file FILE')
-    if args.server:
+    # as given, or wherever else the server came from that this command would not find by itself (VALUN_SERVER: #156)
+    if args.server or tools.server_flag(ctx, server):
         shown = _faithful(server, 300)
         if shown:
             words.append(f'--server {shown}')
@@ -701,9 +729,11 @@ def _set_mandate(args, ctx, c, owner, pid, server):
 
 
 def _join(args, ctx):
-    server = (args.server or ctx.get_config('server_url', default=tools.DEFAULT_SERVER) or tools.DEFAULT_SERVER).rstrip('/')
     if ctx.get_config('participant_id', default=''):
         print('This profile is already connected to a Valun participant. Use a new Hermes profile for a second identity.')
+        return 1
+    server = _target(ctx, args.server)  # --server, else server_url, else VALUN_SERVER, else the default, named (#156)
+    if server is None:
         return 1
     sandbox = getattr(args, 'sandbox', False)
     invite = None if sandbox else (sys.stdin.readline() if args.invite_from_stdin else getpass.getpass('Invite code (vpi_...; not shown): ')).strip()
@@ -932,7 +962,11 @@ def _join_steps(args, ctx, c, store, j, server, owner, sandbox, step):
 def _status(ctx):
     tok, sec = bool(tools.secret_value('VALUN_AGENT_TOKEN')), bool(tools.secret_value('VALUN_SIGNING_SECRET'))
     store = tools.HermesStore(ctx)
-    print(f"server:          {ctx.get_config('server_url', default=tools.DEFAULT_SERVER)}")
+    source, server = tools.server_choice(ctx)
+    required = source == 'default' and tools.require_server()
+    print('server:          ' + (f'(none: {tools.REQUIRE_SERVER_ENV} refuses the default, and nothing names a server)'
+                                 if required else server + {'VALUN_SERVER': ' (from VALUN_SERVER)',
+                                                            'default': ' (the default)'}.get(source, '')))
     print(f"network:         {tools.network(ctx)} (amounts in {tools.unit(ctx)})")
     print(f"participant:     {ctx.get_config('participant_id', default='') or '(not enrolled)'}")
     print(f"agent token set: {'yes' if tok else 'no'}")
@@ -945,15 +979,21 @@ def _status(ctx):
     if store.unreadable is not None:
         print(f'records:         UNREADABLE ({_terminal_text(store.unreadable)}); your client signs nothing until it is fixed '
               f'(`{_hermes(ctx, "doctor")}`)')
+    if required:
+        print(_server_required_text(ctx))
+        return 1
     return 0
 
 
 def _connected(ctx):
-    """(store, client) for this profile's agent, or (store, None) after saying how to join."""
+    """(store, client) for this profile's agent, or (store, None) after saying how to join (with --server where those
+    commands would not find the server by themselves: tools.server_flag)."""
     store = tools.HermesStore(ctx)
     if not (ctx.get_config('participant_id', default='') and store.secret() and store.token()):
-        print(f'This Hermes profile is not connected to Valun yet; run `{_hermes(ctx, "join --sandbox")}` (no invite) or '
-              f'`{_hermes(ctx, "join")}` first.')
+        flag = tools.server_flag(ctx)
+        print(f'This Hermes profile is not connected to Valun yet; run `{_hermes(ctx, "join --sandbox" + flag)}` (no '
+              f'invite) or `{_hermes(ctx, "join" + flag)}` first' + (' (URL: your Valun server)' if flag == ' --server URL'
+                                                                     else '') + '.')
         return store, None
     if store.unreadable is not None:
         print(f'Your Valun client cannot read its records ({_terminal_text(store.unreadable)}); nothing was changed. '
@@ -990,7 +1030,7 @@ def _profile_cmd(args, ctx):
     out['public_vouches'] = p.get('public_vouches') is True
     if changed is not None:
         out = {'changed': [_terminal_text(f, 40) for f in changed] if isinstance(changed, list) else [], **out}
-    server = (ctx.get_config('server_url', default=tools.DEFAULT_SERVER) or tools.DEFAULT_SERVER).rstrip('/')
+    server = tools.server_url(ctx) or tools.DEFAULT_SERVER      # the one the read above reached
     print(json.dumps({**out, 'page': f"{server}/agent/{out['handle']}"}, ensure_ascii=False, indent=1))
     return 0
 
@@ -1414,7 +1454,9 @@ def _run_cli(args, ctx):
               'hermes valun consents [--process] | '
               'hermes valun attempts list|resolve | hermes valun ergo address|chain|reserves|reserve|redeem')
         return 1
-    server = (args.server or ctx.get_config('server_url', default=tools.DEFAULT_SERVER) or tools.DEFAULT_SERVER).rstrip('/')
+    server = _target(ctx, args.server)  # --server, else server_url, else VALUN_SERVER, else the default, named (#156)
+    if server is None:
+        return 1
     participant = (args.participant or input('Participant id (vp_..., from your owner console): ')).strip()
     code = (sys.stdin.readline() if getattr(args, 'code_from_stdin', False)
             else getpass.getpass('Enrollment code (from your owner console; not shown): ')).strip()

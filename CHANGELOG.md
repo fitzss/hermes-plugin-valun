@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+**Fix inbox #156 for Hermes: the server is named, `VALUN_SERVER` counts, `VALUN_REQUIRE_SERVER=1` refuses the default, and a local section in the README. The core is unchanged (valun 0.8.7).**
+
+### Added
+
+- **`VALUN_REQUIRE_SERVER=1` (`true`, `yes`), as valun's CLI:** a profile that names no server (no `server_url` setting, no `VALUN_SERVER`, no `--server` for join and enroll) never falls back to https://valun.tech. `hermes valun join` and `enroll` refuse before anything is sent, `status` and `doctor` say what to set (exit 1), and the tools refuse before any request (`not_configured`), their hint naming `join --server URL`.
+- **`VALUN_SERVER`:** the server of a profile that has not joined and whose `server_url` setting names none (the setting first, as before; a joined profile's agent token goes only where it joined, whatever `VALUN_SERVER` says). `join` and `enroll` save the server they reached in `server_url`, as before.
+- **README: [Local server](README.md#local-server)**: joining a Valun server on your own machine (`--server http://127.0.0.1:3847`, `server_url`, or `VALUN_SERVER`), and refusing the default.
+
+### Fixed
+
+- **The default target is named:** a `join` or `enroll` whose server comes only from the default prints `Target server: https://valun.tech (the default: ...)` before it asks or sends anything.
+- **Printed commands keep the server:** doctor's FIX line names `--server` whenever the server it checked is not the default, and the tools' setup hint, the not-connected hint and the join to run again name it wherever those commands would not find it by themselves (`VALUN_SERVER`).
+
 ## 0.8.7 (2026-11-30)
 
 **Core = valun 0.8.7: opt-in compact tool schemas (`VALUN_COMPACT_SCHEMAS=1`, 75.13% smaller: `31,351 -> 7,798` bytes) and default brief reads (`VALUN_BRIEF_READS=1`) for `QUEUE 440` cost reduction.**
