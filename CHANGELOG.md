@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.7 (2026-11-30)
+
+**Core = valun 0.8.7: opt-in compact tool schemas (`VALUN_COMPACT_SCHEMAS=1`, 75.13% smaller: `31,351 -> 7,798` bytes) and default brief reads (`VALUN_BRIEF_READS=1`) for `QUEUE 440` cost reduction.**
+
+### Added
+
+- **Compact tool schemas (`VALUN_COMPACT_SCHEMAS=1`, from the core):** `register()` now reads `schemas.tool_schemas(network)`, cutting per-turn tool-schema tokens by ~75% when `VALUN_COMPACT_SCHEMAS=1` is set while keeping all 16 tool names, parameter names, types, enums, and required constraints identical (full schemas remain the default).
+- **Default brief reads (`VALUN_BRIEF_READS=1`, from the core):** When `VALUN_BRIEF_READS=1` is set, `valun_status`, `valun_evaluate_offer`, and `valun_match_payment` default to `brief=True` when `brief` is omitted (respecting explicit `brief=False`).
+
 ## 0.8.6 (2026-11-30)
 
 **Core = valun 0.8.6: adjacent `note_scope_caveat` guarantee memo clarity (`M-119` / `QUEUE 437`) across full, brief, and confirmation prompts.**

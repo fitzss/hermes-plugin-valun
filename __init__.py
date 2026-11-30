@@ -70,7 +70,7 @@ def register(ctx):
             return False
 
     # In the words of this profile's network (the testnet's nanoERG, not the pilot's PC; valun 0.5.2 schemas.for_network).
-    for schema in schemas.for_network(tools.network(ctx)):
+    for schema in schemas.tool_schemas(tools.network(ctx)):
         name = schema['name']
         ctx.register_tool(name=name, toolset=TOOLSET, schema=schema, handler=handlers[name],
                           check_fn=(None if name == 'valun_status' else has_credentials), emoji='🤝')

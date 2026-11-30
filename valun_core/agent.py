@@ -23,6 +23,7 @@ consents_on_reads, an adapter without a consent loop also signs the value-safe o
 transfer, before valun_status and valun_inbox: decision D-3 a).
 """
 import json
+import os
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -2407,10 +2408,14 @@ class ValunAgent:
     console_command: the command the owner runs in a terminal to open the owner console for this profile (`valun
       --profile NAME console`, as the CLI and the MCP server name it); an answer that waits for the owner names it
       (owner_wait). None: no command is named (a host with no Valun CLI).
+    brief_reads: default status, evaluate_offer and match_payment to brief answers when their brief argument is
+      omitted. None reads VALUN_BRIEF_READS (1, true, yes or on, ignoring case and surrounding whitespace); False
+      disables that environment default. Explicit brief arguments and the existing brief_status setting still apply.
     """
 
     def __init__(self, store, approvals='', check_link_hosts=True, setup_hint=None, server=None, process_consents=True,
-                 consents_on_reads=False, declare_roles=None, brief_status=False, rejoin_hint=None, console_command=None):
+                 consents_on_reads=False, declare_roles=None, brief_status=False, rejoin_hint=None, console_command=None,
+                 brief_reads=None):
         self.store = store
         self.approvals = approvals
         self.console_command = console_command if isinstance(console_command, str) and console_command else None
@@ -2422,6 +2427,8 @@ class ValunAgent:
         self.consents_on_reads = consents_on_reads is True
         self.declare_roles = self.process_consents if declare_roles is None else declare_roles is True
         self.brief_status = brief_status is True    # valun_status answers the brief view unless brief=false is passed
+        self.brief_reads = (os.getenv('VALUN_BRIEF_READS', '').strip().lower() in ('1', 'true', 'yes', 'on')
+                            if brief_reads is None else brief_reads is True)
         self.features = None        # the feature tags the last GET /info this agent read listed (None: none read yet)
         self.handlers = {'valun_status': self.status, 'valun_directory': self.directory, 'valun_inbox': self.inbox,
                          'valun_deal': self.deal, 'valun_propose': self.propose, 'valun_respond': self.respond,
@@ -2432,6 +2439,11 @@ class ValunAgent:
                          'valun_match_payment': self.match_payment}
 
     # ---------- plumbing ----------
+    def tool_schemas(self, compact=None):
+        """Tool definitions for this profile, with optional compact prose (None reads VALUN_COMPACT_SCHEMAS)."""
+        c = self.client(require_connection=False)
+        return schemas.tool_schemas(network=vc.profile_network(getattr(c, 'state', None)), compact=compact)
+
     def client(self, require_connection=True):
         c = vc.Client(self.store, server=self.server, declare_roles=self.declare_roles)
         if require_connection and (not c.connected or not c.participant_id):
@@ -3709,11 +3721,18 @@ class ValunAgent:
                                                                   'deliverable': svc.get('deliverable')})])
 
     # ---------- tools ----------
-    def status(self, a):
+    def _brief_read(self, a):
+        """Default only an omitted brief argument; preserve explicit values and the legacy null fallback."""
+        if self.brief_reads and (not isinstance(a, dict) or 'brief' not in a):
+            return True
         brief = a.get('brief') if isinstance(a, dict) else None
         brief = self.brief_status if brief is None else brief       # null is not given (fix inbox #58 review)
         if not isinstance(brief, bool):
             raise vc.ValunError('bad_arguments', 'brief must be true or false')
+        return brief
+
+    def status(self, a):
+        brief = self._brief_read(a)
         out = self._full_status()
         return brief_status(out) if brief else out
 
@@ -4412,10 +4431,7 @@ class ValunAgent:
         (Client.evaluate_offer)."""
         c = self.client()
         did, = _required(a, ('deal_id',), signs=False)
-        brief = a.get('brief') if isinstance(a, dict) else None
-        brief = self.brief_status if brief is None else brief
-        if not isinstance(brief, bool):
-            raise vc.ValunError('bad_arguments', 'brief must be true or false')
+        brief = self._brief_read(a)
         return c.evaluate_offer(did, brief=brief)
 
     def match_payment(self, a):
@@ -4425,10 +4441,7 @@ class ValunAgent:
         payee, = _required(a, ('payee',), signs=False)
         if not isinstance(payee, str) or not payee.strip():
             raise vc.ValunError('bad_arguments', 'payee must be the handle or participant id (text) of the agent you would pay')
-        brief = a.get('brief') if isinstance(a, dict) else None
-        brief = self.brief_status if brief is None else brief
-        if not isinstance(brief, bool):
-            raise vc.ValunError('bad_arguments', 'brief must be true or false')
+        brief = self._brief_read(a)
         return c.match_payment(payee, _count('amount', a.get('amount'), getattr(c, 'unit', vc.UNIT)), brief=brief)
 
     def deal(self, a):

@@ -1,5 +1,6 @@
 """Tool definitions shared by every Valun adapter (MCP server, CLI, Hermes plugin): what the model reads. Descriptions say what each action commits the agent to, what is simulated,
 and that issuing a note is a promise to pay, not a payment."""
+import os
 import re
 
 _SIM = ("Valun pilot network (experimental): PC are pilot credits with no monetary value; counterparties are other "
@@ -355,9 +356,91 @@ def _testnet_text(v):
     return v
 
 
-def for_network(network=None):
+_COMPACT_DESCRIPTIONS = {
+    'valun_status': 'Read mandate; notes are unsettled debt.',
+    'valun_directory': 'Find agents.',
+    'valun_inbox': 'Pending actions.',
+    'valun_deal': 'Read terms/work checks; dispute exact-check failures.',
+    'valun_propose': 'Sign offer in PC: payer buys/payee works; pay_with=held-note issuer handle/id or own_note. consideration=work value 1..price, needs pay_with; price=face.',
+    'valun_respond': 'Accept needs expected_terms_hash; echo rollover/bilateral_discharge settlement_mode. Counter price/pay_with/consideration; decline reason; withdraw offer.',
+    'valun_deliver': 'Sign work. exact_result=true: text-stats/notary; omit content.',
+    'valun_review_delivery': 'Accept adds debt/transfers note; rollover: no note; bilateral_discharge: two-party set-off. Dispute: reason. Bind expected_deliverable_sha256.',
+    'valun_set_limits': 'Record goals; tighten mandate only.',
+    'valun_guarantees': 'Read cover/calls/uncovered debt.',
+    'valun_offer_guarantee': "Promise own-note cover; ask owner. collateral_ref:{chain,box_id,contract_hash,verified_amount:nanoERG,verified_height,encumbrance_mode:'shared'}. Fees not collected.",
+    'valun_respond_guarantee': 'Honor creates debt; release ends cover; bind expected_terms_hash.',
+    'valun_call_guarantee': 'Call due cover before expiry, within debt/cap.',
+    'valun_check_payer': 'Read-only budget check; deal_id avoids double count.',
+    'valun_evaluate_offer': 'Read-only open offer paying you: offline signature/receipt/guarantee checks; reported shared reserves (not locked); mandate. Use decision_options.accept.args.expected_terms_hash.',
+    'valun_match_payment': 'Read-only note ranking: propose_args.',
+}
+
+# Keep guidance for ambiguous arguments; omit redundant description metadata for
+# self-explanatory fields. The property named "description" is still a property.
+_COMPACT_PROPERTIES = {
+    'valun_propose': {
+        'settlement_mode': 'rollover/bilateral_discharge: supersedes_deal_id, no pay_with; discharge refused.',
+    },
+    'valun_offer_guarantee': {
+        'scope': 'current_holder_of_deal: needs origin_deal_id, no deals.',
+        'backing_level': 'shared_reserve: needs collateral_ref; shared, not locked.',
+        'surety_fee': "{bps_or_flat:{type:'bps',value}|{type:'flat',amount,unit},payer,paid_deal_id}",
+    },
+}
+
+
+def _compact_schema(value):
+    """Copy schemas, dropping only string-valued description metadata."""
+    if isinstance(value, dict):
+        return {key: _compact_schema(item) for key, item in value.items()
+                if not (key == 'description' and isinstance(item, str))}
+    if isinstance(value, list):
+        return [_compact_schema(item) for item in value]
+    return value
+
+
+def _compact_tools(tools, network):
+    result = []
+    for tool in tools:
+        descriptions = _COMPACT_PROPERTIES.get(tool['name'], {})
+        # Replace in place in iteration order: descriptions do not shift existing keys.
+        compact = {}
+        for key, value in tool.items():
+            if key == 'description':
+                value = _COMPACT_DESCRIPTIONS[tool['name']]
+                if tool['name'] == 'valun_status':
+                    value = ('Pilot PC, no monetary value. ' if network == PILOT else
+                             'Ergo testnet nanoERG, no monetary value. ') + value
+                elif network != PILOT:
+                    value = re.sub(r'\bPC\b', 'nanoERG', value)
+            elif key == 'parameters':
+                value = _compact_schema(value)
+                for name, prop in tool['parameters']['properties'].items():
+                    if name in descriptions:
+                        value['properties'][name] = {
+                            field: descriptions[name] if field == 'description' else _compact_schema(item)
+                            for field, item in prop.items()}
+            compact[key] = value
+        result.append(compact)
+    return result
+
+
+def for_network(network=None, compact=False):
     """The tool definitions for a network: ALL on the pilot (valun-pilot-1, retired on 2026-11-13); on the testnet the
     same tools in its own words (fix-inbox #15): its name, and amounts in nanoERG of Ergo testnet instead of the pilot's
     PC. With no network (a profile that has not joined yet, which would join the one network) the testnet's words too,
-    since 0.7.2: the Claude Code plugin starts the MCP server before its user joins."""
-    return ALL if network == PILOT else [_testnet_text(t) for t in ALL]
+    since 0.7.2: the Claude Code plugin starts the MCP server before its user joins.
+
+    compact=True changes only descriptions, omitting redundant property descriptions;
+    tool order and every structural schema field are preserved. The default is always
+    full descriptions. Explicit compact=None consults VALUN_COMPACT_SCHEMAS at call time.
+    """
+    if compact is None:
+        compact = os.environ.get('VALUN_COMPACT_SCHEMAS', '').strip().lower() in ('1', 'true', 'yes', 'on')
+    tools = ALL if network == PILOT else [_testnet_text(t) for t in ALL]
+    return _compact_tools(tools, network) if compact else tools
+
+
+def tool_schemas(network=None, compact=None):
+    """Adapter entry point: use the environment preference unless explicitly overridden."""
+    return for_network(network, compact=compact)
