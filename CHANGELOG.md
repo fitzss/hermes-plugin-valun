@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.10 (2026-11-30)
+
+**Core = valun 0.8.10: full and brief `valun_evaluate_offer` movability parity & first-read consent-role declaration (`#271` / `M-125` & `M-126`).**
+
+### Fixed
+
+- **Deterministic consent-role declaration & full/brief movability parity (`#271` / `M-125` & `M-126`, from the core):** `valun_evaluate_offer` reads `GET /pilot/v1/info` before reading the deal so `X-Valun-Features` is sent on the first read of a cold-start or changed profile (eliminating first-vs-second read flicker), and surfaces `decision_options.accept.before_payment` plus identical `warnings` and `summary` guidance across both full and `brief=True` whenever `creditor` consent is still needed before payment.
+
 ## 0.8.9 (2026-11-30)
 
 **Core = valun 0.8.9: frozen-note offer clarity (`#271` / `M-122`), honor-note `bilateral_discharge` (`#272` / `M-123`), and offline-verifiable honor receipts & pass-on offer pointers (`#272` / `M-124`, `QUEUE 457`).**

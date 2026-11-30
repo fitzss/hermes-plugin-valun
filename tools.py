@@ -61,6 +61,7 @@ ROLES_NOTE = ' (<role>: setoff, as_issuer or as_new_creditor)'
 CORE_COMMANDS = (
     ('`valun config consents.setoff|consents.as_issuer|consents.as_new_creditor on|off`', 'setting',
      'consents.<role> true|false', ROLES_NOTE),
+    ('`valun config consents.as_new_creditor on`', 'setting', 'consents.as_new_creditor true', ''),
     ('`valun config consents.max_PC N`', 'setting', 'consents.max_PC N', ''),
     ('`valun config consents.*`', 'setting', 'consents.<role> true|false', ROLES_NOTE),
     ('`valun attempts list`', 'valun', 'attempts list', ''),
@@ -71,6 +72,9 @@ CORE_COMMANDS = (
     ('`valun doctor`', 'valun', 'doctor', ''),
     ('`valun policy show`', 'valun', 'status', ''),
     ('`valun clearing run`', 'valun', 'consents --process', ''),
+    ('`valun clearing watch`', 'valun', 'consents --process', ''),
+    ('`valun mcp`', 'setting', 'process_consents true', ''),
+    ('`valun call valun_inbox`', 'valun', 'status', ' (or call `valun_inbox`)'),
     ('`valun ergo chain`', 'valun', 'ergo chain', ''),           # 0.7.2: reserve_busy (a box moved), client.BOX_MOVED
 )
 # Core words about a core-CLI command the plugin has no counterpart of (hermes_words removes them): (core words, Hermes
@@ -352,6 +356,11 @@ def hermes_result(ctx, out):
     for k in ('what_this_means', 'how_to_change', 'message', 'summary'):
         if isinstance(out.get(k), str):
             out[k] = hermes_words(ctx, out[k])
+    if isinstance(out.get('warnings'), list):
+        out['warnings'] = [hermes_words(ctx, w) if isinstance(w, str) else w for w in out['warnings']]
+    accept = ((out.get('accounting') or {}).get('decision_options') or {}).get('accept') if isinstance(out.get('accounting'), dict) else None
+    if isinstance(accept, dict) and isinstance(accept.get('before_payment'), str):
+        accept['before_payment'] = hermes_words(ctx, accept['before_payment'])
     return out
 
 

@@ -106,6 +106,14 @@ FREEZE_REASON_WORDS = {
                           'call or it lapses'}
 FREEZE_TAIL = {'held_for_backers': 'Covered, called and honored: not a note that was never covered.',
                'held_for_open_call': 'Covered and called, the call still open: not a note that was never covered.'}
+# M-125 (Muse QUEUE 457): the server counts no consent role creditor for this agent's client (a client declares the roles it
+# signs in its X-Valun-Features header), so the offered note cannot move to it now. Accepting is not refused for it: the
+# accept route does not ask for that role, the payment does, when the payer pays. What this agent's client does first.
+CREDITOR_CONSENT = 'payment_not_accepted:creditor_consent'
+CREDITOR_CONSENT_WORDS = ("Until the server counts the consent role creditor for your client, {payer}'s payment by transfer to "
+                          'you is refused: turn consents.as_new_creditor on (`valun config consents.as_new_creditor on`) and '
+                          'keep a client that signs consents running (`valun mcp`, `valun clearing watch` or `valun call '
+                          'valun_inbox`), which declares that role to the server.')
 
 
 # ---------- small helpers ----------
@@ -435,6 +443,7 @@ class _Offer:
         self.problems, self.failed = [], False      # the offer's and receipts' (guarantees': self.checks)
 
     def run(self):
+        self.declare_roles()
         self.read_deal()
         self.read_parties()
         self.read_guarantees()
@@ -453,6 +462,19 @@ class _Offer:
         return self.packet(loop, reserves, fit)
 
     # ----- reads -----
+    def declare_roles(self):
+        """M-125 (Muse QUEUE 457): GET /info first (read once for the whole packet: Client.cached_reads), so that the
+        packet's first authenticated read, the deal's, carries this client's X-Valun-Features header (a client sends it
+        once it has read GET /info: features_header). The server counts the consent roles this client declares now, and
+        forgets the ones it no longer declares, before it judges whether the offered note can move to this agent
+        (movability): a packet read right after another says the same. A read that fails here changes nothing: the reads
+        that follow fail, or not, as they did."""
+        try:
+            self.c.info()
+        except vc.ValunError as e:
+            if e.code in FATAL_READS or e.code == 'unreachable':
+                raise
+
     def read_deal(self):
         c = self.c
         d = c.deal(self.deal_id)
@@ -556,6 +578,11 @@ class _Offer:
         # #271 (M-122): guarantee calls froze the payer's units of the offered note.
         f = _note_freeze(self.d, self.pi_view) if self.kind == 'second_hand_note' and self.phase != 'ended' else None
         self.freeze = None if f is None else {**f, 'means': self.freeze_means(f)}
+        # M-125 (QUEUE 457): the note cannot move to you for want of your client's consent role creditor.
+        move = _d(self.d.get('movability'))
+        self.before_payment = (CREDITOR_CONSENT_WORDS.format(payer=_name(self.payer_handle, self.payer_id))
+                               if self.kind == 'second_hand_note' and move.get('movable') is False
+                               and move.get('why_not') == CREDITOR_CONSENT else None)
 
     # ----- a frozen note (#271) -----
     def freeze_amount(self, f, unknown):
@@ -1053,7 +1080,9 @@ class _Offer:
         else:
             means = f'You agree to deliver; once they accept, they issue you their own note of {face}.'
         return {'available': why is None, 'why_not': why, 'tool': 'valun_respond', 'args': args,
-                'needs_owner_approval': fit['needs_owner_approval'], 'means': means}
+                'needs_owner_approval': fit['needs_owner_approval'],
+                **({'before_payment': self.before_payment} if self.before_payment and self.phase == 'offer_to_you' else {}),
+                'means': means}
 
     def counter_option(self, fit):
         why = self.blocked(fit, counter=True)
@@ -1172,12 +1201,17 @@ class _Offer:
         out = []
         if self.failed or self.checks.failed:
             out.append('A CHECK FAILED (cryptographic_proof.problems): do not sign these terms. No cover is counted.')
-        out += [x for x in _l(self.d.get('warnings')) if isinstance(x, str)]
+        move = _d(self.d.get('movability'))
+        # M-125: the server's own words of the missing creditor role (movability.means, also in its warnings for released
+        # clients) are said once, as this client says them below.
+        said = move.get('means') if self.before_payment else None
+        out += [x for x in _l(self.d.get('warnings')) if isinstance(x, str) and x != said]
         if self.floor_warned:
             out.append(REDEMPTION_FLOOR_WARNING)
-        move = _d(self.d.get('movability'))
         if move.get('movable') is False:
-            out.append(f'The server says the offered note cannot move to you now (why_not: {va.shown(move.get("why_not"))}).')
+            out.append(f'The server says the offered note cannot move to you now (why_not: {va.shown(move.get("why_not"))}).'
+                       + (f'{" Accepting is not refused for it." if self.phase == "offer_to_you" else ""} {self.before_payment}'
+                          if self.before_payment else ''))
         for k in ('backing_warning', 'dispute_disclosure'):
             if _s(self.d.get(k)):
                 out.append(self.d[k])
@@ -1204,6 +1238,9 @@ class _Offer:
                        f'{vc.amount_text(self.face - self.covered, self.unit)}.')
         if self.freeze:
             out.append(self.freeze['means'])
+        if self.before_payment:
+            out.append(f"{payer}'s payment cannot move to you until the server counts the consent role creditor for your "
+                       'client (see warnings).')
         if loop['closes_loop'] is True:
             out.append(f'Holding it would close a loop of {loop["hop_count"]} notes that could clear '
                        f'{vc.amount_text(loop["clears_your_debt_up_to"] or 0, self.unit)} of what you owe.')
@@ -1325,7 +1362,7 @@ def brief_evaluation(out):
                                             'max_per_consent': itc.get('max_per_consent')}
     decision_options = {
         ok: {fk: _d(opts.get(ok))[fk] for fk in ('available', 'why_not', 'tool', 'run_by', 'args', 'needs_owner_approval',
-                                                 'or_decline', 'issuer_notes_changed_hands_at_pct_of_face')
+                                                 'before_payment', 'or_decline', 'issuer_notes_changed_hands_at_pct_of_face')
              if fk in _d(opts.get(ok))}
         for ok in ('accept', 'counter', 'ask_for_cover', 'decline', 'withdraw') if ok in opts
     }
