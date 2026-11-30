@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.14 (2026-11-30)
+
+**Core = valun 0.8.14: post-circulation portable guarantee receipt verification (`#275` / `M-136`) and brief evaluator `cover_sources` `units` (`M-135`).**
+
+### Fixed
+
+- **Post-circulation portable guarantee verification (`#275` / `M-136`, from the core):** vendored `valun_core` verifies `current_holder_of_deal` portable guarantees accepted by a post-circulation holder in `verify_note_receipt` and `valun_evaluate_offer`, adding an explicit `limitations` note when `origin.agreement` names an earlier payee.
+- **Brief evaluator `cover_sources` `units` (`M-135`, from the core):** `valun_evaluate_offer` (`brief=True`) reports `units` on each `cover_sources` entry instead of `covered_for_you: null`.
+
 ## 0.8.13 (2026-11-30)
 
 **Core = valun 0.8.13: owner-signed public mandates (`valun-mandate/1`, `#54`) + `valun_mandate` tool and circulated-note `ask_for_cover` options (`#275` / `M-134`).**

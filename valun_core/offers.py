@@ -958,10 +958,10 @@ class _Offer:
         if not isinstance(view.get('terms'), dict) or not self.checks.guarantee(view)['verified']:
             return False
         t = view['terms']
-        summary = _d(self.origins.get(origin))
+        ids = {_d(t.get(k)).get('id') for k in ('backer', 'issuer', 'creditor')} - {None}
         return (t.get('scope') == 'current_holder_of_deal' and t.get('origin_deal_id') == origin
                 and _d(t.get('issuer')).get('id') == self.issuer_id and _d(t.get('issuer')).get('pubkey') == issuer_pubkey
-                and _d(t.get('creditor')).get('id') == _d(summary.get('payee')).get('id', _d(t.get('creditor')).get('id')))
+                and len(ids) == 3)
 
     def count_cover(self):
         self.sources, self.not_counted, self.offered_to_me = [], [], []
@@ -1558,7 +1558,7 @@ def brief_evaluation(out):
                               'implied_pct_display', 'covered_for_you', 'backing_level', 'uncovered_after_cover',
                               'uncovered_consideration_after_cover', 'cover_not_evaluated_reason') if k in ac},
         'cover_sources': [{'guarantee_id': s.get('guarantee_id'), 'kind': s.get('kind'), 'backer': s.get('backer'),
-                           'backing_level': s.get('backing_level'), 'covered_for_you': s.get('covered_for_you')}
+                           'backing_level': s.get('backing_level'), 'units': s.get('units')}
                           for s in _l(ac.get('cover_sources')) if isinstance(s, dict)],
         **({'cover_not_counted': [{'guarantee_id': s.get('guarantee_id'), 'reason': s.get('reason')}
                                   for s in _l(ac.get('cover_not_counted')) if isinstance(s, dict)]}

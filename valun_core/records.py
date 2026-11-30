@@ -878,7 +878,10 @@ class _Receipt:
             if guaranteed['id'] != issuer['id'] or guaranteed['pubkey'] not in keys:
                 problems.append('it guarantees another issuer')
             if agreement and creditor['id'] != agreement['payee']['id']:
-                problems.append("its creditor is not the call's caller" if self.is_honor else "its creditor is not the deal's payee")
+                if self.is_honor:
+                    problems.append("its creditor is not the call's caller")
+                else:
+                    self.later_creditor = True
         if cap_amount is None or cap.get('unit') != sl['unit']:
             problems.append("the cap is not a positive amount of the slice's unit")
         elif covered is not None and covered > min(sl['amount'], cap_amount):
@@ -1039,7 +1042,7 @@ class _Receipt:
         if not self.check('receipt.issuer_is_not_holder', issuer['id'] != holder['id'] and issuer['pubkey'] != holder['pubkey'],
                           'nobody holds its own note'):
             return None, []
-        self.issuer, self.holder, self.is_honor = issuer, holder, called
+        self.issuer, self.holder, self.is_honor, self.later_creditor = issuer, holder, called, False
         self.slice = ({'lot_id': sl['lot_id'], 'origin_deal_id': None, 'origin_call_id': sl['origin_call_id'], 'amount': amount,
                        'unit': unit} if called else
                       {'lot_id': sl['lot_id'], 'origin_deal_id': sl['origin_deal_id'], 'amount': amount, 'unit': unit})
@@ -1073,6 +1076,10 @@ class _Receipt:
         if kind in PORTABLE_BACKING:
             limits.append("covered_units is the server's FIFO allocation, not signed by the backer; calls, releases and "
                           "other holders' cover are not shown.")
+            if self.later_creditor:
+                limits.append("The guarantee names a later holder as creditor (not the origin deal's payee): that it held "
+                              "unpaid units of this deal's note when the guarantee took effect is the server's lot-ledger "
+                              "record, not proven by a signature in this receipt.")
         if self.surety and self.surety['backing_level'] == 'shared_reserve':
             limits.append(f"The signatures cover a shared reserve reference (box {self.surety['collateral_ref']['box_id']}), "
                           'which is not locked for this guarantee: every note of the backer\'s key can draw on it, and its owner '
