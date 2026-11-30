@@ -354,10 +354,43 @@ def _copy_surety(g, out):
     out.update({k: g[k] for k in ('backing_level', 'fee_amount', 'fee_payment_status', 'collateral_observation') if k in g})
 
 
+def guarantee_note_scope_caveat(g):
+    """Keep a guarantee's free-text memo beside its enforced scope, without changing signed terms."""
+    if not isinstance(g, dict):
+        return None
+    terms = g.get('terms') if isinstance(g.get('terms'), dict) else {}
+    if not (g.get('note') or terms.get('note')):
+        return None
+    caveat = g.get('note_scope_caveat') or terms.get('note_scope_caveat')
+    if caveat:
+        return caveat
+    if terms.get('scope', g.get('scope')) == 'current_holder_of_deal':
+        return None
+
+    def party(role):
+        person = g.get(role) or terms.get(role)
+        if isinstance(person, dict):
+            return person.get('handle') or person.get('id') or f'the {role}'
+        return person if isinstance(person, str) and person else f'the {role}'
+
+    caveat = (f"Free-text backer memo (signed as written); enforced scope is creditor-bound: covers {party('issuer')}'s "
+              f"direct tracker debt to {party('creditor')} (not a specific note) and does not follow transferred notes.")
+    if terms.get('deals') or g.get('deals'):
+        caveat += ' Only the deals named in the signed terms are covered.'
+    return caveat
+
+
 def guarantee_brief(g):
     """What the guarantee tools show of one guarantee view: its state and parties, the amounts, the calls."""
     if not isinstance(g, dict):
         return g
+    terms = g.get('terms') if isinstance(g.get('terms'), dict) else {}
+    note = g.get('note') or terms.get('note')
+    if note:
+        g = {**g, 'note': note}
+        caveat = guarantee_note_scope_caveat(g)
+        if caveat:
+            g = {**g, 'note_scope_caveat': caveat}
     out = {k: g.get(k) for k in ('guarantee_id', 'state', 'your_role') if k in g}
     for r in ('backer', 'issuer', 'creditor'):
         if isinstance(g.get(r), dict):
@@ -3321,6 +3354,7 @@ class ValunAgent:
                                                                              ('honor_within_hours', 24), ('offer_valid_hours', 24)))
         portable = a.get('scope') == 'current_holder_of_deal'
         origin = shown(a.get('origin_deal_id')) if portable else None
+        caveat = guarantee_note_scope_caveat({**a, 'issuer': snap['issuer'], 'creditor': snap['creditor']})
         return '\n'.join([
             f"Valun - sign a GUARANTEE of what {issuer} ({shown(snap['issuer']['id'])}) owes {creditor} ({shown(snap['creditor']['id'])})"
             + (f' (portable current-holder cover on origin deal {origin} (FIFO across transfers, single conserved cap)):' if portable else ':'),
@@ -3341,7 +3375,8 @@ class ValunAgent:
              if portable else
              f'If {creditor} accepts and calls, you will owe {creditor} what it called (your note); {issuer} still owes it too.'),
             snap.get('not_settled', NOT_SETTLED),
-            quote_line('Note written by your agent', {'note': a.get('note') or ''})])
+            quote_line('Note written by your agent', {'note': a.get('note') or ''}),
+            *([quote_line('Scope of the guarantee', {'note_scope_caveat': caveat})] if caveat else [])])
 
     @staticmethod
     def _surety_lines(snap, cap, issuer, creditor):

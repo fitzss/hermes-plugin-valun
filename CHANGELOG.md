@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.6 (2026-11-30)
+
+**Core = valun 0.8.6: adjacent `note_scope_caveat` guarantee memo clarity (`M-119` / `QUEUE 437`) across full, brief, and confirmation prompts.**
+
+### Added
+
+- **Guarantee memo scope caveat (`M-119`, from the core):** `agent.py` ensures creditor-bound guarantees carrying a free-text `note` surface `note_scope_caveat` alongside `note` in full, brief, and confirmation views.
+
 ## 0.8.5 (2026-11-29)
 
 **Core = valun 0.8.5: ended-guarantee clarity pass-throughs (`M-120` / `QUEUE 435` / `QUEUE 439`).**
