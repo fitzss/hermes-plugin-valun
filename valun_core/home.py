@@ -9,7 +9,9 @@ VALUN_HOME overrides the folder. On POSIX the folder is created 0700 and the fil
 ignored, the profiles folder this client makes, every profile file it writes and the owner token file join writes get,
 as they are created, a protected access list that names SYSTEM, Administrators and this user's own SID (private_sddl):
 so a file that an elevated run (Run as administrator) saved, which Administrators then own, still opens from a normal
-shell. doctor reads a profile file's owner and access list (access_of), and its folder's when there is no file yet.
+shell. doctor reads a profile file's owner and access list (access_of), and its folder's, whether or not there is a
+file yet (folder_problem). A drive whose file system keeps no Windows permissions (FAT32, exFAT: volume_keeps_acls)
+keeps none of these: doctor says so, and names no icacls command for it.
 """
 import os
 import re
@@ -26,6 +28,11 @@ _PROFILE_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
 def home_dir():
     if os.environ.get('VALUN_HOME'):
         return os.path.abspath(os.environ['VALUN_HOME'])
+    return default_home_dir()
+
+
+def default_home_dir():
+    """The folder valun uses where VALUN_HOME is not set."""
     if os.name == 'nt':
         return os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'valun')
     if sys.platform == 'darwin':
@@ -65,8 +72,10 @@ _RIGHTS = {'FA': 0x1F01FF, 'FR': 0x120089, 'FW': 0x120116, 'FX': 0x1200A0, 'GA':
            'CC': 0x1, 'DC': 0x2, 'LC': 0x4, 'SW': 0x8, 'RP': 0x10, 'WP': 0x20, 'DT': 0x40, 'LO': 0x80, 'CR': 0x100}
 # GetFileSecurityW's errors where a file system keeps no permissions to read (WSL's 9P share, \\wsl.localhost):
 # ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED. Not FAT32 or exFAT: for them Windows reports the world's descriptor
-# (owner Everyone, no DACL), which lets everyone in, and access_of names Everyone.
+# (owner Everyone, no DACL), which lets everyone in, and access_of names Everyone; volume_keeps_acls tells them apart.
 _NO_ACL_ERRORS = (1, 50)
+# GetVolumeInformationW's flag for a file system that keeps access lists (NTFS, ReFS); FAT32 and exFAT have none.
+FS_PERSISTENT_ACLS = 0x8
 
 
 def private_sddl(sid, folder=False):
@@ -94,6 +103,9 @@ def _win32():
                                    ctypes.POINTER(dw), ctypes.POINTER(dw)), wintypes.BOOL),
             (k.CreateFileW, (wintypes.LPCWSTR, dw, dw, pv, dw, dw, wintypes.HANDLE), wintypes.HANDLE),
             (k.CreateDirectoryW, (wintypes.LPCWSTR, pv), wintypes.BOOL),
+            (k.GetVolumePathNameW, (wintypes.LPCWSTR, wintypes.LPWSTR, dw), wintypes.BOOL),
+            (k.GetVolumeInformationW, (wintypes.LPCWSTR, wintypes.LPWSTR, dw, ctypes.POINTER(dw), ctypes.POINTER(dw),
+                                       ctypes.POINTER(dw), wintypes.LPWSTR, dw), wintypes.BOOL),
             (k.CloseHandle, (wintypes.HANDLE,), wintypes.BOOL),
             (k.GetCurrentProcess, (), wintypes.HANDLE),
             (k.LocalFree, (pv,), pv)):
@@ -369,6 +381,63 @@ def own_entries(access):
     return list(access.get('own') or []) if isinstance(access, dict) and access.get('state') == 'ok' else []
 
 
+def file_system(path):
+    """The file system of the volume that holds `path`: (its name as Windows gives it, 'NTFS', 'FAT32', 'exFAT', or '9P'
+    for WSL's share, say; does it keep access lists, FS_PERSISTENT_ACLS?), or None where Windows does not say (not
+    Windows, or the calls fail). The volume is the one GetVolumePathNameW names (a folder another volume is mounted on
+    is that volume), else the root of the path's drive."""
+    if os.name != 'nt':
+        return None
+    try:
+        ctypes, wintypes, a, k = _win32()
+        p = os.path.abspath(os.fspath(path))
+        buf = ctypes.create_unicode_buffer(1024)
+        root = buf.value if k.GetVolumePathNameW(p, buf, len(buf)) and buf.value else None
+        if root is None:
+            drive = os.path.splitdrive(p)[0]
+            if not drive:
+                return None
+            root = drive + '\\'
+        flags, name = wintypes.DWORD(0), ctypes.create_unicode_buffer(64)
+        if not k.GetVolumeInformationW(root, None, 0, None, None, ctypes.byref(flags), name, len(name)):
+            return None
+        return name.value, bool(flags.value & FS_PERSISTENT_ACLS)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def volume_keeps_acls(path):
+    """Does the volume that holds `path` keep Windows file permissions (FS_PERSISTENT_ACLS, read with
+    GetVolumeInformationW)? Not FAT32 or exFAT (fix inbox #159): no access list is kept there, neither the one a file is
+    created with (open_new_private) nor one icacls sets, and Windows lets everyone who can use the computer open every
+    file. Nor WSL's share, whose own permissions apply (access_of: 'no_acl'). True on POSIX, and where Windows does not
+    say."""
+    fs = file_system(path)
+    return True if fs is None else fs[1]
+
+
+def no_permissions_drive(path):
+    """'a drive whose file system (exFAT) keeps no Windows file permissions' where the volume that holds `path` keeps
+    none (volume_keeps_acls: FAT32, exFAT), else None. Only for a path whose permissions read as 'ok' (access_of): there
+    Windows reports the world's descriptor, which lets everyone in; WSL's share, which keeps none either, reads as
+    'no_acl', and is as private as its own permissions make it."""
+    if os.name != 'nt' or volume_keeps_acls(path):
+        return None
+    fs = file_system(path)
+    name = fs[0] if fs and fs[0] and not fs[1] else 'FAT32 or exFAT, say'
+    return f'a drive whose file system ({name}) keeps no Windows file permissions'
+
+
+def to_ntfs_words():
+    """Where valun's folder goes instead of a drive that keeps no permissions (no_permissions_drive): the default
+    folder, where VALUN_HOME names another one and the default is on a drive that keeps them, or else a folder on an
+    NTFS drive, which VALUN_HOME names."""
+    default = default_home_dir()
+    if os.environ.get('VALUN_HOME') and file_system(default) is not None and volume_keeps_acls(default):
+        return f'unset VALUN_HOME to use the default folder, {default}, or point it at a folder on another NTFS drive'
+    return 'point VALUN_HOME at a folder on an NTFS drive'
+
+
 def others_with_access(path):
     """access_of's accounts that can open `path` besides this user, SYSTEM and Administrators (its owner first, when
     that is someone else), as S-1-... SIDs; [] for no one; None where that cannot be read (not Windows, no such file, a
@@ -416,22 +485,42 @@ def _removals(path, access):
     return ''.join(f' /remove:g "*{sid}"' for sid in own_entries(a))
 
 
+def _unnamed(access):
+    """The SIDs among `access`'s own entries (own_entries) for which this machine knows no account (account_name): a
+    deleted account's, or another machine's in a folder restored from a backup. icacls refuses a command that names
+    one, with its * or without: "No mapping between account names and security IDs was done" (error 1332), and then
+    changes nothing at all, so a fix that removed such an entry failed whole (fix inbox #159)."""
+    return [sid for sid in own_entries(access) if account_name(sid) is None]
+
+
+def _commands(path, grant, access):
+    """`grant` (icacls ... /inheritance:r /grant:r ...) as doctor prints it, between backquotes: with a /remove:g for
+    each entry of its own that lets others in (_removals); or, where one of those names an account this machine cannot
+    name (_unnamed), after `icacls "path" /reset`, which drops every entry of its own whatever account it names, so that
+    `path` has only what its folder gives it until the grant takes that away too (/reset takes no other option)."""
+    if _unnamed(access):
+        return f'`icacls "{path}" /reset`, then `{grant}`'
+    return f'`{grant}{_removals(path, access)}`'
+
+
 def folder_fix(folder, access=None):
-    """The command that makes `folder` owner-only (this user, SYSTEM and Administrators), and what the files made in it
-    inherit: icacls, with this user's SID, and the entries of its own that let others in removed (_removals; `access`:
-    access_of(folder), read here when it is None). Each grant is in double quotes, so that it runs as printed in cmd and
-    in PowerShell, which reads an unquoted (OI) as a command of its own (the RC's review, round 3, windows-acl WIN2: in
-    Windows PowerShell, the default shell of Windows 11, icacls never ran)."""
-    return (f'icacls "{folder}" /inheritance:r /grant:r "*{user_sid_or_placeholder()}:(OI)(CI)F" "*{SYSTEM}:(OI)(CI)F" '
-            f'"*{ADMINISTRATORS}:(OI)(CI)F"' + _removals(folder, access))
+    """The commands, each between backquotes, that make `folder` owner-only (this user, SYSTEM and Administrators), and
+    what the files made in it inherit: icacls, with this user's SID, and the entries of its own that let others in
+    removed (_commands; `access`: access_of(folder), read here when it is None). Each grant is in double quotes, so that
+    it runs as printed in cmd and in PowerShell, which reads an unquoted (OI) as a command of its own (the RC's review,
+    round 3, windows-acl WIN2: in Windows PowerShell, the default shell of Windows 11, icacls never ran)."""
+    a = access if access is not None else access_of(folder)
+    return _commands(folder, f'icacls "{folder}" /inheritance:r /grant:r "*{user_sid_or_placeholder()}:(OI)(CI)F" '
+                             f'"*{SYSTEM}:(OI)(CI)F" "*{ADMINISTRATORS}:(OI)(CI)F"', a)
 
 
 def file_fix(path, access=None):
-    """The command that makes the file `path` owner-only (this user, SYSTEM and Administrators): icacls, with this
-    user's SID, and the entries of its own that let others in removed (_removals; `access`: access_of(path), read here
-    when it is None)."""
-    return (f'icacls "{path}" /inheritance:r /grant:r *{user_sid_or_placeholder()}:F *{SYSTEM}:F *{ADMINISTRATORS}:F'
-            + _removals(path, access))
+    """The commands, each between backquotes, that make the file `path` owner-only (this user, SYSTEM and
+    Administrators): icacls, with this user's SID, and the entries of its own that let others in removed (_commands;
+    `access`: access_of(path), read here when it is None)."""
+    a = access if access is not None else access_of(path)
+    return _commands(path, f'icacls "{path}" /inheritance:r /grant:r *{user_sid_or_placeholder()}:F *{SYSTEM}:F '
+                           f'*{ADMINISTRATORS}:F', a)
 
 
 def take_back(path):
@@ -483,13 +572,20 @@ def folder_denied(path):
     return False
 
 
-def permission_problem(path):
+def _as_is(commands):
+    """The commands doctor prints, as home writes them (the `shown` of permission_problem and folder_problem)."""
+    return commands
+
+
+def permission_problem(path, shown=_as_is):
     """doctor's sentence when the profile file at `path` lets others in, or when this user may not read its
-    permissions; else None (a file that is not there, or on a drive that keeps no permissions, is said apart). POSIX:
-    its mode. Windows, where a mode is not a permission: its owner and DACL (access_of; the RC's staging test: doctor
-    said "private" there without looking). Its fix never names the folder it is in as the place to move it to (the
-    RC's review, windows-acl W3): any save rewrites the profile owner-only, and a folder that lets others in too gets
-    the command that closes it."""
+    permissions; else None (a file that is not there, or on WSL's share, which keeps no Windows permissions, is said
+    apart). POSIX: its mode. Windows, where a mode is not a permission: its owner and DACL (access_of; the RC's staging
+    test: doctor said "private" there without looking). Its fix never names the folder it is in as the place to move it
+    to (the RC's review, windows-acl W3): any save rewrites the profile owner-only, and a folder that lets others in too
+    gets the command that closes it. On a drive that keeps no permissions (FAT32, exFAT: no_permissions_drive) neither
+    is so, and no command can make it private there: it is moved to one that keeps them instead (fix inbox #159).
+    shown(commands): the commands as the caller prints them (cli: what this stdout can write)."""
     if not os.path.exists(path):
         return None
     if os.name == 'nt':
@@ -498,17 +594,48 @@ def permission_problem(path):
             return (f'This user may not read the permissions of {path} (access denied): an elevated run (Run as '
                     'administrator) or another account made it, and only that one can open it now. The profile itself, '
                     "which holds this agent's key, is not lost: never join again for this. From an elevated shell, give "
-                    f'it back to this user: {take_back(path)}; or go on running valun elevated.')
+                    f'it back to this user: {shown(take_back(path))}; or go on running valun elevated.')
         if a['state'] != 'ok' or not (a['others'] or a['owner']):
             return None
-        fix = (f'Fix, from an elevated shell (it is not yours): {take_back(path)}' if a['owner'] else
-               f'Fix: `{file_fix(path, a)}`')
+        drive = no_permissions_drive(path)
+        if drive:
+            return (f"{path} is on {drive}, where anyone who can use this computer can open any file, so your agent's "
+                    "key in it is not private, and neither icacls nor valun's next save can change that there. Move "
+                    f"valun's profiles to an NTFS drive: {to_ntfs_words()}, then move this file into the profiles "
+                    'folder there.')
+        fix = (f'Fix, from an elevated shell (it is not yours): {shown(take_back(path))}' if a['owner'] else
+               f'Fix: {shown(file_fix(path, a))}')
         if _inherited(a):
             fix += ('; and close its folder, which lets them in too, or they could still replace the profile: '
-                    f'`{folder_fix(os.path.dirname(os.path.abspath(path)))}`')
+                    f'{shown(folder_fix(os.path.dirname(os.path.abspath(path))))}')
         return (f"{path} can also be opened by {who_else(a)}, so your agent's key in it is not private. {fix} (valun "
                 'also writes the profile owner-only the next time it saves it).')
     mode = stat.S_IMODE(os.stat(path).st_mode)
     if mode & 0o077:
         return f'{path} is readable by other users (mode {oct(mode)}). Fix: chmod 600 {path}'
     return None
+
+
+def folder_problem(path, shown=_as_is):
+    """doctor's sentence when the profile file at `path` is there and the folder it is in lets others in, whatever the
+    file's own permissions (fix inbox #159: once a private profile was in it, doctor no longer read that folder). Who
+    can change the folder can replace or delete the profile, and can read a profile another program writes there with
+    the folder's permissions (on Windows, the JavaScript client's FileStore: Node ignores a file's mode there). None
+    when the folder lets in only this user, SYSTEM and Administrators; when the profile's own sentence names the
+    folder's fix already (it inherits from that folder: permission_problem); on a drive that keeps no permissions (the
+    profile's sentence says so); where the folder's permissions cannot be read; and on POSIX, where profile_path makes
+    the folder 0700 on every command. shown: as permission_problem's."""
+    if os.name != 'nt' or not os.path.exists(path):
+        return None
+    folder = os.path.dirname(os.path.abspath(path))
+    f = access_of(folder)
+    if f['state'] != 'ok' or not (f['others'] or f['owner']) or no_permissions_drive(folder):
+        return None
+    a = access_of(path)
+    if a['state'] == 'ok' and (a['others'] or a['owner']) and _inherited(a):
+        return None             # permission_problem's sentence closes the folder too
+    fix = (f'Fix, from an elevated shell (another account owns it): {shown(take_back_folder(folder))}'
+           if f['owner'] else f'Fix: {shown(folder_fix(folder, f))}')
+    return (f'The profiles folder {folder} also lets in {who_else(f)}, who could replace or delete the profile {path} '
+            'there, or read a profile another program writes there with that folder\'s permissions (on Windows, the '
+            f"JavaScript client's FileStore does). {fix}.")

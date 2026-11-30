@@ -583,6 +583,32 @@ class _Offer:
         self.before_payment = (CREDITOR_CONSENT_WORDS.format(payer=_name(self.payer_handle, self.payer_id))
                                if self.kind == 'second_hand_note' and move.get('movable') is False
                                and move.get('why_not') == CREDITOR_CONSENT else None)
+        self.issuer_gate = self.issuer_signature_gate()
+
+    def issuer_signature_gate(self):
+        if self.kind != 'second_hand_note':
+            return None
+        move = _d(self.d.get('movability'))
+        raw_gate = _d(move.get('issuer_signature_gate'))
+        operator_run = (raw_gate['operator_run'] if isinstance(raw_gate.get('operator_run'), bool)
+                        else self.issuer_record.get('operator_run') is True)
+        window_ms = _n(raw_gate.get('transfer_window_ms')) or 1_200_000
+        window_s, window_min = window_ms // 1000, max(1, window_ms // 60_000)
+        issuer_label = _name(self.issuer_handle, self.issuer_id)
+        return {
+            'required': True,
+            'issuer': {'id': self.issuer_id, 'handle': self.issuer_handle},
+            'operator_run': operator_run,
+            'transfer_window_seconds': window_s,
+            'means': (
+                f'{issuer_label} is operator-run on this server, so its novation signature is added automatically '
+                'when payment by transfer starts.'
+                if operator_run else
+                f"Moving {issuer_label}'s note after delivery waits on {issuer_label}'s client co-signing the "
+                f'3-party transfer within the {window_min}-minute transfer window (on its next clearing or consent '
+                f"run); if {issuer_label} does not sign in time, the transfer expires without moving {issuer_label}'s note."
+            ),
+        }
 
     # ----- a frozen note (#271) -----
     def freeze_amount(self, f, unknown):
@@ -1082,6 +1108,7 @@ class _Offer:
         return {'available': why is None, 'why_not': why, 'tool': 'valun_respond', 'args': args,
                 'needs_owner_approval': fit['needs_owner_approval'],
                 **({'before_payment': self.before_payment} if self.before_payment and self.phase == 'offer_to_you' else {}),
+                **({'issuer_signature_gate': self.issuer_gate} if self.issuer_gate is not None else {}),
                 'means': means}
 
     def counter_option(self, fit):
@@ -1205,13 +1232,17 @@ class _Offer:
         # M-125: the server's own words of the missing creditor role (movability.means, also in its warnings for released
         # clients) are said once, as this client says them below.
         said = move.get('means') if self.before_payment else None
-        out += [x for x in _l(self.d.get('warnings')) if isinstance(x, str) and x != said]
+        gate_words = (self.issuer_gate['means'] if self.issuer_gate is not None and not self.issuer_gate['operator_run']
+                      and self.phase == 'offer_to_you' else None)
+        out += [x for x in _l(self.d.get('warnings')) if isinstance(x, str) and x not in (said, gate_words)]
         if self.floor_warned:
             out.append(REDEMPTION_FLOOR_WARNING)
         if move.get('movable') is False:
             out.append(f'The server says the offered note cannot move to you now (why_not: {va.shown(move.get("why_not"))}).'
                        + (f'{" Accepting is not refused for it." if self.phase == "offer_to_you" else ""} {self.before_payment}'
                           if self.before_payment else ''))
+        if gate_words is not None:
+            out.append(gate_words)
         for k in ('backing_warning', 'dispute_disclosure'):
             if _s(self.d.get(k)):
                 out.append(self.d[k])
@@ -1241,6 +1272,10 @@ class _Offer:
         if self.before_payment:
             out.append(f"{payer}'s payment cannot move to you until the server counts the consent role creditor for your "
                        'client (see warnings).')
+        if self.issuer_gate is not None and not self.issuer_gate['operator_run'] and not self.not_evaluated:
+            window_min = max(1, self.issuer_gate['transfer_window_seconds'] // 60)
+            out.append(f"Settlement gate: moving {issuer}'s note after delivery waits on {issuer}'s client co-signing "
+                       f'the 3-party transfer within {window_min} minutes.')
         if loop['closes_loop'] is True:
             out.append(f'Holding it would close a loop of {loop["hop_count"]} notes that could clear '
                        f'{vc.amount_text(loop["clears_your_debt_up_to"] or 0, self.unit)} of what you owe.')
@@ -1362,7 +1397,8 @@ def brief_evaluation(out):
                                             'max_per_consent': itc.get('max_per_consent')}
     decision_options = {
         ok: {fk: _d(opts.get(ok))[fk] for fk in ('available', 'why_not', 'tool', 'run_by', 'args', 'needs_owner_approval',
-                                                 'before_payment', 'or_decline', 'issuer_notes_changed_hands_at_pct_of_face')
+                                                 'before_payment', 'issuer_signature_gate', 'or_decline',
+                                                 'issuer_notes_changed_hands_at_pct_of_face')
              if fk in _d(opts.get(ok))}
         for ok in ('accept', 'counter', 'ask_for_cover', 'decline', 'withdraw') if ok in opts
     }

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.11 (2026-11-30)
+
+**Core = valun 0.8.11: pass-on `issuer_signature_gate` in `valun_evaluate_offer` (`QUEUE 459` / `QUEUE 463`) and Windows permission / console hardening (`#154`, `#159`).**
+
+### Fixed
+
+- **Pass-on `issuer_signature_gate` (`QUEUE 459`, from the core):** `valun_evaluate_offer` (full and `brief=True`) surfaces `accounting.decision_options.accept.issuer_signature_gate` plus matching `warnings` and `summary` text on third-party note offers (`pay_with`), naming the 20-minute note-issuer co-signing requirement when the issuer is not `operator_run`.
+- **Windows ACL, FAT32/exFAT, orphaned SID & console hardening (`#154`, `#159`, from the core):** vendored `valun_core` carries `*S-1-...` raw SID removal, `FS_PERSISTENT_ACLS` volume checks, shared `profiles` folder checks, and non-UTF-8 console checks.
+
 ## 0.8.10 (2026-11-30)
 
 **Core = valun 0.8.10: full and brief `valun_evaluate_offer` movability parity & first-read consent-role declaration (`#271` / `M-125` & `M-126`).**
