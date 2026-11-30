@@ -58,6 +58,10 @@ PROOF_MEANS = ('Checked by your own client, offline: the signatures and hashes o
 # M-115: a passed-on note's receipt whose only gap is the origin agreement (its two parties' private terms).
 AGREEMENT_PRIVATE = ('receipt {origin}: origin.agreement is not disclosed by the original deal parties (private deal terms); '
                      'the Basis note signature{cover} verified offline')
+# M-124 (QUEUE 457): a passed-on honor note's receipt whose only gap is its guarantee call's honor record, which the
+# guarantee's parties keep private.
+HONOR_PRIVATE = ('receipt {origin}: origin.honor is not disclosed by the guarantee parties; the Basis note signature{cover} '
+                 'verified offline')
 # M-114: an ended deal's offer is no longer live, so the server attaches no receipt pointers to it.
 ENDED_NO_RECEIPTS = ('this deal has already ended (status {status}), so the server no longer attaches live offer receipt '
                      "pointers; use valun_deal or valun verify-receipt on the holder's current slice")
@@ -89,6 +93,19 @@ MATCH_MEANS = ('Ranked by the reason each note gives the payee to accept it at p
                'published); the payee decides. Nothing was signed: add the service fields (you_add) to a candidate\'s '
                'propose_args and call valun_propose. A note whose units are held for the backers who paid you for its '
                'issuer is listed too, with why_not held_for_backers.')
+# #271 (M-122): guarantee calls froze the payer's units of the offered note (the server's deal view: payment_issuer or
+# movability note_freeze; an older server only names the reason in movability.why_not).
+FREEZE_REASONS = ('held_for_backers', 'held_for_open_call')
+FREEZE_CALL_STATES = ('open', 'failed', 'issuing', 'honored')
+SUBROGATION_STATES = ('waiting', 'signing', 'applying', 'unresolved')
+FREEZE_CALLS_MAX = 8
+_CALL_ID_RE = re.compile(r'vgc_[0-9a-f]{16}\Z')
+FREEZE_REASON_WORDS = {
+    'held_for_backers': 'a backer already paid the holder for it, so it stays held until a subrogation moves it to the backer',
+    'held_for_open_call': 'the holder called the guarantee that covers it, so it stays with the holder until the backer honors the '
+                          'call or it lapses'}
+FREEZE_TAIL = {'held_for_backers': 'Covered, called and honored: not a note that was never covered.',
+               'held_for_open_call': 'Covered and called, the call still open: not a note that was never covered.'}
 
 
 # ---------- small helpers ----------
@@ -119,6 +136,10 @@ def _gid(v):
 
 def _deal_id(v):
     return v if isinstance(v, str) and vc._DEAL_ID_RE.fullmatch(v) else None
+
+
+def _call_id(v):
+    return v if isinstance(v, str) and _CALL_ID_RE.fullmatch(v) else None
 
 
 def _when(s):
@@ -152,6 +173,70 @@ def _left(g):
 def _guarantee_rows(listed):
     """The guarantees of a listing that name an id, each once."""
     return list({g['guarantee_id']: g for g in _l(listed) if isinstance(g, dict) and _gid(g.get('guarantee_id'))}.values())
+
+
+def _freeze_call(x):
+    """One call of a server's note_freeze, read strictly (None when it names no state, hold or units): a portable one with
+    its guarantee, origin deal, backer and call id, a creditor-bound one only by kind."""
+    x = _d(x)
+    state, held_as, units = x.get('call_state'), x.get('frozen_as'), _n(x.get('frozen_units'))
+    if state not in FREEZE_CALL_STATES or held_as not in FREEZE_REASONS or not units:
+        return None
+    portable = x.get('scope') == 'current_holder_of_deal'
+    out = {'scope': 'current_holder_of_deal' if portable else 'creditor'}
+    if portable:
+        backer = _d(x.get('backer'))
+        cid = x.get('call_id')
+        out.update({'guarantee_id': _gid(x.get('guarantee_id')), 'origin_deal_id': _deal_id(x.get('origin_deal_id')),
+                    'backer': {'id': _pid(backer.get('id')), 'handle': _s(backer.get('handle'))},
+                    'call_id': cid if isinstance(cid, str) and _CALL_ID_RE.fullmatch(cid) else None})
+    out.update({'call_state': state, 'amount': _n(x.get('amount')), 'frozen_as': held_as, 'frozen_units': units})
+    if x.get('subrogation_state') in SUBROGATION_STATES:
+        out['subrogation_state'] = x['subrogation_state']
+    return out
+
+
+def _note_freeze(d, pi_view):
+    """What froze the payer's units of the offered note (#271): the server's note_freeze (payment_issuer, else movability),
+    read strictly; else what an older server says of it (movability.why_not, payer_holds_enough's holds), with no calls.
+    None when nothing says the note is frozen."""
+    move = _d(d.get('movability'))
+    raw = next((x for x in (pi_view.get('note_freeze'), move.get('note_freeze'))
+                if isinstance(x, dict) and x.get('reason') in FREEZE_REASONS), None)
+    if raw is not None:
+        hb, pc = _n(raw.get('held_for_backers')), _n(raw.get('held_for_open_call'))
+        frozen = _n(raw.get('frozen_units'))
+        calls = [c for c in (_freeze_call(x) for x in _l(raw.get('calls'))[:FREEZE_CALLS_MAX]) if c is not None]
+        reason, holds, spendable, source = raw['reason'], _n(raw.get('payer_holds')), _n(raw.get('spendable_by_payer')), 'server'
+    else:
+        hold = _d(pi_view.get('payer_holds_enough'))
+        hb, pc = _n(hold.get('held_for_backers')), _n(hold.get('held_for_open_call'))
+        why = move.get('why_not')
+        if why not in FREEZE_REASONS and not (hold.get('enough') is False and (hb or pc)):
+            return None
+        reason = why if why in FREEZE_REASONS else 'held_for_backers' if hb else 'held_for_open_call'
+        holds = _n(move.get('payer_holds'))
+        spendable = _n(hold.get('spendable'))
+        if spendable is None:
+            spendable = _n(move.get('spendable_by_payer'))
+        frozen = None if hb or pc else holds - spendable if holds is not None and spendable is not None and holds > spendable else None
+        calls, source = [], 'client_from_movability'
+    if frozen is None and (hb or pc):
+        frozen = (hb or 0) + (pc or 0)
+    return {'reason': reason, 'frozen_units': frozen, 'held_for_backers': hb, 'held_for_open_call': pc, 'payer_holds': holds,
+            'spendable_by_payer': spendable, 'calls': calls, 'source': source}
+
+
+def _freeze_call_words(x):
+    """A call of a note_freeze, in words: a portable one by its call, guarantee and backer; a creditor-bound one by kind."""
+    sub = f'subrogation {x["subrogation_state"]}' if 'subrogation_state' in x else ''
+    portable = x['scope'] == 'current_holder_of_deal'
+    if not (portable and x['call_id'] and x['guarantee_id']):
+        return (f"a {'portable' if portable else 'creditor-bound'} guarantee's {x['call_state']} call"
+                + (f' ({sub})' if sub else ''))
+    backer = x['backer']['handle'] or x['backer']['id']
+    return (f'call {x["call_id"]} ({x["call_state"]}{", " + sub if sub else ""}) on portable guarantee {x["guarantee_id"]}'
+            + (f' (backer {va.shown(backer)})' if backer else ''))
 
 
 class _Reads:
@@ -468,6 +553,39 @@ class _Offer:
         self.payer_handle = _s(cp.get('handle')) or _s(self.payer_record.get('handle'))
         self.issuer_handle = (self.payer_handle if self.issuer_id == self.payer_id else
                               _s(self.pi_view.get('handle')) or _s(self.issuer_record.get('handle')))
+        # #271 (M-122): guarantee calls froze the payer's units of the offered note.
+        f = _note_freeze(self.d, self.pi_view) if self.kind == 'second_hand_note' and self.phase != 'ended' else None
+        self.freeze = None if f is None else {**f, 'means': self.freeze_means(f)}
+
+    # ----- a frozen note (#271) -----
+    def freeze_amount(self, f, unknown):
+        return unknown if f['frozen_units'] is None else vc.amount_text(f['frozen_units'], self.unit)
+
+    def freeze_named(self, calls):
+        return ', '.join(_freeze_call_words(x) for x in calls) or 'guarantee calls the server does not name'
+
+    def freeze_means(self, f):
+        payer, issuer = _name(self.payer_handle, self.payer_id), _name(self.issuer_handle, self.issuer_id)
+        named = {r: [x for x in f['calls'] if x['frozen_as'] == r] for r in FREEZE_REASONS}
+        why = []
+        if f['held_for_backers']:
+            why.append(f'the backer already paid {payer} for {vc.amount_text(f["held_for_backers"], self.unit)} of it under '
+                       f'{self.freeze_named(named["held_for_backers"])}, so that much stays held until a subrogation moves it to '
+                       'the backer')
+        if f['held_for_open_call']:
+            why.append(f'{vc.amount_text(f["held_for_open_call"], self.unit)} of it stays with {payer} for '
+                       f'{self.freeze_named(named["held_for_open_call"])}, until the backer honors the call or it lapses')
+        face = vc.amount_text(self.face, self.unit)
+        spend = (f'{payer} can spend {vc.amount_text(f["spendable_by_payer"], self.unit)} of it now, less than the {face} price'
+                 if f['spendable_by_payer'] is not None else f'{payer} cannot spend the {face} price of it now')
+        return (f'{self.freeze_amount(f, "Part")} of {issuer}\'s note that {payer} holds is frozen ({f["reason"]}): '
+                f'{"; ".join(why) or FREEZE_REASON_WORDS[f["reason"]]}. {spend}, so this payment cannot move to you until '
+                f'that changes. {FREEZE_TAIL[f["reason"]]}')
+
+    def freeze_problem(self, no_receipt=False):
+        f = self.freeze
+        return (f'the offered note is frozen ({f["reason"]}): {self.freeze_amount(f, "part")} of it is frozen by '
+                f'{self.freeze_named(f["calls"])}' + (', so the server names no note receipt for the offered units' if no_receipt else ''))
 
     def read_guarantees(self):
         self.mine_g = _guarantee_rows(self.reads.attempt('guarantees', self.c.guarantees))
@@ -475,7 +593,9 @@ class _Offer:
 
     def read_receipts(self):
         """For a note passed on to you: each origin lot the payment would move (the deal view's note_receipt pointer),
-        its receipt checked offline, and its origin deal. receipts_whole: every offered unit is in a receipt read here."""
+        its receipt checked offline, and its origin deal. receipts_whole: every offered unit is in a receipt read here.
+        M-124 (QUEUE 457): the lot of a note a backer issued honoring a guarantee call names that call (origin_deal_id
+        null, origin_call_id vgc_...): its receipt is read by the call id, and it has no deal to read."""
         self.receipts, self.origins, self.without, self.offered_units, self.limitations = [], {}, 0, None, []
         self.not_evaluated, self.receipts_whole = None, False
         if self.kind != 'second_hand_note':
@@ -486,7 +606,9 @@ class _Offer:
                 self.not_evaluated, self.without = 'deal_ended', None
                 self.problems.append(ENDED_NO_RECEIPTS.format(status=va.shown(self.status)))
                 return
-            self.problems.append('the server names no note receipt for the offered units')
+            # #271 (M-122): units guarantee calls froze cannot move, so they have no receipt: said, not left as a bare gap.
+            self.problems.append(self.freeze_problem(no_receipt=True) if self.freeze else
+                                 'the server names no note receipt for the offered units')
             self.without = self.face
             return
         self.without = _n(pointer.get('units_without_receipt')) or 0
@@ -497,7 +619,9 @@ class _Offer:
             self.problems.append(f'{len(entries) - va.RECEIPTS_READ_MAX} receipts were not read (at most {va.RECEIPTS_READ_MAX})')
         for entry in entries[:va.RECEIPTS_READ_MAX]:
             entry = _d(entry)
-            origin, units = _deal_id(entry.get('origin_deal_id')), _n(entry.get('units'))
+            deal_origin = _deal_id(entry.get('origin_deal_id'))
+            call_origin = _call_id(entry.get('origin_call_id')) if entry.get('origin_deal_id') is None else None
+            origin, units = deal_origin or call_origin, _n(entry.get('units'))
             if not (origin and units):
                 whole = False
                 self.problems.append('a note receipt pointer names no deal or units')
@@ -507,16 +631,20 @@ class _Offer:
                 self.problems.append(f'receipt {origin}: the server lists it twice')
                 continue
             self.receipts.append(self.read_receipt(origin, units))
-            self.origins[origin] = _d(self.reads.attempt(f'deal {origin}', lambda o=origin: self.c.deal(o)))
+            self.origins[origin] = _d(self.reads.attempt(f'deal {origin}', lambda o=origin: self.c.deal(o))) if deal_origin else {}
         if self.without:
             self.problems.append(f'{vc.amount_text(self.without, self.unit)} of the offered units have no note receipt')
         listed_units = sum(x['units'] for x in self.receipts)
         if listed_units + self.without < self.face:
             self.problems.append('the note receipts name fewer units than the price')
         self.receipts_whole = whole and not self.without and listed_units >= self.face
+        if self.freeze:
+            self.problems.append(self.freeze_problem())
 
     def read_receipt(self, origin, units):
-        item = {'origin_deal_id': origin, 'units_offered': units}
+        is_call = origin.startswith('vgc_')         # M-124: the note a backer issued honoring this guarantee call
+        item = ({'origin_deal_id': None, 'origin_call_id': origin, 'units_offered': units} if is_call
+                else {'origin_deal_id': origin, 'units_offered': units})
         entry = {'origin': origin, 'units': units, 'receipt': None, 'v': None, 'failed': False}
         try:
             r = self.c.deal_receipt(origin, holder=self.payer_id)
@@ -536,8 +664,10 @@ class _Offer:
                 other.append('its issuer key is not the issuer\'s registered key')
         failed = v['status'] == 'invalid' or bool(other)
         missing = [x['check'] for x in v['signature_checks'] if x['ok'] is None]
-        # M-115: the origin deal's two parties keep their terms private, and everything else of the note verified.
-        private = not failed and v['instrument_verified'] is True and missing == ['origin.agreement']
+        # M-115: the origin deal's two parties keep their terms private, and everything else of the note verified. M-124:
+        # for an honor note, the guarantee's parties keep the call's honor record private.
+        private = (not failed and v['instrument_verified'] is True
+                   and missing == (['origin.honor'] if is_call else ['origin.agreement']))
         if failed:
             self.failed = True
             self.problems += [f'receipt {origin}: {x}' for x in [*v['errors'], *other]]
@@ -546,12 +676,13 @@ class _Offer:
         self.limitations += [x for x in v['limitations'] if x not in self.limitations]
         if private:
             portable = _d(_d(r).get('backing')).get('type') in PORTABLE
-            self.limitations.append(AGREEMENT_PRIVATE.format(
+            self.limitations.append((HONOR_PRIVATE if is_call else AGREEMENT_PRIVATE).format(
                 origin=origin, cover=' and the portable guarantee signatures were' if portable else ' was'))
         passed = sum(1 for x in v['signature_checks'] if x['ok'] is True) + (1 if claims and not other else 0)
+        # For an honor note, origin_agreement_disclosed says whether its call's honor record was shown (M-124).
         item = {**va.note_receipt_item(v, item, other), 'checks_passed': passed, 'checks_total': len(v['signature_checks']) + 1,
                 'instrument_verified': v['instrument_verified'],
-                'origin_agreement_disclosed': _d(_d(r).get('origin')).get('agreement') is not None}
+                'origin_agreement_disclosed': _d(_d(r).get('origin')).get('honor' if is_call else 'agreement') is not None}
         return {**entry, 'item': item, 'receipt': r if isinstance(r, dict) else None, 'v': v, 'failed': failed}
 
     def read_portable(self):
@@ -605,7 +736,8 @@ class _Offer:
                 'expires_at': terms.get('expires_at'), 'proof': proof}
 
     def skip(self, reason, gid=None, origin=None, units=None):
-        self.not_counted.append({**({'guarantee_id': gid} if gid else {}), **({'origin_deal_id': origin} if origin else {}),
+        named = {('origin_call_id' if origin.startswith('vgc_') else 'origin_deal_id'): origin} if origin else {}
+        self.not_counted.append({**({'guarantee_id': gid} if gid else {}), **named,
                                  **({'units': units} if units is not None else {}), 'reason': reason})
 
     def cover_of_receipt(self, x):
@@ -666,6 +798,10 @@ class _Offer:
         self.covered = 0
         if self.not_evaluated:              # an ended deal: no live receipts to count cover from (accounting says so)
             return
+        # #271: the portable cover of the payer's units that the payer's own calls claimed, frozen with them.
+        for x in self.freeze['calls'] if self.freeze else []:
+            if x['scope'] == 'current_holder_of_deal' and x['guarantee_id']:
+                self.skip(f'called_by_the_payer_units_{x["frozen_as"]}', x['guarantee_id'], x['origin_deal_id'], x['frozen_units'])
         portable = 0
         for x in self.receipts:
             portable += self.cover_of_receipt(x)
@@ -889,6 +1025,10 @@ class _Offer:
             return 'the offer has expired'
         if self.offer_check.get('ok') is not True:
             return 'your client could not check the offer'
+        if not counter and self.freeze:     # #271: whatever you consent to, the payer cannot pass a frozen note on
+            return (f'the offered note is frozen ({self.freeze["reason"]}): {self.freeze_amount(self.freeze, "part")} of it is '
+                    f'frozen by {self.freeze_named(self.freeze["calls"])}, so {_name(self.payer_handle, self.payer_id)} '
+                    'cannot pass it on to you now')
         acts = self.d.get('next_actions')
         if isinstance(acts, list) and ('counter' if counter else 'accept') not in acts:
             why = _s(_d(self.d.get('movability')).get('why_not'))
@@ -1062,6 +1202,8 @@ class _Offer:
         elif self.kind != 'rollover':
             out.append(f'Covered for you: {vc.amount_text(self.covered, self.unit)} ({self.backing_level()}); not covered: '
                        f'{vc.amount_text(self.face - self.covered, self.unit)}.')
+        if self.freeze:
+            out.append(self.freeze['means'])
         if loop['closes_loop'] is True:
             out.append(f'Holding it would close a loop of {loop["hop_count"]} notes that could clear '
                        f'{vc.amount_text(loop["clears_your_debt_up_to"] or 0, self.unit)} of what you owe.')
@@ -1070,7 +1212,7 @@ class _Offer:
         out.append(f'Proof: {proof["checks_passed"]} of {proof["checks_total"]} checks passed offline'
                    + ('; A CHECK FAILED: do not sign these terms.' if proof['failed'] else
                       '.' if proof['verified_offline'] and proof['origin_agreement_disclosed'] else
-                      "; the origin deal's agreement was not disclosed by its parties, and every other check passed."
+                      f'; {self.withheld_words(proof)}, and every other check passed.'
                       if proof['verified_offline'] else '; not everything could be verified.'))
         out.append('Your limits: fit.' if fit['fits'] is True else
                    f'Your limits refuse it ({", ".join(fit["blocking"])}).' if fit['fits'] is False else
@@ -1078,6 +1220,17 @@ class _Offer:
         out.append('Nothing was signed: you decide (accounting.decision_options).' if self.phase == 'offer_to_you' else
                    f'Status: {va.shown(self.status)}. Nothing was signed.')
         return ' '.join(out)
+
+    def withheld_words(self, proof):
+        """What the parties of the passed-on notes' origins kept private: a deal's agreement (M-115), a guarantee call's
+        honor record (M-124), or both."""
+        hidden = [x for x in proof['receipts'] if x.get('origin_agreement_disclosed') is False]
+        honor = any('origin_call_id' in x for x in hidden)
+        deal = any('origin_call_id' not in x for x in hidden)
+        if honor and deal:
+            return "the origin deal's agreement and the guarantee call's honor record were not disclosed by their parties"
+        return ("the guarantee call's honor record was not disclosed by its parties" if honor
+                else "the origin deal's agreement was not disclosed by its parties")
 
     def backing_level(self):
         if not self.sources:
@@ -1117,7 +1270,8 @@ class _Offer:
                'offer_open': self.phase == 'offer_to_you', 'evaluated_terms_source': terms_source,
                'your_role': 'payee', 'payment_kind': self.kind,
                **({'settlement_mode': self.settlement} if self.settlement else {}),
-               'offer': offer, 'cryptographic_proof': proof, 'accounting': accounting, 'counterparty': counterparty}
+               'offer': offer, **({'note_freeze': self.freeze} if self.freeze else {}),
+               'cryptographic_proof': proof, 'accounting': accounting, 'counterparty': counterparty}
         if self.issuer_id != self.payer_id:
             position = _d(self.issuer_record.get('public_position'))
             out['note_issuer_record'] = {'id': self.issuer_id, 'handle': self.issuer_handle,
@@ -1197,6 +1351,10 @@ def brief_evaluation(out):
         'offer': {'from': of.get('from'), 'note_issuer': {'id': ni.get('id'), 'handle': ni.get('handle')},
                   'deliver_by': of.get('deliver_by'), 'offer_expires_at': of.get('offer_expires_at'),
                   'terms_hash': of.get('terms_hash')},
+        # #271 (M-122): the freeze, its figures, the calls behind it and its plain words.
+        **({'note_freeze': {k: _d(out['note_freeze']).get(k) for k in (
+            'reason', 'frozen_units', 'held_for_backers', 'held_for_open_call', 'spendable_by_payer', 'calls', 'means')}}
+           if 'note_freeze' in out else {}),
         'cryptographic_proof': proof, 'accounting': accounting,
         'counterparty': {'id': cp.get('id'), 'handle': cp.get('handle'), 'operator_run': cp.get('operator_run')},
         **({'note_issuer_record': {k: nir.get(k) for k in ('id', 'handle', 'operator_run', 'claims_held', 'owes', 'net')}}

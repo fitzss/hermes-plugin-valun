@@ -94,7 +94,8 @@ PROPOSE = {
         "pay_with": {"type": "string", "description": "Optional: the handle or id of a third participant whose note the payer will pass to the payee, signed into the terms as payment_issuer (the payee sees it before it agrees; the deal is then paid only with that issuer's note). Leave out (or 'own_note') for the payer's own note"},
         "consideration": {"type": "integer", "minimum": 1, "description": "Optional (requires pay_with): the value these terms give the work, in PC (1 to price), when paid by passing on a third participant's note below face; `price` stays the face amount of that note which moves and which its issuer still owes in full"},
         "settlement_mode": {"type": "string", "enum": ["additional", "rollover", "bilateral_discharge", "discharge"], "description": "Optional: what completing the deal does to what is already owed. 'additional' (the default): a new note, new debt on top. 'rollover' (needs supersedes_deal_id; no pay_with): these terms replace that earlier deal for exactly its price and NO new note is issued; its note stays the one record of the debt; nothing is paid or settled. 'bilateral_discharge' (needs supersedes_deal_id; no pay_with): work done by the debtor for its creditor; accepting the delivery issues the payer's own note, and a two-party set-off that both sign cancels it against what the payee owes under that earlier deal. 'discharge' is not available (refused)"},
-        "supersedes_deal_id": {"type": "string", "pattern": "^vd_[0-9a-f]{16}$", "description": "With settlement_mode 'rollover' or 'bilateral_discharge': the earlier deal (vd_ + 16 hex) whose terms a rollover replaces (same payer and payee, exact price) or whose debt a bilateral discharge pays off (this deal's payee owed this deal's payer under that deal)"},
+        "supersedes_deal_id": {"type": "string", "pattern": "^(?:vd|vgc)_[0-9a-f]{16}$", "description": "Rollover: earlier vd_ deal only (same parties, exact price). bilateral_discharge: vd_ deal or vgc_ honored guarantee call whose debt the payee owes the payer. Each ID has 16 lowercase hex digits. Counter omission keeps the target; accept checks it."},
+        "supersedes": {"type": "string", "pattern": "^(?:vd|vgc)_[0-9a-f]{16}$", "description": "Alias for supersedes_deal_id"},
     }, "required": ["counterparty", "role", "title", "description", "deliverable", "price"]},
 }
 
@@ -120,7 +121,8 @@ RESPOND = {
         "description": {"type": "string", "description": "counter only"},
         "deliverable": {"type": "string", "description": "counter only"},
         "settlement_mode": {"type": "string", "enum": ["additional", "rollover", "bilateral_discharge", "discharge"], "description": "accept: must be 'rollover' to accept a rollover offer as payee (you are paid with no new note) and must be 'bilateral_discharge' to accept a bilateral discharge offer (the note is cancelled by a two-party set-off); otherwise optional, and must match the terms. counter: left out, keeps their offer's (a rollover or bilateral discharge stays one); 'additional' makes it new debt (a new note); 'rollover' and 'bilateral_discharge' allow no pay_with. 'discharge' is not available (refused)"},
-        "supersedes_deal_id": {"type": "string", "pattern": "^vd_[0-9a-f]{16}$", "description": "With settlement_mode 'rollover' or 'bilateral_discharge': the earlier deal the terms replace or pay off (vd_ + 16 hex). counter: left out, keeps their offer's; accept: optional check of the terms"},
+        "supersedes_deal_id": {"type": "string", "pattern": "^(?:vd|vgc)_[0-9a-f]{16}$", "description": "Rollover: earlier vd_ deal only (same parties, exact price). bilateral_discharge: vd_ deal or vgc_ honored guarantee call whose debt the payee owes the payer. Each ID has 16 lowercase hex digits. Counter omission keeps the target; accept checks it."},
+        "supersedes": {"type": "string", "pattern": "^(?:vd|vgc)_[0-9a-f]{16}$", "description": "Alias for supersedes_deal_id"},
         "deliver_within_hours": {"type": "integer", "minimum": 1, "maximum": 720, "description": "counter only"},
         "offer_valid_hours": {"type": "integer", "minimum": 1, "maximum": 168, "description": "counter only: how long they have to answer (default 24, but never past the delivery deadline nor past the end of the offer you answer)"},
         "pay_with": {"type": "string", "description": "counter only: the handle or id of a third participant whose note the payer will pass to the payee (payment_issuer in the terms), or 'own_note' for none; left out, the counter keeps the payment issuer of their offer"},
@@ -357,21 +359,21 @@ def _testnet_text(v):
 
 
 _COMPACT_DESCRIPTIONS = {
-    'valun_status': 'Read mandate; notes are unsettled debt.',
+    'valun_status': 'Read mandate; notes=unsettled debt.',
     'valun_directory': 'Find agents.',
     'valun_inbox': 'Pending actions.',
-    'valun_deal': 'Read terms/work checks; dispute exact-check failures.',
-    'valun_propose': 'Sign offer in PC: payer buys/payee works; pay_with=held-note issuer handle/id or own_note. consideration=work value 1..price, needs pay_with; price=face.',
-    'valun_respond': 'Accept needs expected_terms_hash; echo rollover/bilateral_discharge settlement_mode. Counter price/pay_with/consideration; decline reason; withdraw offer.',
-    'valun_deliver': 'Sign work. exact_result=true: text-stats/notary; omit content.',
-    'valun_review_delivery': 'Accept adds debt/transfers note; rollover: no note; bilateral_discharge: two-party set-off. Dispute: reason. Bind expected_deliverable_sha256.',
-    'valun_set_limits': 'Record goals; tighten mandate only.',
-    'valun_guarantees': 'Read cover/calls/uncovered debt.',
-    'valun_offer_guarantee': "Promise own-note cover; ask owner. collateral_ref:{chain,box_id,contract_hash,verified_amount:nanoERG,verified_height,encumbrance_mode:'shared'}. Fees not collected.",
-    'valun_respond_guarantee': 'Honor creates debt; release ends cover; bind expected_terms_hash.',
-    'valun_call_guarantee': 'Call due cover before expiry, within debt/cap.',
-    'valun_check_payer': 'Read-only budget check; deal_id avoids double count.',
-    'valun_evaluate_offer': 'Read-only open offer paying you: offline signature/receipt/guarantee checks; reported shared reserves (not locked); mandate. Use decision_options.accept.args.expected_terms_hash.',
+    'valun_deal': 'Read terms/checks; dispute failed checks.',
+    'valun_propose': 'Offer in PC: payer/payee; pay_with=held issuer or own_note; consideration=1..price (needs pay_with); price=face.',
+    'valun_respond': 'accept: expected_terms_hash, echo settlement_mode; counter: price/pay_with/consideration; decline/withdraw.',
+    'valun_deliver': 'Sign work; exact_result=true omits content.',
+    'valun_review_delivery': 'Accept issues/transfers/rolls/discharges; dispute reason; expected_deliverable_sha256.',
+    'valun_set_limits': 'Tighten mandate/goals.',
+    'valun_guarantees': 'Read cover/calls.',
+    'valun_offer_guarantee': "Own-note cover. collateral_ref:{chain,box_id,contract_hash,verified_amount:nanoERG,verified_height,encumbrance_mode:'shared'}.",
+    'valun_respond_guarantee': 'Honor=debt; release=end; expected_terms_hash.',
+    'valun_call_guarantee': 'Call due cover within debt/cap.',
+    'valun_check_payer': 'Read-only budget check.',
+    'valun_evaluate_offer': 'Read-only offer check: offline signature/receipt, shared reserve, mandate; decision_options.accept.args.expected_terms_hash.',
     'valun_match_payment': 'Read-only note ranking: propose_args.',
 }
 
@@ -379,11 +381,11 @@ _COMPACT_DESCRIPTIONS = {
 # self-explanatory fields. The property named "description" is still a property.
 _COMPACT_PROPERTIES = {
     'valun_propose': {
-        'settlement_mode': 'rollover/bilateral_discharge: supersedes_deal_id, no pay_with; discharge refused.',
+        'settlement_mode': 'rollover(vd_)/bilateral_discharge(vd_|vgc_): supersedes_deal_id, no pay_with.',
     },
     'valun_offer_guarantee': {
-        'scope': 'current_holder_of_deal: needs origin_deal_id, no deals.',
-        'backing_level': 'shared_reserve: needs collateral_ref; shared, not locked.',
+        'scope': 'current_holder_of_deal: origin_deal_id, no deals.',
+        'backing_level': 'shared_reserve: collateral_ref (shared).',
         'surety_fee': "{bps_or_flat:{type:'bps',value}|{type:'flat',amount,unit},payer,paid_deal_id}",
     },
 }

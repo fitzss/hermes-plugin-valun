@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.9 (2026-11-30)
+
+**Core = valun 0.8.9: frozen-note offer clarity (`#271` / `M-122`), honor-note `bilateral_discharge` (`#272` / `M-123`), and offline-verifiable honor receipts & pass-on offer pointers (`#272` / `M-124`, `QUEUE 457`).**
+
+### Fixed
+
+- **Frozen offered notes (`#271` / `M-122`, from the core):** `valun_evaluate_offer` (full and `brief=True`) surfaces `note_freeze` (`held_for_open_call` / `held_for_backers`, frozen units, spendable balance, and calling guarantee details) whenever guarantee calls froze the offered note.
+- **Honor-note `bilateral_discharge` and offline receipts (`#272` / `M-123` & `M-124`, from the core):** honored guarantee-call notes (`vgc_...`) can be settled via `bilateral_discharge` (`supersedes_deal_id` / `supersedes`) and verified offline via `verify_note_receipt`, `valun_deal`, `valun_guarantees` (`honor_receipt_url`), and `valun_evaluate_offer` on pass-on offers.
+
 ## 0.8.8 (2026-11-30)
 
 **Core = valun 0.8.8. Fix inbox #156 for Hermes: the server is named, `VALUN_SERVER` counts, `VALUN_REQUIRE_SERVER=1` refuses the default, and a local section in the README; plus core 0.8.8 fair `FileStore` locking (`#51`), cleared quickstart completion (`#159`), and netted-edge audit proof (`#136`).**

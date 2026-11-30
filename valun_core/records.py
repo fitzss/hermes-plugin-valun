@@ -227,6 +227,10 @@ def accept_prior(recs, pair, prior_note, my_pubkey, verify):
 # GET /deals/{id}/receipt, or a holder passing its own on). verify_note_receipt checks every signature in it over a
 # message it rebuilds itself, offline, and keeps apart what only the server says. It reads no network and does not raise
 # for a malformed receipt. The JavaScript verifyNoteReceipt is the same, check for check (shared test vectors).
+# M-124: the note a backer issued when it honored a guarantee call has no deal: its slice names the call (origin_deal_id
+# null, origin_call_id vgc_...; GET /deals/{vgc_...}/receipt), and in place of a deal agreement its origin holds the call's
+# honor record (origin.honor: the guarantee's signed terms, the caller's call and the backer's honor), or null when the
+# guarantee's parties keep it private.
 
 NOTE_RECEIPT_PROTOCOL = 'valun-note-receipt/1'
 NOTE_RECEIPT_BACKING = ('none', 'creditor_bound_not_portable', 'portable_guarantee_v2', 'portable_guarantee_v3',
@@ -266,6 +270,12 @@ NOTE_RECEIPT_LIMITS = (
 NOTE_RECEIPT_NO_AGREEMENT = (
     "The origin deal's agreement is not in this receipt: its two parties keep their deal's terms private, so nothing "
     "here shows that deal's price or payee, or that the issuer agreed to it.")
+# M-124: a receipt of a note a backer issued when it honored a guarantee call, without the call's honor record.
+NOTE_RECEIPT_NO_HONOR = (
+    "The guarantee call's honor record is not in this receipt: its parties keep it private, so nothing here shows which "
+    "guarantee or call issued this note, or the call's amount.")
+# The guarantee protocols whose calls a backer honors with its own note (M-124).
+HONOR_GUARANTEE_PROTOCOLS = ('valun-guarantee/1', 'valun-guarantee/2', 'valun-guarantee/3')
 _MAX_SAFE = 2 ** 53 - 1
 
 
@@ -340,6 +350,7 @@ class _Receipt:
         self.checks, self.errors, self.missing = [], [], []
         self.surety = None                      # a valun-guarantee/3 proof's terms, once its /3 fields check
         self.note_net = None                    # without the agreement: the tracker and unit the note names (M-115)
+        self.is_honor = False                   # M-124: the slice is of a note a backer issued honoring a guarantee call
 
     def check(self, name, ok, detail):
         self.checks.append({'check': name, 'ok': ok, 'detail': detail})
@@ -456,10 +467,98 @@ class _Receipt:
                            acceptor['pubkey'], acceptor['id'])
         return {'terms': terms, 'payer': payer, 'payee': payee, 'amount': amount}
 
+    def honor(self, honor):
+        """M-124: the honor record of the guarantee call that issued this note (the backer's note to the caller): the
+        guarantee's hash and both its statements, the caller's call and the backer's honor over the call id and amount, and
+        that it is this slice's call. Returns {terms, payer (the backer), payee (the caller), amount (the call's)}, as the
+        agreement of a deal's note, when its parties could be read."""
+        if honor is None:
+            self.check('origin.honor', None, 'not in this receipt (not disclosed)')
+            return None
+        if not isinstance(honor, dict):
+            self.check('origin.honor', False, 'it must be an object or null')
+            return None
+        g = honor.get('guarantee')
+        if not isinstance(g, dict) or any(g.get(k) is None for k in ('terms', 'terms_hash', 'offer_signature', 'accept_signature')):
+            self.check('origin.honor.guarantee', False, 'it must be {terms, terms_hash, offer_signature, accept_signature}')
+            return None
+        terms, h = self.signed_terms(g, 'origin.honor.guarantee')
+        if terms is None:
+            return None
+        issuer, holder, sl = self.issuer, self.holder, self.slice
+        protocol = terms.get('protocol')
+        backer, guaranteed, creditor = (self.party(terms, k) for k in ('backer', 'issuer', 'creditor'))
+        caller = self.party(honor, 'caller')
+        cap = terms.get('cap') if isinstance(terms.get('cap'), dict) else {}
+        cap_amount, call_amount, call_id = _positive(cap.get('amount')), _positive(honor.get('amount')), honor.get('call_id')
+        portable = terms.get('scope') == 'current_holder_of_deal'
+        problems = []
+        if protocol not in HONOR_GUARANTEE_PROTOCOLS:
+            problems.append('the guarantee terms are not valun-guarantee/1, /2 or /3')
+        if terms.get('network') != self.network:
+            problems.append('the guarantee names another network')
+        if call_id != sl['origin_call_id']:
+            problems.append('the honor record is of another call')
+        if not (backer and guaranteed and creditor) or len({x['id'] for x in (backer, guaranteed, creditor)}) != 3:
+            problems.append('backer, issuer and creditor must be three participants {id, pubkey}')
+        elif backer['id'] != issuer['id']:
+            problems.append("the guarantee's backer is not the receipt's issuer")
+        elif backer['pubkey'] != issuer['pubkey']:
+            problems.append("the issuer's key is not the one the guarantee names (replaced before the honor note was issued, "
+                            'or another note): nothing signed links them')
+        if not caller:
+            problems.append('caller must be {id, pubkey}')
+        else:
+            if backer and guaranteed and caller['id'] in (backer['id'], guaranteed['id']):
+                problems.append('the caller cannot be the backer or the guaranteed issuer')
+            if not portable and creditor and caller['id'] != creditor['id']:
+                problems.append('on a creditor-bound guarantee the caller must be its creditor')
+            if caller['id'] == holder['id'] and caller['pubkey'] != holder['pubkey']:
+                problems.append("the holder is the call's caller under another key than the call names")
+        if portable:
+            if (protocol not in ('valun-guarantee/2', 'valun-guarantee/3') or terms.get('covers') != 'issuer_payment_for_deal'
+                    or terms.get('allocation') != 'fifo' or not _match(r'vd_[0-9a-f]{16}', terms.get('origin_deal_id'))):
+                problems.append('a portable guarantee must be valun-guarantee/2 or /3 covering issuer_payment_for_deal '
+                                '(origin_deal_id vd_..., allocation fifo)')
+        elif (terms.get('scope') not in (None, 'creditor')
+              or terms.get('covers') not in ('issuer_debt_to_creditor', 'issuer_payment_for_deals')):
+            problems.append('a creditor-bound guarantee must cover issuer_debt_to_creditor or issuer_payment_for_deals')
+        if cap_amount is None or cap.get('unit') != sl['unit']:
+            problems.append("the guarantee cap is not a positive amount of the slice's unit")
+        if call_amount is None:
+            problems.append('the call amount must be a positive whole number')
+        elif cap_amount is not None and call_amount > cap_amount:
+            problems.append('the call amount exceeds the guarantee cap')
+        elif sl['amount'] > call_amount:
+            problems.append('the slice is larger than the honored call amount')
+        if not self.network_terms(terms, self.network):
+            problems.append("the tracker or denomination is not this network's")
+        self.check('origin.honor.parties_and_units', not problems,
+                   '; '.join(problems) or "the backer honored this call, in the slice's unit, on this network")
+        if protocol == 'valun-guarantee/3':
+            surety = self.vc.surety_problems(terms, self.network, sl['unit'])
+            self.check('origin.honor.surety_terms', not surety, '; '.join(surety) or 'the signed backing level, collateral reference and fee')
+        if not (backer and creditor and caller and call_amount is not None and _match(r'vgc_[0-9a-f]{16}', call_id)):
+            return None
+        if h is not None:
+            self.statement('origin.honor.guarantee.offer_signature', g.get('offer_signature'), 'guarantee-offer', h,
+                           backer['pubkey'], backer['id'])
+            self.statement('origin.honor.guarantee.accept_signature', g.get('accept_signature'), 'guarantee-accept', h,
+                           creditor['pubkey'], creditor['id'])
+            call = self.vc.statement('guarantee-call', h, call_id, str(call_amount)).encode('utf-8')
+            self.signature('origin.honor.call_signature', honor.get('call_signature'), call, caller['pubkey'],
+                           f'valun-pilot/guarantee-call/1 over the terms hash, call id and amount, by {caller["id"]}')
+            honored = self.vc.statement('guarantee-honor', h, call_id, str(call_amount)).encode('utf-8')
+            self.signature('origin.honor.honor_signature', honor.get('honor_signature'), honored, backer['pubkey'],
+                           f'valun-pilot/guarantee-honor/1 over the terms hash, call id and amount, by {backer["id"]}')
+        return {'terms': terms, 'payer': backer, 'payee': caller, 'amount': call_amount}
+
     def issuance(self, issuance, agreement):
         """The issuer's Basis note for the deal, over the message rebuilt with the agreement's tracker and unit; without the
         agreement, with the tracker and unit the note names (servers name them since M-115; they must be this network's).
-        An older server's note names neither, and cannot be checked without the agreement."""
+        An older server's note names neither, and cannot be checked without the agreement. M-124: for a note a backer
+        issued honoring a guarantee call, `agreement` is the call's honor record (honor), its guarantee naming the tracker
+        and unit."""
         if issuance is None:
             self.check('origin.issuance', None, 'not in this receipt (not disclosed)')
             return
@@ -473,6 +572,7 @@ class _Receipt:
             return
         named = 'tracker_nft_id' in issuance or 'denomination' in issuance
         net = {k: issuance.get(k) for k in ('tracker_nft_id', 'denomination')} if named else None
+        honor = self.is_honor
         problems = []
         if i != self.issuer['pubkey']:
             problems.append("the note is not under the issuer's key")
@@ -480,18 +580,23 @@ class _Receipt:
             problems.append("the tracker or denomination the note names is not this network's")
         if agreement:
             if i != agreement['payer']['pubkey'] or r != agreement['payee']['pubkey']:
-                problems.append("the note's keys are not the agreement's payer and payee")
+                problems.append("the note's keys are not the honor record's backer and caller" if honor
+                                else "the note's keys are not the agreement's payer and payee")
             if agreement['amount'] is not None and total < agreement['amount']:
-                problems.append("the pair's total is less than the deal's price")
+                problems.append("the pair's total is less than the honored call's amount" if honor
+                                else "the pair's total is less than the deal's price")
             if net and any(net[k] != agreement['terms'].get(k) for k in net):
-                problems.append('the note names another tracker or unit than the agreement')
+                problems.append('the note names another tracker or unit than the guarantee' if honor
+                                else 'the note names another tracker or unit than the agreement')
         elif self.slice['amount'] > total:
             problems.append("the slice is larger than the pair's total the note signs")
         self.check('origin.issuance.parties_and_units', not problems, '; '.join(problems) or (
-            "the note of the agreement's payer to its payee" if agreement else "the note of the receipt's issuer, at least the slice"))
+            ("the note of the guarantee's backer to the call's caller" if honor else "the note of the agreement's payer to its payee")
+            if agreement else "the note of the receipt's issuer, at least the slice"))
         terms = agreement['terms'] if agreement else net
         if terms is None:
-            self.check('origin.issuance.signature', None, 'the agreement that names its tracker and unit is missing')
+            self.check('origin.issuance.signature', None, 'the honor record that names its tracker and unit is missing' if honor
+                       else 'the agreement that names its tracker and unit is missing')
             return
         if not self.network_terms(terms, self.network):
             self.check('origin.issuance.signature', False, 'no tracker and unit to rebuild the note message with')
@@ -538,7 +643,7 @@ class _Receipt:
             if guaranteed['id'] != issuer['id'] or guaranteed['pubkey'] not in keys:
                 problems.append('it guarantees another issuer')
             if agreement and creditor['id'] != agreement['payee']['id']:
-                problems.append("its creditor is not the deal's payee")
+                problems.append("its creditor is not the call's caller" if self.is_honor else "its creditor is not the deal's payee")
         if cap_amount is None or cap.get('unit') != sl['unit']:
             problems.append("the cap is not a positive amount of the slice's unit")
         elif covered is not None and covered > min(sl['amount'], cap_amount):
@@ -547,7 +652,8 @@ class _Receipt:
             problems.append('due_at and expires_at must be ISO 8601 UTC times, due before expiry')
         if agreement:
             if any(terms.get(k) != agreement['terms'].get(k) for k in ('tracker_nft_id', 'denomination')):
-                problems.append("another tracker or unit than the deal's")
+                problems.append("another tracker or unit than the honored guarantee's" if self.is_honor
+                                else "another tracker or unit than the deal's")
         elif self.note_net:
             if any(terms.get(k) != v for k, v in self.note_net.items()):
                 problems.append("another tracker or unit than the note's")
@@ -580,10 +686,12 @@ class _Receipt:
             return
         terms = agreement['terms'] if agreement and self.network_terms(agreement['terms'], self.network) else self.note_net
         if not terms:
-            self.check(f'{name}.signatures', None, 'the agreement that names the tracker and unit is missing')
+            self.check(f'{name}.signatures', None, 'the honor record that names the tracker and unit is missing' if self.is_honor
+                       else 'the agreement that names the tracker and unit is missing')
             return
         if t.get('denomination') != terms['denomination']:
-            self.check(f'{name}.fields', False, "another unit than the deal's" if agreement else "another unit than the note's")
+            self.check(f'{name}.fields', False, ("another unit than the guarantee's" if self.is_honor else "another unit than the deal's")
+                       if agreement else "another unit than the note's")
             return
         nft, denomination = bytes.fromhex(terms['tracker_nft_id']), terms['denomination']
         issuer = bytes.fromhex(keys[0])
@@ -651,7 +759,8 @@ class _Receipt:
             contradictions.append('cover claimed as of a time after the signed expiry')
         original = attestation.get('holder_is_original_creditor')
         if agreement and isinstance(original, bool) and original != (holder['id'] == agreement['payee']['id']):
-            contradictions.append('holder_is_original_creditor contradicts the agreement')
+            contradictions.append('holder_is_original_creditor contradicts the honor record' if self.is_honor
+                                  else 'holder_is_original_creditor contradicts the agreement')
         observed = self.observation(backing, contradictions) if backing['type'] == 'portable_guarantee_v3' else None
         self.check('server_claims.consistent', not contradictions, '; '.join(contradictions) or 'no contradiction within the receipt')
         cover = None
@@ -682,16 +791,23 @@ class _Receipt:
         issuer, holder = self.person(receipt, 'issuer'), self.person(receipt, 'holder')
         sl = receipt.get('slice') if isinstance(receipt.get('slice'), dict) else {}
         amount, unit = _positive(sl.get('amount')), self.vc.NETWORKS[network]['unit']
-        ok = self.check('receipt.slice', amount is not None and _match(r'vd_[0-9a-f]{16}', sl.get('origin_deal_id'))
-                        and _match(r'vd_[0-9a-f]{16}|(?:seq|tin)_[0-9]{1,16}', sl.get('lot_id')) and sl.get('unit') == unit,
-                        f'a deal id, a lot id and a positive whole amount of {unit}')
+        # The note of a deal (origin_deal_id vd_..., no call), or (M-124) the note a backer issued when it honored a
+        # guarantee call (origin_deal_id null, origin_call_id vgc_...).
+        called = sl.get('origin_deal_id') is None and sl.get('origin_call_id') is not None
+        origin_ok = ((_match(r'vd_[0-9a-f]{16}', sl.get('origin_deal_id')) and sl.get('origin_call_id') is None)
+                     or (sl.get('origin_deal_id') is None and _match(r'vgc_[0-9a-f]{16}', sl.get('origin_call_id'))))
+        ok = self.check('receipt.slice', amount is not None and origin_ok
+                        and _match(r'(?:vd|vgc)_[0-9a-f]{16}|(?:seq|tin)_[0-9]{1,16}', sl.get('lot_id')) and sl.get('unit') == unit,
+                        f'a {"call" if called else "deal"} id, a lot id and a positive whole amount of {unit}')
         if not (issuer and holder and ok):
             return None, []
         if not self.check('receipt.issuer_is_not_holder', issuer['id'] != holder['id'] and issuer['pubkey'] != holder['pubkey'],
                           'nobody holds its own note'):
             return None, []
-        self.issuer, self.holder = issuer, holder
-        self.slice = {'lot_id': sl['lot_id'], 'origin_deal_id': sl['origin_deal_id'], 'amount': amount, 'unit': unit}
+        self.issuer, self.holder, self.is_honor = issuer, holder, called
+        self.slice = ({'lot_id': sl['lot_id'], 'origin_deal_id': None, 'origin_call_id': sl['origin_call_id'], 'amount': amount,
+                       'unit': unit} if called else
+                      {'lot_id': sl['lot_id'], 'origin_deal_id': sl['origin_deal_id'], 'amount': amount, 'unit': unit})
         origin, backing, attestation = receipt.get('origin'), receipt.get('backing'), receipt.get('server_attestation')
         chain = receipt.get('transfer_chain', [])
         if not self.check('receipt.shape', isinstance(origin, dict) and isinstance(backing, dict) and isinstance(attestation, dict)
@@ -702,7 +818,13 @@ class _Receipt:
             return None, []
         if not self.check('transfer_chain.length', len(chain) <= NOTE_RECEIPT_MAX_TRANSFERS, f'at most {NOTE_RECEIPT_MAX_TRANSFERS} transfers'):
             return None, []
-        agreement = self.agreement(origin.get('agreement'))
+        if called:
+            # M-124: an honor note has no deal agreement; its call's honor record stands in its place.
+            if origin.get('agreement') is not None:
+                self.check('origin.agreement', False, 'an honor receipt has no deal agreement (origin.agreement must be null)')
+            agreement = self.honor(origin.get('honor'))
+        else:
+            agreement = self.agreement(origin.get('agreement'))
         self.issuance(origin.get('issuance'), agreement)
         window = self.guarantee(backing, agreement) if kind in PORTABLE_BACKING else None
         for n, t in enumerate(chain):
@@ -731,13 +853,20 @@ class _Receipt:
             limits.append('Its backing stays with one creditor: it does not follow a transfer to you.')
         if kind in ('ergo_reserve', 'sats_htlc_lock'):
             limits.append('Reserve evidence has no verifier yet: it is unverified. Do not treat the note as funded.')
-        if origin.get('agreement') is None:
-            limits.append(NOTE_RECEIPT_NO_AGREEMENT)
-        if agreement and holder['id'] != agreement['payee']['id'] and not chain:
-            limits.append("No signature in this receipt shows how the units reached this holder (it is not the deal's payee).")
+        if called:
+            if origin.get('honor') is None:
+                limits.append(NOTE_RECEIPT_NO_HONOR)
+            if agreement and holder['id'] != agreement['payee']['id'] and not chain:
+                limits.append("No signature in this receipt shows how the units reached this holder (it is not the call's caller).")
+        else:
+            if origin.get('agreement') is None:
+                limits.append(NOTE_RECEIPT_NO_AGREEMENT)
+            if agreement and holder['id'] != agreement['payee']['id'] and not chain:
+                limits.append("No signature in this receipt shows how the units reached this holder (it is not the deal's payee).")
         if chain:
             limits.append('Transfer signatures prove those signatures, not that the tracker applied the transfers, nor that '
-                          "they carried this deal's units (FIFO provenance is the server's record).")
+                          + ("they carried this call's units" if called else "they carried this deal's units")
+                          + " (FIFO provenance is the server's record).")
         if attestation.get('signed') is not None and attestation.get('signed') is not False:
             limits.append("This version verifies no server signature: the server's statement counts as unsigned.")
         if claims['stale']:
@@ -754,8 +883,11 @@ def verify_note_receipt(receipt, now_ms=None):
     status: 'verified' (every piece of evidence it claims is there and checks), 'incomplete' (some is not there: an absent
     proof is unavailable, never valid) or 'invalid' (something is malformed, mismatched or does not verify). valid is
     status == 'verified'. instrument_verified (M-115): the signatures of the note itself verified, nothing failed, and
-    nothing is missing but the origin agreement (its two parties may keep their deal private): the issuer's note and,
-    for portable cover, the guarantee's hash and both signatures. signature_checks: [{check, ok (True, False, or None:
+    nothing is missing but the origin agreement (its two parties may keep their deal private) or, for the note a backer
+    issued honoring a guarantee call (M-124: slice.origin_call_id), the call's honor record (origin.honor, its parties'
+    to show): the issuer's note and, for portable cover, the guarantee's hash and both signatures. A disclosed honor
+    record is checked like an agreement: the guarantee's hash and offer and acceptance, the caller's call and the backer's
+    honor, each over the message rebuilt here. signature_checks: [{check, ok (True, False, or None:
     unavailable), detail}]. server_claims: what only the server says (None when the receipt cannot be read).
     reserve_proof: 'unavailable' (none in the receipt) or 'unverified' (reserve or HTLC evidence, or a signed shared
     reserve reference: no offline verifier). live_collateral_proven_offline is always False: signatures never show a
@@ -776,7 +908,7 @@ def verify_note_receipt(receipt, now_ms=None):
                   or (backing.get('type') == 'portable_guarantee_v3' and terms.get('backing_level') == 'shared_reserve'))
     passed = {c['check'] for c in report.checks if c['ok'] is True}
     portable = isinstance(backing.get('type'), str) and backing['type'] in PORTABLE_BACKING
-    instrument = (not report.errors and all(m.startswith('origin.agreement') for m in report.missing)
+    instrument = (not report.errors and all(m.startswith('origin.agreement') or m.startswith('origin.honor') for m in report.missing)
                   and 'origin.issuance.signature' in passed
                   and (not portable or all(f'backing.{k}' in passed for k in ('terms_hash', 'offer_signature', 'accept_signature'))))
     return {

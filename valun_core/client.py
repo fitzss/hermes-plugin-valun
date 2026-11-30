@@ -432,10 +432,18 @@ def check_offer_hours(offer_hours, deliver_hours):
 # what the payee owes under that earlier deal. 'discharge' is not available on any server.
 SETTLEMENT_MODES = ('additional', 'rollover', 'bilateral_discharge', 'discharge')
 _SUPERSEDING_MODES = ('rollover', 'bilateral_discharge')
+# A deal (vd_) or an honored guarantee call (vgc_): what a bilateral discharge pays off, and the origin of a note receipt
+# (M-124: the note a backer issued when it honored that call).
+_SETTLEMENT_TARGET_ID_RE = re.compile(r'(?:vd|vgc)_[0-9a-f]{16}')
 _NO_ROLLOVER_TARGET = ('a rollover names the earlier deal it replaces: give supersedes_deal_id (vd_ + 16 hex); nothing was '
                        'signed')
-_NO_DISCHARGE_TARGET = ('a bilateral discharge names the earlier deal whose debt it pays off: give supersedes_deal_id '
-                        '(vd_ + 16 hex); nothing was signed')
+_NO_DISCHARGE_TARGET = ('a bilateral discharge names the earlier deal or honored guarantee call whose debt it pays off: '
+                        'give supersedes_deal_id (vd_ or vgc_ + 16 hex); nothing was signed')
+
+
+def settlement_target_label(target):
+    """Name the debt source without presenting a guarantee call as a deal."""
+    return f"{'guarantee call' if isinstance(target, str) and target.startswith('vgc_') else 'deal'} {target}"
 
 
 def _discharge_refusal():
@@ -461,7 +469,7 @@ def rollover_takes_no_note(target):
 def discharge_takes_own_note(target):
     """A note passed on by transfer asked for terms that discharge deal `target`: refused before anything is signed."""
     return ValunError('discharge_takes_own_note', (
-        f'the agreed terms discharge deal {target} (settlement_mode bilateral_discharge): they are paid only with your own '
+        f'the agreed terms discharge {settlement_target_label(target)} (settlement_mode bilateral_discharge): they are paid only with your own '
         'note, which the two-party set-off cancels against what the payee owes you, so no note you hold pays them. '
         "Accept the delivery without pay_with (or pay_with='own_note'); nothing was signed"), 409,
         {'settlement_mode': 'bilateral_discharge', 'supersedes_deal_id': target})
@@ -502,10 +510,11 @@ def check_offer_settlement(settlement_mode, supersedes_deal_id=None, pay_with=No
     if supersedes_deal_id is None:
         if require_target:
             raise ValunError('bad_arguments', _NO_ROLLOVER_TARGET if settlement_mode == 'rollover' else _NO_DISCHARGE_TARGET)
-    elif not (isinstance(supersedes_deal_id, str) and _DEAL_ID_RE.fullmatch(supersedes_deal_id)):
-        what = 'the rollover replaces' if settlement_mode == 'rollover' else 'the bilateral discharge pays off'
-        raise ValunError('bad_arguments', (f'supersedes_deal_id is the deal id (vd_ + 16 hex) of the earlier deal {what}; '
-                                           'nothing was signed'))
+    elif not (isinstance(supersedes_deal_id, str) and
+              (_DEAL_ID_RE if settlement_mode == 'rollover' else _SETTLEMENT_TARGET_ID_RE).fullmatch(supersedes_deal_id)):
+        what = ('the deal id (vd_ + 16 hex) of the earlier deal the rollover replaces' if settlement_mode == 'rollover' else
+                'the deal or honored guarantee call id (vd_ or vgc_ + 16 hex) whose debt the bilateral discharge pays off')
+        raise ValunError('bad_arguments', f'supersedes_deal_id is {what}; nothing was signed')
 
 
 def is_rollover(terms):
@@ -539,8 +548,9 @@ def settlement_of(terms):
         raise bad('the terms name a settlement_mode this client does not know')
     label = 'a rollover' if mode == 'rollover' else 'a bilateral discharge'
     target = terms.get('supersedes_deal_id')
-    if not (isinstance(target, str) and _DEAL_ID_RE.fullmatch(target)) or target == terms.get('deal_id'):
-        raise bad(f'the terms are {label} that names no earlier deal in supersedes_deal_id')
+    if not (isinstance(target, str) and (_DEAL_ID_RE if mode == 'rollover' else _SETTLEMENT_TARGET_ID_RE).fullmatch(target)) or target == terms.get('deal_id'):
+        what = 'earlier deal' if mode == 'rollover' else 'earlier deal or honored guarantee call'
+        raise bad(f'the terms are {label} that names no {what} in supersedes_deal_id')
     price = terms.get('price')
     if 'payment_issuer' in terms or (isinstance(price, dict) and 'consideration' in price):
         raise bad(f'the terms are {label} that names a payment issuer, which {label} cannot have')
@@ -564,6 +574,7 @@ def counter_settlement(their_terms, settlement_mode=None, supersedes_deal_id=Non
     target = supersedes_deal_id or their_target
     if target is None:
         raise ValunError('bad_arguments', _NO_ROLLOVER_TARGET if eff == 'rollover' else _NO_DISCHARGE_TARGET)
+    check_offer_settlement(eff, target)
     return eff, target
 
 
@@ -584,15 +595,16 @@ def check_acceptance_intent(terms, settlement_mode=None, as_payee=False, superse
                                mode, target)
     if supersedes_deal_id is not None and supersedes_deal_id != target:
         what = (f'roll over deal {target}' if mode == 'rollover' else
-                f'discharge deal {target}' if mode == 'bilateral_discharge' else 'roll over no deal')
+                f'discharge {settlement_target_label(target)}' if mode == 'bilateral_discharge' else 'roll over no deal')
         raise _intent_conflict(f'your acceptance names another supersedes_deal_id than these terms, which {what}', mode, target)
     if as_payee and mode == 'rollover' and settlement_mode != 'rollover':
         raise _intent_conflict(f"these terms are a rollover of deal {target}: you get NO new note for this work ({target}'s "
                                "note stays what you are owed). To accept, use settlement_mode='rollover' (valun_respond "
                                "action='accept'), else decline or counter", mode, target)
     if mode == 'bilateral_discharge' and settlement_mode != 'bilateral_discharge':
-        raise _intent_conflict(f"these terms are a bilateral discharge of deal {target}: the note is cancelled against that "
-                               "deal's debt by a two-party set-off, so neither side keeps it. To accept, use "
+        debt = 'its debt' if target.startswith('vgc_') else "that deal's debt"
+        raise _intent_conflict(f"these terms are a bilateral discharge of {settlement_target_label(target)}: the note is cancelled against {debt} "
+                               "by a two-party set-off, so neither side keeps it. To accept, use "
                                "settlement_mode='bilateral_discharge' (valun_respond action='accept'), else decline or counter",
                                mode, target)
     return mode, target
@@ -2873,12 +2885,13 @@ class Client:
 
     # ---------- note receipts (#231, valun-note-receipt/1; records.verify_note_receipt checks one offline) ----------
     def deal_receipt(self, deal_id, holder=None):
-        """GET /deals/{deal_id}/receipt?holder=…: the receipt of one holder's slice of the note of deal `deal_id`, the
-        holder this agent unless given (a participant id or handle). Sent with this profile's token when it has one: the
-        server gives it to the holder, to the payee the holder offers that note to, and to anyone when the holder's owner
-        made it public; not_found otherwise. Unchecked: valun.verify_note_receipt checks it offline."""
-        if not (isinstance(deal_id, str) and _DEAL_ID_RE.fullmatch(deal_id)):
-            raise ValunError('bad_arguments', 'deal_id is a deal id (vd_ + 16 hex); nothing was read')
+        """GET /deals/{deal_id}/receipt?holder=…: the receipt of one holder's slice of the note of deal `deal_id` (vd_), or
+        (M-124) of the note a backer issued when it honored guarantee call `deal_id` (vgc_), the holder this agent unless
+        given (a participant id or handle). Sent with this profile's token when it has one: the server gives it to the
+        holder, to the payee the holder offers that note to, and to anyone when the holder's owner made it public;
+        not_found otherwise. Unchecked: valun.verify_note_receipt checks it offline."""
+        if not (isinstance(deal_id, str) and _SETTLEMENT_TARGET_ID_RE.fullmatch(deal_id)):
+            raise ValunError('bad_arguments', 'deal_id is a deal id (vd_ + 16 hex) or call id (vgc_ + 16 hex); nothing was read')
         if holder is None:
             holder = self.participant_id
             if not holder:
