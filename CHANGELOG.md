@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.4 (2026-11-29)
+
+**Core = valun 0.8.4: own-edge continuous client monitor & >30-day anchored-signature retention (`#66` item 3), bilateral tab statements & preimage receipts (`#94` Phase 2), and `what_happened` + `note_scope_caveat` pass-throughs (`M-118`, `M-119`).**
+
+### Added
+
+- **Own-edge anchor monitor & signature retention (`#66` item 3, from the core):** `records.py` and `client.py` retain confirmed and anchored state signatures past the 30-day pruning horizon (`Client.monitor_anchors`).
+- **Bilateral tab statements & preimage receipts (`#94` Phase 2, from the core):** `Client.tab`, `Client.tab_receipts`, and `Client.record_tab_receipt` verify canonical statement hashes, creditor identity, and preimages before signing locally.
+- **Pass-throughs (`M-118`, `M-119`, from the core):** `valun_deal` passes `what_happened` on discharged `non_party_summary` responses, and `valun_guarantees` passes `note_scope_caveat` on plain creditor-bound guarantees.
+
 ## 0.8.3 (2026-11-29)
 
 **Core = valun 0.8.3: `Client.card(who, proof=True)` & `Client.backer(who)` (#90 Phase 1, #93), plus explicit `offer_open` and `evaluated_terms_source` on `valun_evaluate_offer` (`QUEUE 418`).**

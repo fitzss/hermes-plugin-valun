@@ -12,8 +12,8 @@ records['paid_deals'] (the one key that is not a pair; novation.PAID_DEALS_KEY) 
            or write it: no pair key can equal 'paid_deals'.
 EdgeState  {'total', 'timestamp', 'signature'}: the edge's note as last confirmed applied on the Basis tracker. The
            signature is the issuer's: the tracker stores the issuer's new signature for notes, transfers and set-offs.
-           A confirmed state drops its signature 30 days after its timestamp (the client's pruning, design 11): it is
-           then {'total', 'timestamp'}, which is all that is compared later.
+           The latest confirmed state and states seen anchored retain their issuer signatures for the own-edge
+           monitor. Superseded states live in the edge's history; only unanchored historical signatures expire.
 entry      {'total', 'timestamp', 'kind', 'ref', 'direction', 'signed_at'}: something this client signed for the edge
            whose outcome is not known yet. kind: 'note' (a credit note) or a novation kind such as 'transfer' or
            'setoff'; ref: the deal, transfer or set-off id; direction: 'out' when this client is the edge's issuer,
@@ -51,7 +51,12 @@ def edge_state(s):
     if not isinstance(s, dict) or not _nat(s.get('total')) or not _nat(s.get('timestamp')) \
             or not isinstance(s.get('signature'), str) or not s['signature']:
         raise ValueError('an edge state is {total, timestamp, signature}: two whole numbers and a signature')
-    return {'total': s['total'], 'timestamp': s['timestamp'], 'signature': s['signature']}
+    out = {'total': s['total'], 'timestamp': s['timestamp'], 'signature': s['signature']}
+    a = s.get('anchored')
+    if isinstance(a, dict) and isinstance(a.get('box_id'), str) and re.fullmatch('[0-9a-f]{64}', a['box_id']) \
+            and _nat(a.get('height')):
+        out['anchored'] = dict(a)
+    return out
 
 
 def get(recs, pair):
@@ -128,13 +133,36 @@ def _apply(recs, pair, st):
     cur = e['confirmed']
     if cur is not None and _nat(cur.get('timestamp')) and st['timestamp'] < cur['timestamp']:
         return e, None, [], False               # older than what is confirmed: nothing changes
+    if cur is not None:
+        if (cur.get('total'), cur.get('timestamp')) == (st['total'], st['timestamp']):
+            if 'anchored' in cur and 'anchored' not in st:
+                st['anchored'] = dict(cur['anchored'])
+        else:
+            history = e.setdefault('history', [])
+            if not isinstance(history, list):
+                raise ValueError('an edge history is a list of confirmed states')
+            if not any(isinstance(h, dict) and (h.get('total'), h.get('timestamp')) ==
+                       (cur.get('total'), cur.get('timestamp')) for h in history):
+                history.append(dict(cur))
     match = next((p for p in e['pending'] if isinstance(p, dict)
                   and p.get('total') == st['total'] and p.get('timestamp') == st['timestamp']), None)
+    if match is not None and isinstance(match.get('anchored'), dict) and 'anchored' not in st:
+        st['anchored'] = dict(match['anchored'])
     keep, dropped = [], []
     for p in e['pending']:
         if isinstance(p, dict) and _nat(p.get('timestamp')) and p['timestamp'] > st['timestamp']:
             keep.append(p)                      # may still apply later
         elif p is not match:
+            if isinstance(p, dict) and isinstance(p.get('anchored'), dict) and _nat(p.get('total')) \
+                    and _nat(p.get('timestamp')) and isinstance(p.get('signature'), str) and p['signature']:
+                anchored = edge_state(p)
+                if 'anchored' in anchored:
+                    history = e.setdefault('history', [])
+                    if not isinstance(history, list):
+                        raise ValueError('an edge history is a list of confirmed states')
+                    if not any(isinstance(h, dict) and (h.get('total'), h.get('timestamp')) ==
+                               (p['total'], p['timestamp']) for h in history):
+                        history.append(anchored)
             dropped.append(p)                   # at or before the confirmed state: it can never apply
     e['confirmed'], e['pending'] = st, keep
     return e, match, dropped, True

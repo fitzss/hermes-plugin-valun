@@ -43,6 +43,10 @@ UNIT = 'PC'
 #   valun-pilot-1    PC: synthetic credits on a pilot tracker with no chain.
 #   valun-testnet-1  nanoERG on Ergo TESTNET (test coins, no monetary value): ERG-denominated Basis notes.
 NETWORKS = {'valun-pilot-1': {'unit': 'PC', 'scale': 1}, 'valun-testnet-1': {'unit': 'nanoERG', 'scale': 1_000_000}}
+TAB_PROTOCOL = 'valun-tab-statement/1'
+TAB_RECEIPT_PROTOCOL = 'valun-tab-receipt/1'
+TAB_RECEIPT_PREFIX = 'valun-pilot/tab-receipt/1\n'
+TAB_RAILS = ('lightning-regtest', 'lightning-signet', 'ergo-testnet', 'testnet-ack')
 
 
 def amount_text(n, unit=UNIT):
@@ -110,7 +114,7 @@ def retired_pilot(state, server_network):
 #             sandbox_next_steps then stays done (agent.TOUR_DONE_KEY).
 CORE_STATE_KEYS = ('issued', 'records', 'signed', 'novated_edges', 'transfer_attempts', 'approved_payments', 'consent_policy',
                    'consent_loop', 'consents_last_run_ms', 'consent_log', 'pins', 'journal_seq', 'consents_last_safe_run_ms',
-                   'consent_roles_declared', 'guarantee_honors', 'sandbox_tour_done', 'subrogations')
+                   'consent_roles_declared', 'guarantee_honors', 'sandbox_tour_done', 'subrogations', 'anchor_consents')
 # Timestamp residues (ts mod 1000) the v3 tracker keeps for other operations: an ordinary note never uses them.
 RESERVED_MS_FROM = 995
 
@@ -150,7 +154,7 @@ _PUBLIC_ROUTES = ('/pilot/v1/info', '/pilot/v1/participants', '/pilot/v1/ledger'
                   '/pilot/v1/join-sandbox', '/pilot/v1/enroll')
 CONSENT_LOG_MAX = 100                         # process_consents() keeps the last 100 decisions in consent_log
 RECORDS_KEEP_MS = 7 * 24 * 3600 * 1000        # what did not apply is dropped after 7 days (design 11)
-SIGNATURES_KEEP_MS = 30 * 24 * 3600 * 1000    # a confirmed (applied) state keeps its signature 30 days (design 11)
+SIGNATURES_KEEP_MS = 30 * 24 * 3600 * 1000    # unanchored historical signatures expire; monitor baselines stay
 ATTEMPT_OUTCOMES = ('not_applied', 'applied')  # what the owner can decide about a payment attempt (decision D-2 d)
 # The owner's resolution of a payment attempt (decision D-2 d; resolution_plan, resolve_attempt). The server resolves
 # only a transfer it holds as UNRESOLVED_TRANSFER (POST /owner/deals/{vd}/attempts/{vt}/resolve, an owner note of at
@@ -2473,6 +2477,117 @@ class Client:
     def ledger(self):
         return self.request('GET', '/pilot/v1/ledger', auth=False)
 
+    # ---------- bilateral tabs (off-tracker acknowledgments) ----------
+    @staticmethod
+    def _tab_who(who):
+        if not isinstance(who, str) or not who.strip():
+            raise ValunError('bad_arguments', 'name the tab counterparty by handle or participant id')
+        return who.strip()
+
+    @staticmethod
+    def _tab_statement(view):
+        """Copy and hash a tab response, or a caller-supplied raw statement, before signing any receipt."""
+        if not isinstance(view, dict):
+            raise ValunError('invalid_statement', 'a tab statement object is required; nothing was signed')
+        wrapped = 'statement' in view
+        value = view.get('statement') if wrapped else view
+        if not isinstance(value, dict) or value.get('protocol') != TAB_PROTOCOL:
+            raise ValunError('invalid_statement', 'a valun-tab-statement/1 statement is required; nothing was signed')
+        value = copy.deepcopy(value)
+        try:
+            digest = sha256_hex(canonical(value))
+        except (ValunError, TypeError, ValueError, RecursionError):
+            raise ValunError('invalid_statement', 'the tab statement is not canonical JSON; nothing was signed') from None
+        if wrapped and view.get('statement_hash') != digest:
+            raise ValunError('invalid_statement', 'the tab statement does not match statement_hash; nothing was signed')
+        return value, digest
+
+    def tab(self, who):
+        """Read a bilateral tab and verify its canonical statement hash. No tracker state is changed."""
+        query = urllib.parse.urlencode({'with': self._tab_who(who)})
+        result = self.request('GET', f'/pilot/v1/tabs?{query}')
+        if not isinstance(result, dict) or 'statement' not in result:
+            raise ValunError('invalid_statement', 'the server returned no tab statement')
+        self._tab_statement(result)
+        return result
+
+    def tab_receipts(self, who):
+        """Read the signed off-tracker acknowledgments between this participant and `who`."""
+        query = urllib.parse.urlencode({'with': self._tab_who(who)})
+        return self.request('GET', f'/pilot/v1/tabs/receipts?{query}')
+
+    def record_tab_receipt(self, who, amount, rail, proof=None, statement=None, timestamp=None):
+        """Acknowledge satisfaction as the current creditor, using the server's exact tab-receipt protocol.
+
+        `statement` may be the verified response of tab(), or its raw statement. A preimage check proves only its
+        hash, not a payment's rail, amount or finality. This receipt never retires a tracker claim.
+        """
+        if rail in ('bitcoin-mainnet', 'lightning-mainnet'):
+            raise ValunError('mainnet_rail_disabled', 'mainnet tab receipts are disabled; nothing was signed')
+        if rail not in TAB_RAILS:
+            raise ValunError('bad_arguments', 'rail must be an allowed test rail; nothing was signed')
+        if not (isinstance(amount, int) and not isinstance(amount, bool) and 1 <= amount <= nv.MAX_SAFE_INTEGER):
+            raise ValunError('bad_arguments', 'amount must be a positive safe integer; nothing was signed')
+        who = self._tab_who(who)
+        proof = {} if proof is None else copy.deepcopy(proof)
+        if not isinstance(proof, dict):
+            raise ValunError('invalid_proof', 'proof must be a JSON object; nothing was signed')
+        try:
+            canonical(proof)
+        except (ValunError, TypeError, ValueError, RecursionError):
+            raise ValunError('invalid_proof', 'proof must be canonical JSON; nothing was signed') from None
+        if 'preimage' in proof or 'payment_hash' in proof:
+            if not all(isinstance(proof.get(k), str) and re.fullmatch(r'[0-9a-f]{64}', proof[k])
+                       for k in ('preimage', 'payment_hash')):
+                raise ValunError('invalid_proof', 'preimage and payment_hash must both be 64 lowercase hex characters; '
+                                                'nothing was signed')
+            if sha256_hex(bytes.fromhex(proof['preimage'])) != proof['payment_hash']:
+                raise ValunError('invalid_preimage', 'sha256(preimage) does not match payment_hash; nothing was signed')
+        view = self.tab(who) if statement is None else statement
+        exact, digest = self._tab_statement(view)
+        residual = exact.get('residual')
+        if not isinstance(residual, dict) or not self.participant_id \
+                or residual.get('creditor_id') != self.participant_id \
+                or (isinstance(view.get('settleable_residual'), dict)
+                    and view['settleable_residual'].get('direction') != 'they_owe'):
+            raise ValunError('wrong_creditor', 'only the tab creditor may acknowledge satisfaction; nothing was signed', 403)
+        parties = [exact.get('party_a'), exact.get('party_b')]
+        other = next((p for p in parties if isinstance(p, dict) and p.get('id') == residual.get('issuer_id')), None)
+        creditor = next((p for p in parties if isinstance(p, dict) and p.get('id') == self.participant_id), None)
+        if other is None or creditor is None or other['id'] == self.participant_id \
+                or who.lower() not in (other['id'], str(other.get('handle', '')).lower()):
+            raise ValunError('invalid_statement', 'the statement is not this bilateral tab; nothing was signed')
+        if residual.get('creditor_pubkey') != self.pubkey or creditor.get('pubkey') != self.pubkey:
+            raise ValunError('key_changed', 'the statement does not name this creditor key; fetch a new tab', 409)
+        err = _network_problem(self.network, exact)
+        if err:
+            raise err
+        self._check_pins(exact.get('tracker_nft_id'), exact.get('denomination'))
+        capacity = view.get('settleable_residual')
+        available = capacity.get('amount') if isinstance(capacity, dict) else \
+            None if 'settleable_residual' in view else residual.get('amount')
+        if not all(isinstance(n, int) and not isinstance(n, bool) and amount <= n <= nv.MAX_SAFE_INTEGER
+                   for n in (available, residual.get('amount'))):
+            raise ValunError('exceeds_settleable_residual', 'amount exceeds the unheld, unreceipted residual; nothing was signed')
+        if view.get('receipt_reconciliation_required') is True:
+            raise ValunError('receipt_reconciliation_required', 'earlier receipts require reconciliation before another '
+                                                               'acknowledgment; nothing was signed', 409)
+        stamp = datetime.fromtimestamp(time.time(), timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z') \
+            if timestamp is None else timestamp
+        stamp_ms, as_of_ms = _iso_to_ms(stamp), _iso_to_ms(exact.get('as_of'))
+        if stamp_ms is None or as_of_ms is None \
+                or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z', stamp) \
+                or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z', exact['as_of']) \
+                or as_of_ms > stamp_ms or stamp_ms > int(time.time() * 1000):
+            raise ValunError('invalid_statement', 'receipt timestamp must be UTC milliseconds, after the statement and '
+                                                  'not in the future; nothing was signed')
+        receipt = {'protocol': TAB_RECEIPT_PROTOCOL, 'statement_hash': digest, 'issuer_id': other['id'],
+                   'creditor_id': self.participant_id, 'amount': amount, 'rail': rail, 'proof': proof, 'timestamp': stamp}
+        receipt_hash = sha256_hex(canonical(receipt))
+        signature = self._sign(TAB_RECEIPT_PREFIX + receipt_hash)
+        return self.request('POST', '/pilot/v1/tabs/receipts',
+                            {'statement': exact, 'receipt': receipt, 'signature': signature})
+
     def set_limits(self, body):
         """Record limits and goals the owner gave this agent; the server keeps them within the owner's mandate."""
         return self.request('PUT', '/pilot/v1/limits', body)
@@ -3460,6 +3575,8 @@ class Client:
         confirmed and its deal recorded as paid. completion_awaiting_owner, issuing_note: it stays pending. Any other
         answer, or a refusal (4xx): the pending entry is forgotten (a bound note's payment attempt stays until it is
         dead, decision D-1). No answer (unreachable, 5xx): it stays pending, since the outcome is not known."""
+        self._settle(lambda state: records.note_signature(_records_in(state), pair, note['total'], note['timestamp'],
+                                                         deal_id, note['signature']))
         def forget(state):
             records.remove_pending(_records_in(state), pair, note['total'], note['timestamp'], deal_id)
         try:
@@ -3806,6 +3923,7 @@ class Client:
                         if tid:
                             self._settle(lambda state, a=a: self._note_attempt_id(state, a, tid))
                         return ex['deal'] if isinstance(ex.get('deal'), dict) else self.deal(deal_id)
+                    self._settle(lambda state, a=a: self._forget_anchor_attempt(state, a))
                     if e.code == 'transfer_stale' and not retry:
                         fresh = ex.get('template')
                         tpl = fresh if isinstance(fresh, dict) else self.transfer_template(deal_id, issuer_id)
@@ -3825,6 +3943,7 @@ class Client:
                                                          a['timestamp']))
             elif status == 'payment_due':
                 self._settle(forget)
+                self._settle(lambda state, a=a: self._forget_anchor_attempt(state, a))
             return view
 
     @staticmethod
@@ -3837,6 +3956,24 @@ class Client:
             if isinstance(x, dict) and all(x.get(k) == attempt[k] for k in ('route', 'edge', 'total', 'timestamp')) \
                     and not x.get(key):
                 x[key] = attempt_id
+        packages = state.get('anchor_consents')
+        if key == 'attempt_id' and isinstance(packages, dict):
+            old_id = f"quote:{attempt.get('quote_digest')}:{attempt.get('timestamp')}"
+            package = packages.pop(old_id, None)
+            if isinstance(package, dict):
+                package['id'] = attempt_id
+                packages[attempt_id] = package
+
+    @staticmethod
+    def _forget_anchor_attempt(state, attempt):
+        packages = state.get('anchor_consents')
+        if isinstance(packages, dict):
+            for key, package in list(packages.items()):
+                if isinstance(package, dict) and package.get('kind') == 'transfer' and any(
+                        isinstance(e, dict) and records.pair_key(e.get('issuer_pubkey'), e.get('recipient_pubkey')) == attempt.get('edge')
+                        and (e.get('total'), e.get('timestamp')) == (attempt.get('total'), attempt.get('timestamp'))
+                        for e in package.get('edges', [])):
+                    del packages[key]
 
     @staticmethod
     def _held_approval(view, kind):
@@ -3925,6 +4062,7 @@ class Client:
                 a['server_ended'] = {'state': _server_word(st), 'approval_id': aid,
                                      'at': at if _iso_to_ms(at) is not None else None}
                 records.remove_pending(_records_in(state), a['edge'], a['total'], a['timestamp'], deal_id)
+                self._forget_anchor_attempt(state, a)
                 found.append({k: a[k] for k in ('route', 'edge', 'total', 'timestamp', 'server_ended')})
         try:
             self._update(apply)
@@ -3987,6 +4125,13 @@ class Client:
                 'completion_signature': self._sign(statement('complete', deal['terms_hash'], deal['deliverable_sha256'])),
                 'pay_signature': self._sign(nv.pay_statement(deal['deal_id'], q)),
                 'signatures': {slot: self._sign_message(m) for slot, m in msgs.items()}}
+        issuer, payer, payee_key = (tpl[k]['pubkey'] for k in ('issuer', 'payer', 'payee'))
+        package = {'kind': 'transfer', 'id': f"quote:{q}:{tpl['timestamp']}", 'tracker_nft_id': tpl['tracker_nft_id'],
+                   'denomination': tpl['denomination'], 'edges': [
+                       {'edge': f'{issuer}>{recipient}', 'before': tpl[side]['before'],
+                        'new_total': tpl[side]['new_total'], 'timestamp': tpl['timestamp']}
+                       for side, recipient in (('from_edge', payer), ('to_edge', payee_key))]}
+        self._update(lambda state: self._keep_anchor_consent(state, package, body['signatures'], r['to_sign']))
         return r, body
 
     def _names_payer(self, issuer, payer_id, check_directory=False):
@@ -4429,6 +4574,7 @@ class Client:
         for a in lst if isinstance(lst, list) else []:
             if isinstance(a, dict) and a.get('route') == 'transfer' and isinstance(a.get('edge'), str):
                 records.remove_pending(recs, a['edge'], a.get('total'), a.get('timestamp'), deal_id)
+                Client._forget_anchor_attempt(state, a)
 
     # ---------- circulating credit: consents (PROTOCOL.md 15.3, 18.9; design 6.6) ----------
     def consents(self):
@@ -4511,6 +4657,7 @@ class Client:
             if not isinstance(items, list):
                 raise ValunError('bad_response', 'GET /consents did not answer {consents: [...]}')
             self._subrogations_resolved(data)
+            self._anchor_consents_resolved(data)
             if any(not skipped(item) for item in items):
                 mandate = _mandate_of(self.me())
                 run = {'deals': {}, 'edges': None, 'read': False, 'issuer_ids': None}
@@ -4613,6 +4760,8 @@ class Client:
         # fix inbox #86: the records keep, with each new state written ahead, the signature made over it (before it is
         # sent, as the write-ahead itself), so they show the after-state this client signed whatever the answer
         self._settle(lambda state: self._keep_signatures(state, r['write_ahead']['pending'], sigs))
+        if len(item['edges']) >= 2:
+            self._update(lambda state: self._keep_anchor_consent(state, item, sigs, r['to_sign']))
         try:
             ans = self.submit_consent(item['id'], sigs, revisions)
         except ValunError as e:
@@ -4621,11 +4770,14 @@ class Client:
             # stay (fix inbox #86, review: two runs at once lost the signatures --mine proves a netted edge by)
             if e.status is not None and 400 <= e.status < 500 and e.code != 'already_signed':
                 self._settle(lambda state: self._forget_pending(state, r['write_ahead']['pending']))
+                self._settle(lambda state: state.get('anchor_consents', {}).pop(item['id'], None))
             code = _server_word(e.code)
             return 'waiting', self._consent_entry(item, r, error=code,
                                                   reason=f'the server did not take the signatures{_said(code)}; tried '
                                                          'again on a later run')
         answer = _server_word(ans.get('state')) if isinstance(ans, dict) else None
+        if answer in NEVER_APPLIED_TRANSFER:
+            self._settle(lambda state: state.get('anchor_consents', {}).pop(item['id'], None))
         rejected = [{'slot': x['slot'] if isinstance(x.get('slot'), str) and x['slot'] in sigs else None,
                      'code': _server_word(x.get('code')),
                      'revision': x.get('revision') if _nat(x.get('revision')) else None}
@@ -4643,6 +4795,7 @@ class Client:
         if answer == 'applied' and sw:               # fix inbox #139: the call is subrogated; never sign it again
             self._settle(lambda st: _guarded(nv.mark_subrogated, st, sw['call_id'], item['id']))
         if rejected:
+            self._settle(lambda state: state.get('anchor_consents', {}).pop(item['id'], None))
             return 'waiting', self._consent_entry(item, r, code='stale_revision', state=answer, rejected=rejected,
                                                   reason='an edge was regenerated while you signed; it is signed again on a later run')
         return 'signed', self._consent_entry(item, r, state=answer, rejected=[])
@@ -4769,6 +4922,41 @@ class Client:
         return e
 
     @staticmethod
+    def _keep_anchor_consent(state, item, sigs, to_sign):
+        """Retain the whole validated package and our signatures before it leaves this client."""
+        denomination = item['denomination']
+        edges = []
+        for e in item['edges']:
+            issuer, recipient = nv.parse_edge(e['edge'])
+            before = e.get('before')
+            edges.append({'issuer_pubkey': issuer, 'recipient_pubkey': recipient, 'denomination': denomination,
+                          'before_total': before['total'] if before is not None else 0,
+                          'total': e['new_total'], 'timestamp': e['timestamp']})
+        packages = _dict_in(state, 'anchor_consents')
+        old = packages.get(item['id'])
+        package = {'kind': item['kind'], 'id': item['id'], 'edges': edges,
+                   'before_states': [copy.deepcopy(e.get('before')) for e in item['edges']],
+                   'signer_pubkey': state.get('pubkey'), 'tracker_nft_id': item['tracker_nft_id'],
+                   'denomination': denomination, 'to_sign': copy.deepcopy(to_sign), 'signatures': dict(sigs)}
+        if isinstance(old, dict) and old.get('edges') == edges:
+            package['signatures'] = {**old.get('signatures', {}), **sigs}
+            by_slot = {x[0]: x for x in old.get('to_sign', [])}
+            by_slot.update({x[0]: x for x in to_sign})
+            package['to_sign'] = list(by_slot.values())
+        packages[item['id']] = package
+
+    def _anchor_consents_resolved(self, data):
+        resolved = data.get('recently_resolved', []) if isinstance(data, dict) else []
+        def apply(state):
+            packages = state.get('anchor_consents')
+            if not isinstance(packages, dict):
+                return
+            for item in resolved if isinstance(resolved, list) else []:
+                if isinstance(item, dict) and item.get('state') in NEVER_APPLIED_TRANSFER:
+                    packages.pop(item.get('id'), None)
+        self._settle(apply)
+
+    @staticmethod
     def _forget_pending(state, pending):
         recs = _records_in(state)
         for p in pending:
@@ -4887,6 +5075,157 @@ class Client:
         return {**out, 'tx_id': (sub or {}).get('tx_id') or out['tx_id'], 'explorer': (sub or {}).get('explorer') or out['explorer']}
 
     # ---------- circulating credit: my edges (PROTOCOL.md 18.14; design 6.1, 11) ----------
+    def monitor_anchors(self, snapshots, now_ms=None, anchoring=None):
+        """Check supplied chain snapshots against locally verified own-edge records and signed novations.
+
+        No network source is assumed: the caller supplies snapshots and their independently read box digests.
+        Retain the earliest matching state when repeated totals make the committed timestamp ambiguous.
+        """
+        from .anchor_monitor import monitor
+        now = int(time.time() * 1000) if now_ms is None else now_ms
+
+        def check(state):
+            key_records = [state.get('pubkey')]
+            past = state.get('past_pubkeys', [])
+            if isinstance(past, list):
+                key_records.extend(k.get('pubkey') if isinstance(k, dict) else k for k in past)
+            keys = list(dict.fromkeys(k for k in key_records if isinstance(k, str)))
+            pins = _pins_of(state)
+            if pins and not (isinstance(pins.get('tracker_nft_id'), str)
+                             and re.fullmatch('[0-9a-f]{64}', pins['tracker_nft_id'])
+                             and isinstance(pins.get('denomination'), str)
+                             and re.fullmatch(r'(erg|token:[0-9a-f]{64})', pins['denomination'])):
+                pins = None
+            problems, states, consents, held, incoming_pending = [], [], [], [], []
+
+            def unknown(cause, message, edge=None):
+                p = {'alarm': 'unknown', 'cause': cause, 'message': message}
+                if edge is not None:
+                    p['edge'] = edge
+                problems.append(p)
+
+            if not isinstance(past, list) or any(not _is_pubkey(k) for k in key_records):
+                unknown('record_unreadable', 'a current or historical profile key cannot be read: some edges may be missing')
+            if not pins:
+                unknown('no_pinned_tracker', 'this profile has no pinned tracker and denomination: no signature can be verified')
+            verify = self._note_verifier(pins['tracker_nft_id'], pins['denomination']) if pins else lambda *args: False
+            recs = state.get('records', {})
+            if not isinstance(recs, dict):
+                unknown('record_unreadable', 'the local edge records are not an object')
+                recs = {}
+            for pair, rec in recs.items():
+                if pair == nv.PAID_DEALS_KEY:
+                    continue
+                parsed = nv.parse_edge(pair)
+                if parsed is None or not isinstance(rec, dict):
+                    unknown('record_unreadable', 'a local edge record is unreadable')
+                    continue
+                issuer, recipient = parsed
+                if issuer not in keys and recipient not in keys:
+                    continue
+                edge = {'issuer_pubkey': issuer, 'recipient_pubkey': recipient,
+                        'denomination': pins['denomination'] if pins else 'erg'}
+                entries = [('confirmed', rec.get('confirmed'))] if rec.get('confirmed') is not None else []
+                for field in ('history', 'pending'):
+                    values = rec.get(field, [])
+                    if not isinstance(values, list):
+                        unknown('record_unreadable', f'{pair}: {field} is not a list', edge)
+                        continue
+                    entries.extend((field, v) for v in values)
+                for kind, st in entries:
+                    if not isinstance(st, dict):
+                        unknown('record_unreadable', f'{pair}: an edge state is unreadable', edge)
+                        continue
+                    signature = st.get('signature')
+                    valid = verify(issuer, recipient, st.get('total'), st.get('timestamp'), signature)
+                    if kind == 'pending' and recipient in keys and not valid:
+                        # Incoming pending signatures are ours as creditor, not the issuer's. The signed package
+                        # supplies this consented timeline entry; sync_edges supplies its issuer signature later.
+                        incoming_pending.append((edge, st))
+                        continue
+                    out = {**edge, 'total': st.get('total'), 'timestamp': st.get('timestamp'),
+                           'signature': signature if valid else None}
+                    if 'anchored' in st:
+                        mark = st['anchored']
+                        if isinstance(mark, dict) and _nat(mark.get('height')) \
+                                and isinstance(mark.get('box_id'), str) and re.fullmatch('[0-9a-f]{64}', mark['box_id']):
+                            out['anchored'] = dict(mark)
+                        else:
+                            unknown('record_unreadable', f'{pair}: the retained anchor metadata is unreadable', edge)
+                    if valid or not signature:
+                        states.append(out)
+                    if valid:
+                        held.append((st, out))
+                    elif signature or kind != 'history':
+                        unknown('bad_signature' if signature else 'signature_missing',
+                                f'{pair}: the issuer signature is missing or cannot be verified', edge)
+            packages = state.get('anchor_consents', {})
+            if not isinstance(packages, dict):
+                unknown('consent_unreadable', 'the retained signed consent packages are not an object')
+                packages = {}
+            for package in packages.values():
+                try:
+                    if not isinstance(package, dict) or package.get('signer_pubkey') not in keys or not pins \
+                            or package.get('tracker_nft_id') != pins['tracker_nft_id'] \
+                            or package.get('denomination') != pins['denomination']:
+                        raise ValueError('the consent signer, tracker or denomination is not this profile\'s')
+                    if package.get('status') in NEVER_APPLIED_TRANSFER:
+                        continue
+                    slots, sigs = package['to_sign'], package['signatures']
+                    if not isinstance(slots, list) or not slots or not isinstance(sigs, dict):
+                        raise ValueError('the consent has no retained signed slots')
+                    msgs = nv.slot_messages(slots, pins['tracker_nft_id'], pins['denomination'])
+                    signer = bytes.fromhex(package['signer_pubkey'])
+                    if not all(x[0] == nv.slot_key(records.pair_key(x[1], x[2]), x[0].rsplit(':', 1)[1]) for x in slots):
+                        raise ValueError('a signed slot does not match its edge')
+                    if not all(vb.verify(bytes.fromhex(sigs[slot]), msg, signer) for slot, msg in msgs.items()):
+                        raise ValueError('a consent signature cannot be verified')
+                    before_states = package['before_states']
+                    if not isinstance(before_states, list) or len(before_states) != len(package['edges']):
+                        raise ValueError('the consent has no retained prior states')
+                    for e, before in zip(package['edges'], before_states):
+                        pair = records.pair_key(e['issuer_pubkey'], e['recipient_pubkey'])
+                        if e['denomination'] != pins['denomination'] or not any(
+                                x[0] == nv.slot_key(pair, 'new') and x[1:3] == [e['issuer_pubkey'], e['recipient_pubkey']]
+                                and x[3] == e['total'] and x[4] == e['timestamp'] for x in map(list, slots)):
+                            raise ValueError('the package edge is not one of the locally signed states')
+                        if before is None:
+                            if e['before_total'] != 0:
+                                raise ValueError('an absent prior state must have total zero')
+                        elif not isinstance(before, dict) or before.get('total') != e['before_total'] or not verify(
+                                e['issuer_pubkey'], e['recipient_pubkey'], before.get('total'), before.get('timestamp'), before.get('signature')):
+                            raise ValueError('the package prior total has no verified issuer signature')
+                    consents.append({k: package[k] for k in ('kind', 'id', 'edges')})
+                except (KeyError, ValueError, TypeError, AttributeError, IndexError, OverflowError):
+                    unknown('consent_unreadable', 'a retained consent package or its signature cannot be verified')
+            for edge, st in incoming_pending:
+                if not any(all(e.get(k) == v for k, v in edge.items())
+                           and (e.get('total'), e.get('timestamp')) == (st.get('total'), st.get('timestamp'))
+                           for c in consents for e in c['edges']):
+                    unknown('consent_unreadable', 'an incoming pending state has no verifiable retained signed package', edge)
+            result = monitor(keys=keys, snapshots=snapshots, states=states, consents=consents, now_ms=now, anchoring=anchoring)
+            if problems:
+                result['alarms'].extend(problems)
+                result['ok'] = False
+            latest = result['snapshots']['latest']
+            if latest:
+                for e in result['edges']:
+                    if e['status'] not in ('anchored', 'not_yet_anchored') or e['anchored_total'] is None:
+                        continue
+                    same = [(raw, out) for raw, out in held if all(out[k] == v for k, v in e['edge'].items())]
+                    floor = max((out['timestamp'] for _raw, out in same
+                                 if isinstance(out.get('anchored'), dict)
+                                 and out['anchored'].get('height', latest['height'] + 1) <= latest['height']), default=-1)
+                    matches = [(raw, out) for raw, out in same if str(out['total']) == e['anchored_total']
+                               and out['timestamp'] >= floor]
+                    if matches:
+                        raw, _out = min(matches, key=lambda x: x[1]['timestamp'])
+                        old = raw.get('anchored')
+                        if not isinstance(old, dict) or not _nat(old.get('height')) or old['height'] <= latest['height']:
+                            raw['anchored'] = dict(latest)
+            return result
+        return self._update(check)
+
     def sync_edges(self, now_ms=None):
         """Bring this client's records up to date from GET /edges?since=<journal_seq> (mode bound and above).
 
@@ -4902,7 +5241,7 @@ class Client:
         R4 records of timestamps older than that, pending bound-note, transfer and set-off entries older than that
         which a current row shows did not apply, and payment attempts older than that which are dead
         (novation.attempt_outcome) or whose deal is recorded as paid; and a confirmed (applied) state keeps its total
-        and timestamp but drops its signature SIGNATURES_KEEP_MS (30 days) after its timestamp. Ordinary credit notes
+        and signature for the monitor; unanchored historical signatures expire after SIGNATURES_KEEP_MS. Ordinary credit notes
         never expire, so their pending entries are kept until a newer state of their edge is confirmed. journal_seq
         advances to next_seq. Pages of EDGES_PAGE journal entries are read until a shorter one (at most
         EDGES_MAX_PAGES), in one step.
@@ -5019,7 +5358,7 @@ class Client:
         verified current state of each edge just read; an edge it does not list, that is not in `doubtful` (listed with a
         state that did not verify) and that my records hold no state of does not exist (but is no read-back for an
         attempt that acknowledged a prior above 0 on it: that edge existed). A confirmed (applied) state keeps its
-        total and timestamp, and drops its signature SIGNATURES_KEEP_MS (30 days) after its timestamp. Returns {signed,
+        total, timestamp and signature for the monitor. Only unanchored historical signatures expire after 30 days. Returns {signed,
         pending, attempts, signatures}: how many entries (signatures) were dropped."""
         horizon = now_ms - RECORDS_KEEP_MS
         n = {'signed': 0, 'pending': 0, 'attempts': 0, 'signatures': 0}
@@ -5052,17 +5391,20 @@ class Client:
             if st is None:
                 continue
             keep = [p for p in e['pending'] if not (isinstance(p, dict) and _nat(p.get('timestamp'))
+                                                    and not p.get('anchored')
                                                     and p['timestamp'] % 1000 in _EXPIRING_MS and p['timestamp'] < horizon
                                                     and p['timestamp'] > st['timestamp'])]
             n['pending'] += len(e['pending']) - len(keep)
             e['pending'] = keep
         sig_horizon = now_ms - SIGNATURES_KEEP_MS
         for pair, e in recs.items():
-            conf = e.get('confirmed') if pair != nv.PAID_DEALS_KEY and isinstance(e, dict) else None
-            if isinstance(conf, dict) and _nat(conf.get('timestamp')) and conf['timestamp'] < sig_horizon \
-                    and 'signature' in conf:
-                del conf['signature']           # applied long ago: its total and timestamp are what is still used
-                n['signatures'] += 1
+            if pair == nv.PAID_DEALS_KEY or not isinstance(e, dict):
+                continue
+            for old in e.get('history', []) if isinstance(e.get('history', []), list) else []:
+                if isinstance(old, dict) and _nat(old.get('timestamp')) and old['timestamp'] < sig_horizon \
+                        and not old.get('anchored') and 'signature' in old:
+                    del old['signature']
+                    n['signatures'] += 1
         paid = recs.get(nv.PAID_DEALS_KEY) if isinstance(recs.get(nv.PAID_DEALS_KEY), dict) else {}
         att = state.get('transfer_attempts')
 

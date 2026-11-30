@@ -372,7 +372,7 @@ def guarantee_brief(g):
                                       'uncovered_owed_above_cap', 'issuer_owes_you', 'uncovered_owed_to_you_above_cap', 'callable_now',
                                       'callable_reason', 'recovered_for_backer', 'subrogated_to_backer', 'release_reason',
                                       'due_at', 'expires_at', 'honor_within_hours',
-                                      'offer_expires_at', 'note', 'next_actions', 'terms_hash', 'backer_ergo_reserve',
+                                      'offer_expires_at', 'note', 'note_scope_caveat', 'next_actions', 'terms_hash', 'backer_ergo_reserve',
                                       'backer_current_key_ergo_reserve', 'issuer_ergo_reserve') if k in g})
     obs = g.get('observer_summary') if isinstance(g.get('observer_summary'), dict) else None
     if obs:
@@ -4404,7 +4404,7 @@ class ValunAgent:
             out = {k: d.get(k) for k in ('id', 'visibility', 'exists', 'status', 'your_role', 'payer', 'payee', 'price',
                                          'credit_note', 'portable_guarantees', 'issuer_ergo_reserve', 'settlement_state',
                                          'discharged_by_deal_id', 'discharged_setoff_id', 'discharged_amount', 'discharge',
-                                         'what_this_means', 'labels')
+                                         'what_happened', 'what_this_means', 'labels')
                    if d.get(k) is not None}
             if isinstance(d.get('summary'), str) and d['summary']:
                 out = {'summary': d['summary'], **out}

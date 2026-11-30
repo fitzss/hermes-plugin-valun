@@ -70,6 +70,8 @@ VALUES = {
     'sandbox_tour_done': 'vp_5a5a5a5a5a5a',
     # 0.8.1 (fix inbox #139): one subrogation per honored guarantee call.
     'subrogations': {'vg_' + '1' * 16 + ':vgc_' + '2' * 16: {'state': 'subrogated', 'amount': 5}},
+    # 0.8.4 (fix inbox #66 item 3): signed consent packages kept for the own-edge anchor monitor.
+    'anchor_consents': {'vs_' + '3' * 16: {'kind': 'setoff', 'id': 'vs_' + '3' * 16, 'edges': []}},
 }
 
 
