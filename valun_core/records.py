@@ -34,8 +34,243 @@ Rules
 import datetime
 import re
 import time
+import copy
+import json
+import secrets
 
 MAX_U64 = 2 ** 64
+
+MANDATE_PROTOCOL = 'valun-mandate/1'
+MANDATE_ID_RE = re.compile(r'vm_[0-9a-f]{64}\Z')
+MANDATE_CATEGORY_RE = re.compile(r'[a-z0-9][a-z0-9_-]{0,31}\Z')
+
+
+def _mandate_keys(value, keys, label):
+    if not isinstance(value, dict) or set(value) != set(keys.split()):
+        raise ValueError(f'{label} must contain exactly: {keys}')
+
+
+def _mandate_date(value):
+    if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z', value):
+        raise ValueError('mandate dates must be YYYY-MM-DDTHH:mm:ss.sssZ')
+    try:
+        return datetime.datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except ValueError:
+        raise ValueError('invalid mandate date') from None
+
+
+def _mandate_integer(value, name, nullable=False):
+    if nullable and value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 1 <= value <= 2 ** 53 - 1 or int(value) != value:
+        raise ValueError(f'{name} must be a positive safe integer' + (' or null' if nullable else ''))
+
+
+def validate_mandate_body(body):
+    """Validate the exact signed /1 shape without silently changing any signed value."""
+    _mandate_keys(body, 'protocol network tracker_nft_id unit owner agent caps scope backing valid_from expires_at nonce', 'body')
+    if body['protocol'] != MANDATE_PROTOCOL:
+        raise ValueError('unsupported mandate protocol')
+    if not isinstance(body['network'], str) or not body['network'] or not isinstance(body['unit'], str) or not body['unit']:
+        raise ValueError('mandate network and unit must be nonempty text')
+    if not _match(r'[0-9a-f]{64}', body['tracker_nft_id']) or not _match(r'[0-9a-f]{32}', body['nonce']):
+        raise ValueError('mandate tracker or nonce is malformed')
+    for role in ('owner', 'agent'):
+        party = body[role]
+        _mandate_keys(party, 'participant_id pubkey', role)
+        if not _match(r'vp_[0-9a-f]{12}', party['participant_id']) or not _pubkey_text(party['pubkey']):
+            raise ValueError(f'{role} must name a participant id and compressed public key')
+        from .basis import validate_public_key
+        validate_public_key(bytes.fromhex(party['pubkey']))
+    if body['owner']['participant_id'] == body['agent']['participant_id'] or body['owner']['pubkey'] == body['agent']['pubkey']:
+        raise ValueError('owner and agent must be distinct')
+    caps = body['caps']
+    _mandate_keys(caps, 'per_deal outstanding per_period period_seconds lifetime', 'caps')
+    for name in caps:
+        _mandate_integer(caps[name], 'caps.' + name, nullable=name in ('per_period', 'period_seconds', 'lifetime'))
+    if (caps['per_period'] is None) != (caps['period_seconds'] is None):
+        raise ValueError('per_period and period_seconds must both be set or both null')
+    scope = body['scope']
+    _mandate_keys(scope, 'categories counterparties only_own_proposals max_offer_ttl_seconds', 'scope')
+    for name, pattern in (('categories', r'[a-z0-9][a-z0-9_-]{0,31}'), ('counterparties', r'vp_[0-9a-f]{12}')):
+        value = scope[name]
+        if value == 'any':
+            continue
+        if not isinstance(value, list) or any(not _match(pattern, x) for x in value) or value != sorted(set(value)):
+            raise ValueError(f'scope.{name} must be any or a sorted, deduplicated array')
+    if type(scope['only_own_proposals']) is not bool:
+        raise ValueError('only_own_proposals must be a boolean')
+    _mandate_integer(scope['max_offer_ttl_seconds'], 'max_offer_ttl_seconds')
+    _mandate_keys(body['backing'], 'owner_cover', 'backing')
+    start, end = _mandate_date(body['valid_from']), _mandate_date(body['expires_at'])
+    if end <= start:
+        raise ValueError('expires_at must be after valid_from')
+    cover = body['backing']['owner_cover']
+    if cover is not None:
+        _mandate_keys(cover, 'cap_total call_after_hours honor_within_hours expires_at', 'owner_cover')
+        for name in ('cap_total', 'call_after_hours', 'honor_within_hours'):
+            _mandate_integer(cover[name], 'owner_cover.' + name)
+        if _mandate_date(cover['expires_at']) < end:
+            raise ValueError('owner cover must not expire before the mandate')
+    # Also reject lone surrogates and values canonical JSON cannot represent.
+    return _signed_value(body)
+
+
+def build_mandate_body(*, owner, agent, network, tracker_nft_id, unit, per_deal, outstanding,
+                       expires_at, valid_from=None, per_period=None, period_seconds=None, lifetime=None,
+                       categories='any', counterparties='any', only_own_proposals=True,
+                       max_offer_ttl_seconds=7200, owner_cover=None, cap_total=None,
+                       call_after_hours=24, honor_within_hours=72, cover_expires_at=None, nonce=None):
+    """Build canonical /1 terms; optional signed fields are explicit nulls."""
+    def date(value):
+        if isinstance(value, datetime.datetime):
+            if value.tzinfo is None:
+                raise ValueError('mandate dates require a timezone')
+            return value.astimezone(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        return value
+    def party(value):
+        return {'participant_id': value.get('participant_id', value.get('id')), 'pubkey': value.get('pubkey')} if isinstance(value, dict) else value
+    if owner_cover is not None and cap_total is not None:
+        raise ValueError('give owner_cover or cap_total, not both')
+    if cap_total is not None:
+        owner_cover = {'cap_total': cap_total, 'call_after_hours': call_after_hours,
+                       'honor_within_hours': honor_within_hours, 'expires_at': date(cover_expires_at or expires_at)}
+    elif isinstance(owner_cover, dict):
+        owner_cover = {'call_after_hours': call_after_hours, 'honor_within_hours': honor_within_hours,
+                       'expires_at': date(cover_expires_at or expires_at), **owner_cover}
+        owner_cover['expires_at'] = date(owner_cover['expires_at'])
+    body = {'protocol': MANDATE_PROTOCOL, 'network': network, 'tracker_nft_id': tracker_nft_id, 'unit': unit,
+            'owner': party(owner), 'agent': party(agent),
+            'caps': {'per_deal': per_deal, 'outstanding': outstanding, 'per_period': per_period,
+                     'period_seconds': period_seconds, 'lifetime': lifetime},
+            'scope': {'categories': sorted(set(categories)) if isinstance(categories, list) else categories,
+                      'counterparties': sorted(set(counterparties)) if isinstance(counterparties, list) else counterparties,
+                      'only_own_proposals': only_own_proposals, 'max_offer_ttl_seconds': max_offer_ttl_seconds},
+            'backing': {'owner_cover': owner_cover},
+            'valid_from': date(valid_from or datetime.datetime.now(datetime.timezone.utc)),
+            'expires_at': date(expires_at), 'nonce': nonce if nonce is not None else secrets.token_hex(16)}
+    return validate_mandate_body(body)
+
+
+def mandate_hash(body):
+    from .client import canonical, sha256_hex
+    return sha256_hex(canonical(validate_mandate_body(body)))
+
+
+def mandate_id_of(body):
+    return 'vm_' + mandate_hash(body)
+
+
+def mandate_statements(body_or_hash, *, recorded_at=None, revoked_at=None, deal_id=None, call_id=None, amount=None):
+    """The six exact UTF-8 statement strings (optional statements appear when their arguments are supplied)."""
+    h = mandate_hash(body_or_hash) if isinstance(body_or_hash, dict) else body_or_hash
+    if not _match(r'[0-9a-f]{64}', h):
+        raise ValueError('mandate hash must be 64 lowercase hex digits')
+    out = {kind: f'valun-pilot/mandate-{kind}/1\n{h}' for kind in ('grant', 'ack')}
+    for kind, at in (('record', recorded_at), ('revoke', revoked_at)):
+        if at is not None:
+            _mandate_date(at)
+            out[kind] = f'valun-pilot/mandate-{kind}/1\n{h}\n{at}'
+    if call_id is not None or amount is not None or deal_id is not None:
+        if not _match(r'vmc_[0-9a-f]{16}', call_id):
+            raise ValueError('call_id must be vmc_ and 16 lowercase hex digits')
+        _mandate_integer(amount, 'amount')
+        amount = int(amount)
+        out['honor'] = f'valun-pilot/mandate-honor/1\n{h}\n{call_id}\n{amount}'
+        if deal_id is not None:
+            if not _match(r'vd_[0-9a-f]{16}', deal_id):
+                raise ValueError('deal_id must be vd_ and 16 lowercase hex digits')
+            out['call'] = f'valun-pilot/mandate-call/1\n{h}\n{deal_id}\n{call_id}\n{amount}'
+    return out
+
+
+def parse_mandate_envelope(envelope):
+    """Read a mandate JSON envelope, rejecting duplicate and unknown keys at every signed level."""
+    def pairs(items):
+        value = {}
+        for key, item in items:
+            if key in value:
+                raise ValueError(f'duplicate JSON key: {key}')
+            value[key] = item
+        return value
+    if isinstance(envelope, (str, bytes, bytearray)):
+        envelope = json.loads(envelope, object_pairs_hook=pairs)
+    _mandate_keys(envelope, 'mandate_id body signatures revocation', 'mandate envelope')
+    validate_mandate_body(envelope['body'])
+    if not isinstance(envelope['mandate_id'], str) or not MANDATE_ID_RE.fullmatch(envelope['mandate_id']):
+        raise ValueError('malformed mandate_id')
+    sigs = envelope['signatures']
+    if not isinstance(sigs, dict) or not {'grant'} <= set(sigs) <= {'grant', 'ack', 'record'}:
+        raise ValueError('signatures must contain grant and optional ack and record')
+    for kind in ('grant', 'ack'):
+        if kind in sigs and not _match(r'0[23][0-9a-f]{128}', sigs[kind]):
+            raise ValueError(f'malformed {kind} signature')
+    if 'record' in sigs:
+        record = sigs['record']
+        _mandate_keys(record, 'recorded_at server_pubkey signature', 'record')
+        _mandate_date(record['recorded_at'])
+        if not _pubkey_text(record['server_pubkey']) or not _match(r'0[23][0-9a-f]{128}', record['signature']):
+            raise ValueError('malformed record key or signature')
+    if envelope['revocation'] is not None:
+        revocation = envelope['revocation']
+        _mandate_keys(revocation, 'revoked_at signature', 'revocation')
+        _mandate_date(revocation['revoked_at'])
+        if not _match(r'0[23][0-9a-f]{128}', revocation['signature']):
+            raise ValueError('malformed revocation signature')
+    return copy.deepcopy(envelope)
+
+
+def verify_mandate_offline(envelope, server_pubkey=None, now=None):
+    """Verify owner, agent and server statements offline; current usage and undisclosed revocations are not proved."""
+    from .client import _text_signed
+    out = {'protocol': MANDATE_PROTOCOL, 'ok': False, 'status': 'invalid', 'in_force': False,
+           'mandate_id': None, 'mandate_hash': None, 'revoked': False, 'revoked_at': None, 'checks': [],
+           'what_this_means': ['Signatures prove the statements signed by these keys, not participant identity or solvency.',
+                               'An offline envelope does not prove remaining room or the absence of a later revocation.']}
+    def check(name, ok, detail):
+        out['checks'].append({'name': name, 'ok': ok, 'detail': detail})
+        return ok
+    try:
+        env = parse_mandate_envelope(envelope)
+        body, sigs = env['body'], env['signatures']
+        check('body', True, 'Exact valun-mandate/1 body and canonical dates')
+        h = mandate_hash(body)
+        out.update(mandate_id=env['mandate_id'], mandate_hash=h)
+        check('mandate_id', env['mandate_id'] == 'vm_' + h, 'SHA-256 of canonical body')
+        statements = mandate_statements(h)
+        for kind, role in (('grant', 'owner'), ('ack', 'agent')):
+            check(kind, _text_signed(body[role]['pubkey'], statements[kind], sigs.get(kind)), f'{role} signature')
+        record = sigs.get('record') or {}
+        at = record.get('recorded_at')
+        check('record', bool(at) and _text_signed(record.get('server_pubkey'), mandate_statements(h, recorded_at=at)['record'], record.get('signature')),
+              'Server signature over the mandate hash and recorded time')
+        check('server_key', _pubkey_text(server_pubkey) and server_pubkey == record.get('server_pubkey'),
+              'Record key matches the independently supplied server key')
+        revocation = env['revocation']
+        if revocation is not None:
+            revoked_at = revocation['revoked_at']
+            valid = _text_signed(body['owner']['pubkey'], mandate_statements(h, revoked_at=revoked_at)['revoke'], revocation['signature'])
+            check('revocation', valid, 'Owner signature over the mandate hash and revoked time')
+            if valid:
+                out.update(revoked=True, revoked_at=revoked_at)
+        if now is None:
+            instant = datetime.datetime.now(datetime.timezone.utc)
+        elif isinstance(now, datetime.datetime):
+            if now.tzinfo is None:
+                raise ValueError('now must have a timezone')
+            instant = now
+        elif isinstance(now, (int, float)) and not isinstance(now, bool):
+            instant = datetime.datetime.fromtimestamp(now / 1000, datetime.timezone.utc)
+        else:
+            instant = _mandate_date(now)
+        out['ok'] = all(item['ok'] is True for item in out['checks'])
+        if out['ok']:
+            out['status'] = ('revoked' if out['revoked'] else 'not_yet_valid' if instant < _mandate_date(body['valid_from'])
+                             else 'expired' if instant >= _mandate_date(body['expires_at']) else 'active')
+            out['in_force'] = out['status'] == 'active'
+    except Exception as error:  # malformed untrusted input never escapes the verifier
+        check('envelope', False, str(error))
+    return out
 
 
 def pair_key(issuer_pubkey, recipient_pubkey):

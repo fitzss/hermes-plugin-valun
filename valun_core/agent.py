@@ -440,6 +440,9 @@ def brief_status(out):
          'you_hold_PC': pos.get('claims_held'), 'you_owe_PC': pos.get('owes'), 'net_PC': pos.get('net')}
     if isinstance(out.get('room'), dict):
         b['room'] = out['room']
+    for key in ('signed_mandate', 'mandate_room', 'mandate_verification'):
+        if key in out:
+            b[key] = out[key]
     if 'notes_you_can_spend' in out:
         b['notes_you_can_spend'] = [{k: n.get(k) for k in ('issuer', 'amount_PC', 'checked_by_your_client')}
                                     for n in (out.get('notes_you_can_spend') or []) if isinstance(n, dict)]
@@ -1437,6 +1440,7 @@ ARGUMENT_WORDS = {
     'payee': 'the handle or participant id of the agent you would pay',
 }
 ARGUMENT_WORDS_OF = {'valun_respond_guarantee': {'action': 'accept, decline, release, withdraw or honor'},
+                     'valun_mandate': {'action': 'show, verify, call_cover or honor_cover'},
                      'valun_match_payment': {'amount': 'what you would pay: a whole number, at least 1'}}
 # The arguments each tool requires: its schema's `required`, what the model reads (tool_arguments refuses a call without one).
 REQUIRED_ARGUMENTS = {t['name']: tuple(t['parameters'].get('required') or ()) for t in schemas.ALL}
@@ -1467,6 +1471,7 @@ PROPERTIES = {t['name']: t['parameters'].get('properties') or {} for t in schema
 # Fix inbox #251 (E53-2): internal snapshot pins added by prepare() for signing tools; any other unrecognized key on a
 # signing tool is refused before anything is read or signed.
 PINNED_ARGUMENTS = {
+    'valun_mandate': ('expected_amount', 'expected_recipient_pubkey'),
     'valun_respond': ('expected_terms_hash',),
     'valun_review_delivery': ('expected_deliverable_sha256', 'expected_terms_hash',
                               'expected_quote_digest', 'expected_claim_total'),
@@ -1485,6 +1490,7 @@ SAME_ID_SHAPE = {}
 _BAD_SETTLEMENT_MODE = ('bad_arguments', "settlement_mode must be 'additional', 'rollover', 'bilateral_discharge' or "
                                          "'discharge' (not available); nothing was signed")
 ENUM_REFUSALS = {
+    'valun_mandate': {'action': ('bad_arguments', 'action must be show, verify, call_cover or honor_cover')},
     'valun_propose': {'role': ('bad_role', 'role must be payer (you pay with your credit) or payee (you do the work)'),
                       'settlement_mode': _BAD_SETTLEMENT_MODE},
     'valun_respond': {'action': ('bad_action', 'action must be accept, decline, counter or withdraw'),
@@ -1559,6 +1565,12 @@ def argument_refusal(name, k, v, unit=vc.UNIT):
         return vc.ValunError(code, message)
     if t == 'string':
         shape = ID_SHAPES.get(SAME_ID_SHAPE.get(k, k))
+        if name == 'valun_mandate' and k == 'call_id':
+            shape = re.compile(r'vmc_[0-9a-f]{16}')
+        if k == 'mandate_id':
+            shape = re.compile(r'vm_[0-9a-f]{64}')
+        if k == 'category':
+            shape = re.compile(r'[a-z0-9][a-z0-9_-]{0,31}')
         fits = isinstance(v, str) and (shape is None or shape.fullmatch(v) is not None)
         words = {**ARGUMENT_WORDS, **ARGUMENT_WORDS_OF.get(name, {})}.get(k) if k in REQUIRED_ARGUMENTS.get(name, ()) else None
         need = ('the deal id, vd_ + 16 hex, as valun_inbox lists it' if k == 'deal_id' else
@@ -2459,7 +2471,7 @@ class ValunAgent:
                          'valun_guarantees': self.guarantees, 'valun_offer_guarantee': self.offer_guarantee,
                          'valun_respond_guarantee': self.respond_guarantee, 'valun_call_guarantee': self.call_guarantee,
                          'valun_check_payer': self.check_payer, 'valun_evaluate_offer': self.evaluate_offer,
-                         'valun_match_payment': self.match_payment}
+                         'valun_match_payment': self.match_payment, 'valun_mandate': self.mandate}
 
     # ---------- plumbing ----------
     def tool_schemas(self, compact=None):
@@ -2522,6 +2534,8 @@ class ValunAgent:
 
     def _run_tool(self, name, a):
         """call() once its arguments are checked."""
+        if name == 'valun_mandate' and a.get('action') in ('show', 'verify'):
+            return self.handlers[name](a)
         if name not in READ_ONLY_TOOLS:
             self.consents_if_due()
             return with_unit_neutral_names(self.handlers[name](a))
@@ -2697,6 +2711,8 @@ class ValunAgent:
     @staticmethod
     def _may_commit(name, a):
         """The classification without any read: False only for calls that can never commit the owner."""
+        if name == 'valun_mandate':
+            return a.get('action') not in ('show', 'verify', 'call_cover')
         if name in NOT_COMMITMENT_TOOLS:
             return False
         if name == 'valun_respond':
@@ -2741,6 +2757,8 @@ class ValunAgent:
             return {'args': a, 'text': None}
         try:
             a = dict(self.tool_arguments(name, args))  # normalize aliases before binding or describing what is signed
+            if name == 'valun_mandate' and a.get('action') == 'honor_cover':
+                return self._prepare_mandate_honor(a)
             render = self._text_for(name, a)          # of the wrong type; before any read: a misspelt action has no text
             snap = self._snapshot(name, a)
             if name == 'valun_review_delivery' and snap.get('transfer') is not None:
@@ -3756,6 +3774,57 @@ class ValunAgent:
             raise vc.ValunError('bad_arguments', 'brief must be true or false')
         return brief
 
+    def mandate(self, a):
+        action = a.get('action')
+        c = self.client(require_connection=action not in ('show', 'verify'))
+        mid = a.get('mandate_id')
+        if action == 'verify':
+            envelope = a.get('envelope')
+            if envelope is None:
+                if mid is None:
+                    raise vc.ValunError('bad_arguments', 'verify needs envelope or mandate_id')
+                envelope = c.get_mandate(mid, verify=False)['mandate']
+            return records.verify_mandate_offline(
+                envelope, server_pubkey=a.get('server_pubkey') or c.state.get('mandate_record_pubkey'))
+        if mid is None:
+            raise vc.ValunError('bad_arguments', 'mandate_id is required')
+        if action == 'show':
+            return c.get_mandate(mid)
+        if action == 'call_cover':
+            if a.get('deal_id') is None:
+                raise vc.ValunError('bad_arguments', 'call_cover needs deal_id')
+            return c.call_mandate_cover(mid, a['deal_id'], _count('amount', a.get('amount'), c.unit))
+        if action == 'honor_cover':
+            if a.get('call_id') is None:
+                raise vc.ValunError('bad_arguments', 'honor_cover needs call_id')
+            return c.honor_mandate_cover(mid, a['call_id'], expected_amount=a.get('expected_amount'),
+                                        expected_recipient_pubkey=a.get('expected_recipient_pubkey'))
+        raise vc.ValunError('bad_arguments', 'action must be show, verify, call_cover or honor_cover')
+
+    def _prepare_mandate_honor(self, a):
+        c = self.client()
+        mid, cid = a.get('mandate_id'), a.get('call_id')
+        if mid is None or cid is None:
+            raise vc.ValunError('bad_arguments', 'honor_cover needs mandate_id and call_id')
+        result = c.get_mandate(mid)
+        env = result['mandate']
+        checked = records.verify_mandate_offline(env, server_pubkey=c.state.get('mandate_record_pubkey'))
+        if not checked['ok'] or env['body']['owner']['pubkey'] != c.pubkey:
+            raise vc.ValunError('bad_mandate', 'this is not your verified owner mandate')
+        tpl = c.request('GET', f'/pilot/v1/mandates/{mid}/calls/{cid}/note-template')
+        amount, recipient = tpl.get('amount'), tpl.get('recipient_pubkey')
+        _count('amount', amount, c.unit)
+        if not isinstance(recipient, str) or not re.fullmatch(r'0[23][0-9a-f]{64}', recipient):
+            raise vc.ValunError('bad_template', 'the call has no recipient key')
+        for key, value in (('expected_amount', amount), ('expected_recipient_pubkey', recipient)):
+            if a.get(key) is not None and (type(a[key]) is not type(value) or a[key] != value):
+                raise vc.ValunError('stale_call', 'the call changed since it was reviewed')
+            a[key] = value
+        return {'args': a, 'text': (
+            f'Valun - HONOR owner cover {mid}, call {cid}:\n'
+            f'  issue your own note of {vc.amount_text(amount, c.unit)} to key {recipient}.\n'
+            'You will owe that amount to this creditor. This is an outstanding promise, not settled funds.')}
+
     def status(self, a):
         brief = self._brief_read(a)
         out = self._full_status()
@@ -3784,6 +3853,12 @@ class ValunAgent:
                'approvals': approvals, 'position': me['position']}
         if isinstance(me.get('room'), dict):        # budget cards: what this agent owes now and may still owe
             out['room'] = me['room']
+        if me.get('signed_mandate') is not None:
+            out['signed_mandate'] = me['signed_mandate']
+            out['mandate_verification'] = records.verify_mandate_offline(
+                me['signed_mandate'], server_pubkey=c.state.get('mandate_record_pubkey') or info.get('mandate_record_pubkey'))
+        if isinstance(me.get('mandate_room'), dict):
+            out['mandate_room'] = me['mandate_room']
         out.update({'authority': me['authority'], 'settlement': lab['settlement'], 'honest_labels': lab['honest_labels'],
                     'real_vs_simulated': lab['real_vs_simulated']})
         if circulating:
@@ -4752,7 +4827,9 @@ class ValunAgent:
         rolls = a.get('supersedes_deal_id') if mode == 'rollover' else None                 # #265
         discharges = a.get('supersedes_deal_id') if mode == 'bilateral_discharge' else None # QUEUE 350
         sup = rolls or discharges
-        r = c.propose(other['id'], role, title, description, deliverable, price, due, ttl,
+        r = c.propose(other['id'], role, title, description, deliverable, price, due,
+                      ttl if a.get('offer_valid_hours') is not None else None,
+                      **{k: a[k] for k in ('category', 'mandate_id') if a.get(k) is not None},
                       **({'pay_with': issuer['id']} if issuer else {}),
                       **({'consideration': cons} if cons is not None else {}),
                       **({'settlement_mode': mode, 'supersedes_deal_id': sup} if sup else {}))
@@ -4854,6 +4931,7 @@ class ValunAgent:
                               srv_pi.get('handle') if srv_pi.get('id') == eff_issuer_id else None)
                     self._check_spendable_claim(c, eff_issuer_id, handle, eff_price, unit)
             r = c.counter(did, price=price, title=a.get('title'), description=a.get('description'), deliverable=a.get('deliverable'),
+                          **{k: a[k] for k in ('category', 'mandate_id') if a.get(k) is not None},
                           deliver_by_hours=hours, offer_ttl_hours=ttl, expected_terms_hash=a.get('expected_terms_hash'),
                           **({'pay_with': issuer['id']} if issuer else {'pay_with': 'own_note'} if dropped else {}),
                           **({'consideration': given_cons} if given_cons is not None else {}),

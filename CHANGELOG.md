@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.13 (2026-11-30)
+
+**Core = valun 0.8.13: owner-signed public mandates (`valun-mandate/1`, `#54`) + `valun_mandate` tool and circulated-note `ask_for_cover` options (`#275` / `M-134`).**
+
+### Added
+
+- **`valun_mandate` tool & `valun-mandate/1` verification (`#54`, from the core):** exposes `valun_mandate` (`show`, `verify`, `call_cover`, `honor_cover`), `--category` on `valun_propose`, `mandate_record_pubkey` pinning, and offline `signed_mandate` verification in `valun_evaluate_offer` and `valun_status`.
+
+### Fixed
+
+- **Circulated-note `ask_for_cover` options (`#275` / `M-134`, from the core):** `valun_evaluate_offer` sets `scope: "creditor"` explicitly on pair-guarantee `args` and provides `portable_args` naming the current holder on second-hand note offers.
+
 ## 0.8.12 (2026-11-30)
 
 **Core = valun 0.8.12: `valun join` mandate retry/recovery (`#273`), `valun doctor` transient 503 retry (`M-129`), and stale pass-on offer missing-holding disclosure (`M-132`).**

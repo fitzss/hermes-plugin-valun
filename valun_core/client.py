@@ -114,7 +114,8 @@ def retired_pilot(state, server_network):
 #             sandbox_next_steps then stays done (agent.TOUR_DONE_KEY).
 CORE_STATE_KEYS = ('issued', 'records', 'signed', 'novated_edges', 'transfer_attempts', 'approved_payments', 'consent_policy',
                    'consent_loop', 'consents_last_run_ms', 'consent_log', 'pins', 'journal_seq', 'consents_last_safe_run_ms',
-                   'consent_roles_declared', 'guarantee_honors', 'sandbox_tour_done', 'subrogations', 'anchor_consents')
+                   'consent_roles_declared', 'guarantee_honors', 'sandbox_tour_done', 'subrogations', 'anchor_consents',
+                   'mandate_record_pubkey', 'mandate_honors')
 # Timestamp residues (ts mod 1000) the v3 tracker keeps for other operations: an ordinary note never uses them.
 RESERVED_MS_FROM = 995
 
@@ -2488,9 +2489,27 @@ class Client:
         (novation.contract_problem: tracker v3.2 only)."""
         r = self._read_once('info', lambda: self.request('GET', '/pilot/v1/info', auth=False))
         self._pin(r)
+        self._pin_mandate_key(r)
         self._advertised = _features_of(r) if isinstance(r, dict) else []
         self._novation = r.get('novation') if isinstance(r, dict) else None
         return r
+
+    def _pin_mandate_key(self, info):
+        key = info.get('mandate_record_pubkey') if isinstance(info, dict) else None
+        if key is None:
+            return
+        if not _is_pubkey(key):
+            raise ValunError('bad_response', 'GET /info returned an invalid mandate_record_pubkey')
+        def pin(state):
+            known = state.get('mandate_record_pubkey')
+            nested = state.get('pins', {}).get('mandate_record_pubkey') if isinstance(state.get('pins'), dict) else None
+            if any(value is not None and value != key for value in (known, nested)):
+                raise ValunError('mandate_record_key_changed', 'the mandate record key differs from the key pinned in this profile')
+            state['mandate_record_pubkey'] = key
+        known = self.state.get('mandate_record_pubkey')
+        nested = self.state.get('pins', {}).get('mandate_record_pubkey') if isinstance(self.state.get('pins'), dict) else None
+        if known != key or nested is not None and nested != key:
+            self._update(pin)
 
     def _network_info(self):
         """GET /info (info()), for terms built or checked from it: refused before anything is signed when the server
@@ -2917,6 +2936,312 @@ class Client:
             raise ValunError('feature_unavailable', 'this Valun server keeps no receipt_disclosure setting (it has no note '
                                                     'receipts, or runs without circulating credit); nothing changed')
         return r
+
+    # ---------- owner-signed mandates (valun-mandate/1) ----------
+    def _mandate_info(self):
+        info = self._network_info()
+        if not self._mandate_record_key():
+            raise ValunError('feature_unavailable', 'GET /info names no mandate record key')
+        return info
+
+    def _mandate_record_key(self):
+        nested = self.state.get('pins', {}).get('mandate_record_pubkey') if isinstance(self.state.get('pins'), dict) else None
+        key = self.state.get('mandate_record_pubkey')
+        if key is not None and nested is not None and key != nested:
+            raise ValunError('mandate_record_key_changed', 'the saved mandate record keys disagree')
+        return key or nested
+
+    def _mandate_body_for(self, body, role=None):
+        try:
+            body = records.validate_mandate_body(body)
+        except (ValueError, TypeError) as error:
+            raise ValunError('bad_mandate', str(error)) from None
+        info = self._mandate_info()
+        if body['network'] != self.network or body['unit'] != self.unit or body['tracker_nft_id'] != info['tracker_nft_id']:
+            raise ValunError('wrong_network', 'the mandate names another network, tracker or unit')
+        if role and body[role] != {'participant_id': self.participant_id, 'pubkey': self.pubkey}:
+            raise ValunError('wrong_key', f'the mandate does not name this participant and key as its {role}')
+        return body
+
+    def prepare_mandate(self, agent, *, valid_days=30, cover_cap=None, cover_expires_days=60, **options):
+        """Prepare and sign the owner's grant for an agent, without recording it on the server."""
+        info = self._mandate_info()
+        if isinstance(agent, Client):
+            agent = {'participant_id': agent.participant_id, 'pubkey': agent.pubkey}
+        elif not isinstance(agent, dict):
+            pid = self.resolve_participant(agent)['id']
+            agent = {'participant_id': pid, 'pubkey': self._registered_key(pid)}
+        now = datetime.now(timezone.utc)
+        options.setdefault('valid_from', now)
+        options.setdefault('expires_at', now + timedelta(days=valid_days))
+        if cover_cap is not None:
+            options['cap_total'] = cover_cap
+            options.setdefault('cover_expires_at', now + timedelta(days=cover_expires_days))
+        try:
+            body = records.build_mandate_body(owner={'participant_id': self.participant_id, 'pubkey': self.pubkey},
+                                             agent=agent, network=self.network, tracker_nft_id=info['tracker_nft_id'],
+                                             unit=self.unit, **options)
+        except (ValueError, TypeError) as error:
+            raise ValunError('bad_arguments', str(error)) from None
+        return {'mandate_id': records.mandate_id_of(body), 'body': body,
+                'signatures': {'grant': self.sign_mandate_grant(body)}, 'revocation': None}
+
+    def sign_mandate_grant(self, body):
+        body = self._signable_mandate(body, 'owner')
+        return self._sign(records.mandate_statements(body)['grant'])
+
+    def sign_mandate_ack(self, body):
+        body = self._signable_mandate(body, 'agent')
+        return self._sign(records.mandate_statements(body)['ack'])
+
+    def _signable_mandate(self, body, role):
+        try:
+            body = records.validate_mandate_body(body)
+        except (ValueError, TypeError) as error:
+            raise ValunError('bad_mandate', str(error)) from None
+        if body[role] != {'participant_id': self.participant_id, 'pubkey': self.pubkey}:
+            raise ValunError('wrong_key', f'the mandate does not name this participant and key as its {role}')
+        pins = _pins_of(self.state)
+        if body['network'] != self.network or body['unit'] != self.unit or pins and body['tracker_nft_id'] != pins['tracker_nft_id']:
+            raise ValunError('wrong_network', 'the mandate names another network, tracker or unit')
+        return body
+
+    def _checked_mandate_response(self, response, mandate_id=None, public_info=None):
+        envelope = response.get('mandate') if isinstance(response, dict) and 'mandate' in response else response
+        report = records.verify_mandate_offline(envelope, server_pubkey=self._mandate_record_key())
+        if not report['ok']:
+            raise ValunError('bad_mandate', 'the signed mandate failed offline verification', extra={'verification': report})
+        if mandate_id is not None and envelope['mandate_id'] != mandate_id:
+            raise ValunError('mandate_mismatch', 'the server returned another mandate')
+        if public_info is None:
+            self._mandate_body_for(envelope['body'])
+        elif any(envelope['body'][field] != public_info.get(field) for field in ('network', 'unit', 'tracker_nft_id')):
+            raise ValunError('wrong_network', 'the mandate names another network, tracker or unit than GET /info')
+        return envelope
+
+    def record_mandate(self, envelope):
+        self._mandate_info()
+        try:
+            envelope = records.parse_mandate_envelope(envelope)
+        except (ValueError, TypeError) as error:
+            raise ValunError('bad_mandate', str(error)) from None
+        body = self._mandate_body_for(envelope['body'])
+        h = records.mandate_hash(body)
+        if envelope['mandate_id'] != 'vm_' + h or envelope['revocation'] is not None:
+            raise ValunError('bad_mandate', 'a new mandate must have its body hash as its id and no revocation')
+        texts = records.mandate_statements(h)
+        for kind, role in (('grant', 'owner'), ('ack', 'agent')):
+            if not _text_signed(body[role]['pubkey'], texts[kind], envelope['signatures'].get(kind)):
+                raise ValunError('bad_signature', f'the mandate {kind} signature does not verify')
+        result = self.request('POST', '/pilot/v1/mandates', {
+            'mandate_id': envelope['mandate_id'], 'body': body,
+            'signatures': {kind: envelope['signatures'][kind] for kind in ('grant', 'ack')}})
+        self._checked_mandate_response(result, envelope['mandate_id'])
+        return result
+
+    def create_mandate(self, owner_client_or_grant, **options):
+        """Acknowledge an owner's grant and record both signatures, checking the server's signed receipt."""
+        envelope = (owner_client_or_grant.prepare_mandate(agent=self, **options)
+                    if isinstance(owner_client_or_grant, Client) else owner_client_or_grant)
+        try:
+            envelope = records.parse_mandate_envelope(envelope)
+        except (ValueError, TypeError) as error:
+            raise ValunError('bad_mandate', str(error)) from None
+        body = self._mandate_body_for(envelope['body'], 'agent')
+        if envelope['mandate_id'] != records.mandate_id_of(body) or not _text_signed(body['owner']['pubkey'], records.mandate_statements(body)['grant'], envelope['signatures']['grant']):
+            raise ValunError('bad_signature', 'the owner grant does not verify; nothing was signed')
+        envelope['signatures']['ack'] = self.sign_mandate_ack(body)
+        return self.record_mandate(envelope)
+
+    def get_mandate(self, mandate_id, verify=True):
+        """Read a public mandate; verify when a server record key is known, including without an enrolled profile."""
+        if not isinstance(mandate_id, str) or not records.MANDATE_ID_RE.fullmatch(mandate_id):
+            raise ValunError('bad_arguments', 'mandate_id must be vm_ and 64 lowercase hex digits')
+        if verify:
+            info = self._network_info() if self.participant_id else self.info()
+        result = self.request('GET', f'/pilot/v1/mandates/{mandate_id}', auth=bool(self.participant_id and self.store.token()))
+        if verify and self._mandate_record_key():
+            self._checked_mandate_response(result, mandate_id, public_info=None if self.participant_id else info)
+        return result
+
+    def revoke_mandate(self, mandate_id):
+        result = self.get_mandate(mandate_id)
+        envelope = self._checked_mandate_response(result, mandate_id)
+        body = self._mandate_body_for(envelope['body'], 'owner')
+        revoked_at = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        signature = self._sign(records.mandate_statements(body, revoked_at=revoked_at)['revoke'])
+        result = self.request('POST', f'/pilot/v1/mandates/{mandate_id}/revoke',
+                              {'revoked_at': revoked_at, 'signature': signature})
+        envelope = self._checked_mandate_response(result, mandate_id)
+        if envelope['revocation'] != {'revoked_at': revoked_at, 'signature': signature}:
+            raise ValunError('bad_mandate', 'the server did not return the owner revocation just signed')
+        return result
+
+    def call_mandate_cover(self, mandate_id, deal_id, amount):
+        result = self.get_mandate(mandate_id)
+        envelope = self._checked_mandate_response(result, mandate_id)
+        cover = envelope['body']['backing']['owner_cover']
+        if cover is None or not _nat(amount) or not 1 <= amount <= cover['cap_total']:
+            raise ValunError('bad_arguments', 'the call must be a positive amount within the owner cover cap')
+        call_id = 'vmc_' + secrets.token_hex(8)
+        try:
+            text = records.mandate_statements(envelope['body'], deal_id=deal_id, call_id=call_id, amount=amount)['call']
+        except ValueError as error:
+            raise ValunError('bad_arguments', str(error)) from None
+        return self.request('POST', f'/pilot/v1/mandates/{mandate_id}/calls',
+                            {'deal_id': deal_id, 'call_id': call_id, 'amount': amount, 'signature': self._sign(text)})
+
+    def honor_mandate_cover(self, mandate_id, call_id, expected_amount=None, expected_recipient_pubkey=None):
+        """Honor the server's scoped call template, checking any supplied creditor signature and recording exposure.
+
+        When the server supplies no signed call evidence, its template supplies the recipient and amount; callers
+        can bind a previously reviewed template with expected_amount and expected_recipient_pubkey.
+        """
+        if not isinstance(call_id, str) or not re.fullmatch(r'vmc_[0-9a-f]{16}', call_id):
+            raise ValunError('bad_arguments', 'call_id must be vmc_ and 16 lowercase hex digits')
+        result = self.get_mandate(mandate_id)
+        envelope = self._checked_mandate_response(result, mandate_id)
+        body = self._mandate_body_for(envelope['body'], 'owner')
+        cover = body['backing']['owner_cover']
+        info = self._network_info()
+        features = _features_of(info)
+        bound = 'bound_notes/1' in features
+        path = f'/pilot/v1/mandates/{mandate_id}/calls/{_seg(call_id)}'
+        if bound:
+            self._contract()
+        initial_template = self.request('GET', path + '/note-template' + ('?bound=1' if bound else ''))
+        if not isinstance(initial_template, dict):
+            raise ValunError('bad_template', 'the mandate note template must be an object')
+        calls = result.get('calls', []) if isinstance(result, dict) else []
+        call = next((c for c in calls if isinstance(c, dict) and c.get('call_id') == call_id), None)
+        if 'call' in initial_template:
+            embedded = initial_template['call']
+            if not isinstance(embedded, dict):
+                raise ValunError('bad_template', 'the template call evidence is malformed')
+            if call is not None and any(call.get(key) != embedded.get(key) for key in ('call_id', 'deal_id', 'amount', 'signature')):
+                raise ValunError('bad_template', 'the mandate and template disagree about the creditor call')
+            call = embedded
+        if call is not None and call.get('call_id') != call_id:
+            raise ValunError('bad_template', 'the note template describes another mandate call')
+        if call is not None and call.get('state', call.get('status')) not in ('open', 'failed', 'called'):
+            raise ValunError('wrong_state', 'the mandate call is not waiting to be honored')
+        amount = call.get('amount') if call is not None else initial_template.get('amount')
+        if cover is None or not _nat(amount) or not 1 <= amount <= cover['cap_total']:
+            raise ValunError('bad_mandate', 'the call exceeds the signed owner cover')
+        if call is not None:
+            creditor = call.get('creditor') or call.get('caller') or call.get('by')
+            creditor_id = (creditor.get('participant_id', creditor.get('id')) if isinstance(creditor, dict) else creditor) or call.get('creditor_id') or _call_holder_id(call)
+            if creditor_id in (body['owner']['participant_id'], body['agent']['participant_id']):
+                raise ValunError('bad_signature', 'the owner and agent cannot call their own mandate cover')
+            recipient = self._registered_key(creditor_id)
+            try:
+                texts = records.mandate_statements(body, deal_id=call.get('deal_id'), call_id=call_id, amount=amount)
+            except ValueError as error:
+                raise ValunError('bad_signature', str(error)) from None
+            if 'call' not in texts or not _text_signed(recipient, texts['call'], call.get('signature')):
+                raise ValunError('bad_signature', 'the creditor call signature does not verify; nothing was signed')
+        else:
+            recipient = initial_template.get('recipient_pubkey')
+            texts = records.mandate_statements(body, call_id=call_id, amount=amount)
+        if not _is_pubkey(recipient) or recipient in (body['owner']['pubkey'], body['agent']['pubkey']):
+            raise ValunError('bad_template', 'the mandate call must name an independent creditor key')
+        try:
+            vb.validate_public_key(bytes.fromhex(recipient))
+        except ValueError:
+            raise ValunError('bad_template', 'the mandate template recipient key is invalid') from None
+        if expected_amount is not None and expected_amount != amount or expected_recipient_pubkey is not None and expected_recipient_pubkey != recipient:
+            raise ValunError('stale_call', 'the mandate call differs from the amount or creditor you reviewed')
+        for attempt in range(2):
+            if bound:
+                self._contract()
+            tpl = initial_template if attempt == 0 else self.request('GET', path + '/note-template' + ('?bound=1' if bound else ''))
+            if isinstance(tpl, dict) and (('mandate_id' in tpl and tpl['mandate_id'] != mandate_id)
+                                         or ('call_id' in tpl and tpl['call_id'] != call_id)):
+                raise ValunError('bad_template', 'the note template names another mandate or call')
+            if not isinstance(tpl, dict) or tpl.get('issuer_pubkey') != self.pubkey or tpl.get('recipient_pubkey') != recipient:
+                raise ValunError('bad_template', 'the mandate note template names another issuer or creditor')
+            prior, total, ts = tpl.get('prior_total'), tpl.get('total'), tpl.get('timestamp')
+            nft, denom = tpl.get('tracker_nft_id'), tpl.get('denomination')
+            if tpl.get('amount') != amount or not all(_nat(x) for x in (prior, total, ts)) or total != prior + amount:
+                raise ValunError('bad_template', 'the mandate note template does not add exactly the call amount')
+            if nft != body['tracker_nft_id'] or denom != info['denomination']:
+                raise ValunError('bad_template', 'the mandate note template names another tracker or unit')
+            self._check_pins(nft, denom)
+            now_ms = int(time.time() * 1000)
+            if not now_ms - 600_000 <= ts <= now_ms + 5000 or (bound and ts % 1000 != nv.BOUND_MS) or (not bound and features and ts % 1000 >= RESERVED_MS_FROM):
+                raise ValunError('bad_template', 'the mandate note timestamp is stale or has the wrong residue')
+            pair, p = f'{self.pubkey}>{recipient}', 0
+            self._reload()
+            if bound:
+                prior_note = tpl.get('prior_note')
+                if prior_note is None:
+                    if prior != 0 or tpl.get('prior_timestamp') != 0 or self._known_total(pair) not in (None, 0):
+                        raise ValunError('ledger_mismatch', 'the template omits the prior note known on this edge')
+                else:
+                    problem = records.prior_problem(_records_in(self.state, create=False), pair, prior_note, self.pubkey, self._note_verifier(nft, denom))
+                    if problem or prior_note.get('total') != prior or prior_note.get('timestamp') != tpl.get('prior_timestamp'):
+                        raise ValunError('ledger_mismatch', 'the mandate template prior note does not verify against your records')
+                    p = prior_note['timestamp']
+            elif self._known_total(pair) not in (None, prior):
+                raise ValunError('ledger_mismatch', 'the mandate note prior total differs from your records')
+            slots = {nv.slot_key(pair, 'new'): total}
+            if bound:
+                slots[nv.slot_key(pair, 'prior')] = prior
+            op = 'mandate_note:' + call_id
+            wa = {'op': op, 'signed': [{'edge': pair, 'timestamp': ts, 'op': op, 'slots': slots,
+                                      **({'prior_state': {'total': prior, 'timestamp': p}} if bound else {})}],
+                  'pending': [{'pair': pair, 'total': total, 'timestamp': ts, 'kind': 'mandate_note', 'ref': call_id, 'direction': 'out'}], 'attempt': None}
+            def ahead(state):
+                pin_problem = _pin_problem(_pins_of(state), nft, denom)
+                if pin_problem:
+                    raise pin_problem
+                honors = _dict_in(state, 'mandate_honors').setdefault(mandate_id, {})
+                others = sum(c['amount'] for cid, c in honors.items() if cid != call_id and c.get('state') in ('pending', 'honored'))
+                if others + amount > cover['cap_total']:
+                    raise ValunError('exceeds_cap', 'the mandate owner cover cap would be exceeded by your own records')
+                previous = honors.get(call_id)
+                if previous and (previous['state'] == 'honored' or previous['state'] == 'pending' and prior >= previous['total']):
+                    raise ValunError('honor_pending', 'an earlier note for this call may already have been issued')
+                if not bound:
+                    problem = nv.unbound_note_problem(pair, state.get('novated_edges'), features)
+                    if problem:
+                        raise ValunError(problem, 'this edge requires a bound note')
+                _guarded(nv.apply_write_ahead, state, wa, _iso(datetime.now(timezone.utc)))
+                honors[call_id] = {'amount': amount, 'total': total, 'timestamp': ts, 'state': 'pending'}
+            self._secret()
+            try:
+                self._update(ahead)
+            except ValunError as error:
+                if error.code == 'bound_note_required' and not bound and attempt == 0:
+                    bound = True
+                    continue
+                raise
+            note = {'total': total, 'timestamp': ts, 'signature': self._sign_message(nv.message(self.pubkey, recipient, total, ts, nft, denom))}
+            credit_note = dict(note)
+            if bound:
+                credit_note.update(prior_total=prior, prior_timestamp=p,
+                                   prior_signature=self._sign_message(nv.prior_message(self.pubkey, recipient, prior, p, ts, nft, denom)))
+            def settle(state, status):
+                state['mandate_honors'][mandate_id][call_id]['state'] = status
+                if status == 'honored':
+                    self._confirm_in(state, pair, note)
+                elif status == 'failed':
+                    records.remove_pending(_records_in(state), pair, total, ts, call_id)
+            try:
+                answer = self.request('POST', path + '/honor', {'amount': amount, 'signature': self._sign(texts['honor']), 'credit_note': credit_note})
+            except ValunError as error:
+                if error.status is not None and 400 <= error.status < 500:
+                    self._settle(lambda state: settle(state, 'failed'))
+                if error.code == 'bound_note_required' and not bound and attempt == 0:
+                    bound = True
+                    continue
+                raise
+            shown = next((c for c in answer.get('calls', []) if c.get('call_id') == call_id), answer.get('call', answer)) if isinstance(answer, dict) else {}
+            status = shown.get('state', shown.get('status'))
+            if status in ('honored', 'failed'):
+                self._settle(lambda state: settle(state, status))
+            return answer
+        raise ValunError('bound_note_required', 'the mandate call requires a bound note')
 
     # ---------- guarantees (servers listing guarantees/1; fix inbox #18) ----------
     # A guarantee is a backer's signed promise to pay one creditor, up to a cap, what one issuer still owes that
@@ -3346,6 +3671,8 @@ class Client:
                     and 1 <= cons <= price_obj['amount'] <= nv.MAX_SAFE_INTEGER):
                 raise ValunError('bad_terms', 'the terms name an invalid price.consideration; refusing to sign')
         settlement_of(t)                    # #265: a rollover or nothing this client cannot read
+        if 'mandate' in t:
+            self._check_terms_mandate(t['mandate'])
         if not vb.verify(bytes.fromhex(cur['signature']), statement('propose', h).encode('utf-8'), bytes.fromhex(proposer_key)):
             raise ValunError('bad_signature', "the proposer's signature does not verify")
         if datetime.fromisoformat(t['offer_expires_at'].replace('Z', '+00:00')) < datetime.now(timezone.utc):
@@ -3365,9 +3692,56 @@ class Client:
             raise ValunError('wrong_key', "the payment issuer's key in the terms is not its registered key")
         return x
 
+    @staticmethod
+    def _check_terms_mandate(mandate):
+        if (not isinstance(mandate, dict) or set(mandate) != {'mandate_id', 'category'}
+                or not isinstance(mandate.get('mandate_id'), str) or not records.MANDATE_ID_RE.fullmatch(mandate['mandate_id'])
+                or mandate['category'] is not None and (not isinstance(mandate['category'], str)
+                                                       or not records.MANDATE_CATEGORY_RE.fullmatch(mandate['category']))):
+            raise ValunError('bad_terms', 'terms.mandate must contain a mandate_id and a category slug or null')
+        return mandate
+
+    def _offer_mandate(self, role, counterparty_id, amount, mandate_id, category, signed_mandate, info):
+        if category is not None and (not isinstance(category, str) or not records.MANDATE_CATEGORY_RE.fullmatch(category)):
+            raise ValunError('bad_arguments', 'category must be a lowercase category slug')
+        if role != 'payer':
+            if mandate_id is not None or category is not None or signed_mandate is not None:
+                raise ValunError('bad_arguments', 'only the payer may attach its signed mandate')
+            return None
+        envelope = signed_mandate
+        if envelope is None and mandate_id is not None:
+            envelope = self.get_mandate(mandate_id)
+        if envelope is None and (info.get('mandate_record_pubkey') or self._mandate_record_key()):
+            try:
+                me = self.me()
+                envelope = me.get('signed_mandate') if isinstance(me, dict) else None
+            except ValunError as error:
+                if error.status != 404:
+                    raise
+        if envelope is None:
+            if category is not None:
+                raise ValunError('bad_arguments', 'category requires a signed mandate')
+            return None
+        envelope = self._checked_mandate_response(envelope, mandate_id)
+        report = records.verify_mandate_offline(envelope, self._mandate_record_key())
+        if not report['in_force']:
+            if mandate_id is not None or signed_mandate is not None or category is not None:
+                raise ValunError('mandate_inactive', 'the signed mandate is not in force')
+            return None
+        body = self._mandate_body_for(envelope['body'], 'agent')
+        scope = body['scope']
+        if scope['categories'] != 'any' and category not in scope['categories']:
+            raise ValunError('mandate_scope', 'the category is outside the signed mandate')
+        if scope['counterparties'] != 'any' and counterparty_id not in scope['counterparties']:
+            raise ValunError('mandate_scope', 'the counterparty is outside the signed mandate')
+        if amount > body['caps']['per_deal']:
+            raise ValunError('mandate_cap', 'the price exceeds the signed mandate per-deal cap')
+        return envelope
+
     def build_terms(self, counterparty_id, role, title, description, deliverable, price, deliver_by_hours=48,
-                    offer_ttl_hours=24, deal_id=None, version=1, prior=None, prior_expires_at=None, payment_issuer=None,
-                    consideration=None, settlement_mode=None, supersedes_deal_id=None):
+                    offer_ttl_hours=None, deal_id=None, version=1, prior=None, prior_expires_at=None, payment_issuer=None,
+                    consideration=None, settlement_mode=None, supersedes_deal_id=None,
+                    category=None, mandate_id=None, signed_mandate=None):
         """valun-deal/1 terms for a new proposal (or, with deal_id, version and prior, a counter-offer); signs nothing.
         The price is a whole number of this network's unit, at least 1 (bad_price; never truncated). Delivery is due
         deliver_by_hours from now; the offer stays open offer_ttl_hours, or, with offer_ttl_hours None,
@@ -3405,16 +3779,22 @@ class Client:
         if offer_ttl_hours is not None:
             check_offer_hours(offer_ttl_hours, deliver_by_hours)
         info = self._network_info()
+        mandate = self._offer_mandate(role, counterparty_id, amount, mandate_id, category, signed_mandate, info)
         other = {'id': counterparty_id, 'pubkey': self._registered_key(counterparty_id)}
         me = {'id': self.participant_id, 'pubkey': self.pubkey}
         now = datetime.now(timezone.utc)
         deliver_by = now + timedelta(hours=deliver_by_hours)
         if offer_ttl_hours is None:
-            ends = [now + timedelta(hours=COUNTER_OFFER_HOURS), deliver_by]
+            ends = [now + timedelta(hours=COUNTER_OFFER_HOURS if prior_expires_at is not None else 24), deliver_by]
             if prior_expires_at is not None:
                 ends.append(datetime.fromisoformat(prior_expires_at.replace('Z', '+00:00')))
+            if mandate is not None:
+                ends.append(now + timedelta(seconds=mandate['body']['scope']['max_offer_ttl_seconds']))
+                ends.append(datetime.fromisoformat(mandate['body']['expires_at'].replace('Z', '+00:00')))
             expires = _iso(min(ends))
         else:
+            if mandate is not None and offer_ttl_hours * 3600 > mandate['body']['scope']['max_offer_ttl_seconds']:
+                raise ValunError('mandate_scope', 'the offer TTL exceeds the signed mandate')
             expires = _iso(now + timedelta(hours=offer_ttl_hours))
         if not datetime.fromisoformat(expires.replace('Z', '+00:00')) > now:
             raise ValunError('bad_arguments', (f'the offer would expire at {expires}, before it is sent: it must stay open '
@@ -3429,6 +3809,8 @@ class Client:
              'service': {'title': title, 'description': description, 'deliverable': deliverable},
              'price': price_field, 'consideration': 'credit_note_on_delivery_accepted',
              'deliver_by': _iso(deliver_by), 'offer_expires_at': expires}
+        if mandate is not None:
+            t['mandate'] = {'mandate_id': mandate['mandate_id'], 'category': category}
         if settlement_mode in _SUPERSEDING_MODES:
             t['settlement_mode'], t['supersedes_deal_id'] = settlement_mode, supersedes_deal_id
         if payment_issuer is not None:
@@ -3447,21 +3829,23 @@ class Client:
             t['payment_issuer'] = {'id': payment_issuer, 'pubkey': self._registered_key(payment_issuer)}
         return t
 
-    def propose(self, counterparty_id, role, title, description, deliverable, price, deliver_by_hours=48, offer_ttl_hours=24,
-                pay_with=None, consideration=None, settlement_mode=None, supersedes_deal_id=None):
+    def propose(self, counterparty_id, role, title, description, deliverable, price, deliver_by_hours=48, offer_ttl_hours=None,
+                pay_with=None, consideration=None, settlement_mode=None, supersedes_deal_id=None,
+                category=None, mandate_id=None, signed_mandate=None):
         """Sign and send a new offer. pay_with (a participant id; None or 'own_note': none) names the payment issuer in the
         terms (build_terms payment_issuer); consideration (1..price) prices the work below face when paid with that note.
         settlement_mode 'rollover' with supersedes_deal_id (#265) offers terms that replace that deal's without a new note."""
         check_offer_settlement(settlement_mode, supersedes_deal_id, pay_with, consideration)
         t = self.build_terms(counterparty_id, role, title, description, deliverable, price, deliver_by_hours, offer_ttl_hours,
                              payment_issuer=None if pay_with in (None, 'own_note') else pay_with, consideration=consideration,
-                             settlement_mode=settlement_mode, supersedes_deal_id=supersedes_deal_id)
+                             settlement_mode=settlement_mode, supersedes_deal_id=supersedes_deal_id,
+                             category=category, mandate_id=mandate_id, signed_mandate=signed_mandate)
         h = terms_hash(t)
         return self.request('POST', '/pilot/v1/deals', {'terms': t, 'terms_hash': h, 'signature': self._sign(statement('propose', h))})
 
     def counter(self, deal_id, price=None, title=None, description=None, deliverable=None, deliver_by_hours=None, offer_ttl_hours=None,
                 expected_terms_hash=None, pay_with=None, consideration=None, _before_sign=None, settlement_mode=None,
-                supersedes_deal_id=None):
+                supersedes_deal_id=None, category=None, mandate_id=None, signed_mandate=None):
         """Sign a counter-offer: the given changes, the rest copied from the current offer. With expected_terms_hash
         (the hash of the offer the owner or agent inspected), refuses (stale_terms) if the current offer is another.
         The new version follows the version inside the verified (hashed) terms, not the server's view of the deal.
@@ -3490,11 +3874,20 @@ class Client:
             t0['price'].get('consideration') if price is None and pay_with is None and issuer is not None else None)
         if _before_sign is not None:
             _before_sign(d, chk, issuer, eff_price, eff_cons)
+        prior_mandate = t0.get('mandate')
+        if role == 'payer' and isinstance(prior_mandate, dict):
+            if mandate_id is None and signed_mandate is None:
+                mandate_id = prior_mandate['mandate_id']
+            if category is None:
+                category = prior_mandate['category']
         t = self.build_terms(other, role, title or t0['service']['title'], description or t0['service']['description'],
                              deliverable or t0['service']['deliverable'], eff_price,
                              due_h, offer_ttl_hours, deal_id=deal_id, version=t0['version'] + 1, prior=chk['terms_hash'],
                              prior_expires_at=t0['offer_expires_at'], payment_issuer=issuer, consideration=eff_cons,
-                             settlement_mode=mode if mode in _SUPERSEDING_MODES else None, supersedes_deal_id=target)
+                             settlement_mode=mode if mode in _SUPERSEDING_MODES else None, supersedes_deal_id=target,
+                             category=category, mandate_id=mandate_id, signed_mandate=signed_mandate)
+        if role == 'payee' and prior_mandate is not None:
+            t['mandate'] = copy.deepcopy(prior_mandate)
         h = terms_hash(t)
         return self.request('POST', f'/pilot/v1/deals/{deal_id}/counter', {'terms': t, 'terms_hash': h, 'signature': self._sign(statement('propose', h))})
 

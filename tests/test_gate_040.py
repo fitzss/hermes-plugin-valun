@@ -82,6 +82,9 @@ ARGS = {
     'valun_respond_guarantee': [{'guarantee_id': 'vg_0000000000000001', 'action': a}
                                 for a in ('accept', 'decline', 'withdraw', 'release', 'honor', 'Accept', None)],
     'valun_call_guarantee': [{'guarantee_id': 'vg_0000000000000001'}, {'guarantee_id': 'vg_0000000000000001', 'amount': 2}],
+    'valun_mandate': [{'action': 'show', 'mandate_id': 'vm_' + '0' * 64}, {'action': 'verify', 'envelope': '{}'},
+                      {'action': 'call_cover', 'mandate_id': 'vm_' + '0' * 64, 'deal_id': 'vd_0000000000000001', 'amount': 2},
+                      {'action': 'honor_cover', 'mandate_id': 'vm_' + '0' * 64, 'call_id': 'vmc_0000000000000001'}, {}],
 }
 RECORDED = {'agent_limits': {'max_issue_per_deal': 10, 'min_price_as_payee': 3}}
 

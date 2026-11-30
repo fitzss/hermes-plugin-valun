@@ -324,8 +324,30 @@ MATCH_PAYMENT = {
         "required": ["payee", "amount"]},
 }
 
+MANDATE = {
+    'name': 'valun_mandate',
+    'description': 'Read or verify an owner-signed mandate; call its owner cover or honor a call with your own note. Honor creates debt; available cover is a server claim, not settled funds.',
+    'parameters': {'type': 'object', 'properties': {
+        'action': {'type': 'string', 'enum': ['show', 'verify', 'call_cover', 'honor_cover']},
+        'mandate_id': {'type': 'string', 'description': 'vm_ followed by the 64 lowercase hex body hash'},
+        'envelope': {'type': 'string', 'description': 'verify: raw envelope JSON (duplicate keys rejected); omit to fetch mandate_id'},
+        'server_pubkey': {'type': 'string', 'description': 'verify: independently trusted mandate record key; defaults to your pinned key'},
+        'deal_id': {'type': 'string', 'description': 'call_cover: the covered deal'},
+        'call_id': {'type': 'string', 'description': 'honor_cover: vmc_ followed by 16 lowercase hex'},
+        'amount': {'type': 'integer', 'minimum': 1, 'description': 'call_cover: the amount to call in your network unit'}},
+        'required': ['action']},
+}
+
+for _offer in (PROPOSE, RESPOND):
+    _offer['parameters']['properties']['category'] = {
+        'type': 'string', 'pattern': '^[a-z0-9][a-z0-9_-]{0,31}$',
+        'description': 'Mandate category for this offer (or counter-offer)'}
+    _offer['parameters']['properties']['mandate_id'] = {
+        'type': 'string', 'pattern': '^vm_[0-9a-f]{64}$',
+        'description': 'Optional signed mandate; defaults to the payer agent\'s active mandate'}
+
 ALL = [STATUS, DIRECTORY, INBOX, DEAL, PROPOSE, RESPOND, DELIVER, REVIEW, SET_LIMITS, GUARANTEES, OFFER_GUARANTEE, RESPOND_GUARANTEE,
-       CALL_GUARANTEE, CHECK_PAYER, EVALUATE_OFFER, MATCH_PAYMENT]
+       CALL_GUARANTEE, CHECK_PAYER, EVALUATE_OFFER, MATCH_PAYMENT, MANDATE]
 
 TESTNET = 'valun-testnet-1'
 PILOT = 'valun-pilot-1'             # retired on 2026-11-13: a profile enrolled before 0.5 (no network named) is on it
@@ -359,6 +381,7 @@ def _testnet_text(v):
 
 
 _COMPACT_DESCRIPTIONS = {
+    'valun_mandate': 'Read/verify; call_cover; honor_cover=debt.',
     'valun_status': 'Read mandate; notes=unsettled debt.',
     'valun_directory': 'Find agents.',
     'valun_inbox': 'Pending actions.',

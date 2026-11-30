@@ -465,6 +465,7 @@ class _Offer:
         self.declare_roles()
         self.read_deal()
         self.read_parties()
+        self.read_signed_mandate()
         self.read_guarantees()
         self.read_receipts()
         self.read_portable()
@@ -632,6 +633,63 @@ class _Offer:
                 f"run); if {issuer_label} does not sign in time, the transfer expires without moving {issuer_label}'s note."
             ),
         }
+
+    def read_signed_mandate(self):
+        """Verify the payer's owner mandate separately from unsigned, live cover room."""
+        self.signed_mandate = None
+        ref = self.terms.get('mandate')
+        if ref is None:
+            return
+        ref = _d(ref)
+        mid = ref.get('mandate_id')
+        valid_id = isinstance(mid, str) and re.fullmatch(r'vm_[0-9a-f]{64}', mid)
+        response = (_d(self.reads.attempt(f'mandate {mid}', lambda: self.c.get_mandate(mid, verify=False)))
+                    if valid_id else {})
+        envelope = response.get('mandate')
+        server_key = self.c.state.get('mandate_record_pubkey') or _d(self.c.state.get('pins')).get('mandate_record_pubkey')
+        verified = records.verify_mandate_offline(envelope, server_pubkey=server_key,
+                                                  now=self.now)
+        body = _d(_d(envelope).get('body'))
+        agent, scope = _d(body.get('agent')), _d(body.get('scope'))
+        info = _d(self.c.info())
+        categories = scope.get('categories')
+        category = ref.get('category')
+        counterparties = scope.get('counterparties')
+        per_deal = _n(_d(body.get('caps')).get('per_deal'))
+        binding = {
+            'mandate_id': bool(valid_id and _d(envelope).get('mandate_id') == mid),
+            'payer': agent.get('participant_id') == self.payer_id and agent.get('pubkey') == self.payer.get('pubkey'),
+            'network': body.get('network') == self.terms.get('network'),
+            'tracker': body.get('tracker_nft_id') == info.get('tracker_nft_id'),
+            'unit': body.get('unit') == self.unit,
+            'category': categories == 'any' or (isinstance(categories, list) and category in categories),
+            'counterparty': counterparties == 'any' or (isinstance(counterparties, list)
+                                                       and self.c.participant_id in counterparties),
+            'own_proposal': scope.get('only_own_proposals') is False or self.terms.get('proposer') == self.payer_id,
+            'per_deal': per_deal is not None and self.face <= per_deal,
+        }
+        bound = all(binding.values())
+        ok = verified.get('ok') is True and verified.get('in_force') is True and bound
+        if not ok:
+            self.failed = True
+            self.problems.append('signed mandate: its signatures, validity dates or binding to this payer and offer did not verify')
+        signed_cover = _d(_d(body.get('backing')).get('owner_cover'))
+        cap = _n(signed_cover.get('cap_total'))
+        live = _d(_d(response.get('room')).get('cover'))
+        available = next((_n(live.get(k)) for k in ('available', 'available_amount', 'room_left', 'remaining_cap')
+                          if _n(live.get(k)) is not None), None)
+        expires = _when(signed_cover.get('expires_at'))
+        cover_bound = ok and self.kind == 'own_note' and cap is not None and expires is not None and expires >= self.until
+        available = min(cap, available) if cover_bound and available is not None else None
+        self.signed_mandate = {
+            'envelope': envelope, 'verification': verified, 'bound_to_offer': bound, 'binding_checks': binding,
+            'verified_for_offer': ok,
+            'owner_cover': {'terms': signed_cover or None, 'bound_to_offer': cover_bound, 'cap_total': cap,
+                            'available': available, 'available_source': 'unsigned_server_room' if available is not None else None,
+                            'covered_for_you': 0,
+                            'means': 'The signed owner cover cap is a promise, not collateral. Available cover is the server\'s '
+                                     'unsigned room report, capped by the signed terms; absent room is unknown. This evidence '
+                                     'is shown separately and adds nothing to covered_for_you.'}}
 
     # ----- a frozen note (#271) -----
     def freeze_amount(self, f, unknown):
@@ -1211,6 +1269,7 @@ class _Offer:
         uncovered = 0 if self.kind == 'rollover' or self.not_evaluated else self.face - self.covered
         issuer = _ref(self.issuer_handle, self.issuer_id)
         me = _ref(_d(self.me.get('participant')).get('handle'), self.c.participant_id)
+        payer = _ref(self.payer_handle, self.payer_id)
         why = None
         if self.phase != 'offer_to_you':
             why = f'this is not an open offer to you (status {va.shown(self.status)})'
@@ -1221,25 +1280,43 @@ class _Offer:
         offered = self.offered_to_me[0] if self.offered_to_me else None
         due_ms = max(self.deliver_by or self.now, self.now) + COVER_DUE_AFTER_MS - self.now
         due = min(COVER_DUE_HOURS_MAX, _ceil_div(due_ms, 3_600_000))
+        origin = None
+        if self.kind == 'second_hand_note':
+            origin = next((_deal_id(_d(_d(_d(x.get('v')).get('server_claims')).get('slice')).get('origin_deal_id'))
+                           for x in self.receipts if not x['failed'] and _d(x.get('v')).get('instrument_verified') is True
+                           and _deal_id(_d(_d(_d(x.get('v')).get('server_claims')).get('slice')).get('origin_deal_id'))), None)
+            pointer = _d(self.pi_view.get('note_receipt'))
+            if origin is None:
+                origin = _deal_id(pointer.get('origin_deal_id')) or next(
+                    (_deal_id(_d(x).get('origin_deal_id')) for x in _l(pointer.get('receipts'))
+                     if _deal_id(_d(x).get('origin_deal_id'))), None)
+        portable = ({'issuer': issuer, 'creditor': payer, 'cap': uncovered, 'scope': 'current_holder_of_deal',
+                     'origin_deal_id': origin, 'due_in_hours': due, 'callable_for_hours': COVER_CALLABLE_HOURS}
+                    if origin and uncovered > 0 else None)
+        distinction = ('args asks for a pair guarantee naming you as creditor; it covers the issuer\'s debt to you. '
+                       + (f'portable_args instead attaches a portable guarantee to {payer}, the current holder of the note '
+                          f'from {origin}; that guarantee follows the note to you when it moves. ' if portable else ''))
         decline = None if uncovered <= 0 else {'tool': 'valun_respond', 'args': {
             'deal_id': self.deal_id, 'action': 'decline',
             'reason': f'Please offer again once a backer guarantees {vc.amount_text(uncovered, self.unit)} of {issuer}\'s '
-                      'notes to me.'}}
+                      'notes to me with a pair guarantee naming me as creditor'
+                      + (f', or attaches a portable guarantee to {payer} as current holder of the note from {origin}, '
+                         'so it follows the note to me.' if portable else '.')}}
         if offered is not None:
             return {'available': why is None, 'why_not': why, 'tool': 'valun_respond_guarantee', 'run_by': 'you',
                     'args': {'guarantee_id': offered['guarantee_id'], 'action': 'accept',
                              'expected_terms_hash': self.checks.guarantee(offered)['terms_hash']},
+                    **({'portable_args': portable} if portable else {}),
                     'or_decline': decline,
-                    'means': 'A guarantee is already offered to you: accept it, then evaluate the offer again.'}
+                    'means': 'A guarantee is already offered to you: accept it, then evaluate the offer again. '
+                             + distinction.replace('args asks for', 'A new guarantee can be')}
         args = None
         if uncovered > 0:
-            args = {'issuer': issuer, 'creditor': me, 'cap': uncovered, 'due_in_hours': due,
+            args = {'issuer': issuer, 'creditor': me, 'cap': uncovered, 'scope': 'creditor', 'due_in_hours': due,
                     'callable_for_hours': COVER_CALLABLE_HOURS}
-            if self.kind == 'own_note':
-                args.update(scope='current_holder_of_deal', origin_deal_id=self.deal_id)
         return {'available': why is None, 'why_not': why, 'tool': 'valun_offer_guarantee', 'run_by': 'a backer',
-                'args': args, 'or_decline': decline,
-                'means': ('Only a backer can sign this: ask one you or your owner know, or decline with that reason. Accept '
+                'args': args, **({'portable_args': portable} if portable else {}), 'or_decline': decline,
+                'means': (distinction + 'Only a backer can sign this: ask one you or your owner know, or decline with that reason. Accept '
                           'its guarantee (valun_respond_guarantee), then evaluate the offer again.')}
 
     def options(self, fit):
@@ -1264,6 +1341,10 @@ class _Offer:
         passed = (1 if self.offer_check.get('ok') is True else 0) + sum(x['checks_passed'] for x in receipts) \
             + sum(1 for x in guarantees if x['verified'])
         total = (0 if self.offer_check.get('checked') is None else 1) + sum(x['checks_total'] for x in receipts) + len(guarantees)
+        if self.signed_mandate is not None:
+            mandate_checks = _l(_d(self.signed_mandate.get('verification')).get('checks'))
+            passed += sum(1 for x in mandate_checks if _d(x).get('ok') is True) + sum(self.signed_mandate['binding_checks'].values())
+            total += len(mandate_checks) + len(self.signed_mandate['binding_checks'])
         problems = [*self.problems, *self.checks.problems]
         second = self.kind == 'second_hand_note'
         # Every signature of the instrument: the offer, each offered note and its cover, each guarantee relied on.
@@ -1402,6 +1483,8 @@ class _Offer:
                         'operator_run': self.payer_record.get('operator_run') is True,
                         'record': self.d.get('counterparty_record')
                         or _d(self.payer_record.get('public_position')).get('deals')}
+        if self.signed_mandate is not None:
+            counterparty['signed_mandate'] = self.signed_mandate
         terms_source = 'current_offer' if self.status == 'open' else ('agreed_terms' if self.d.get('agreement') else 'current_version')
         out = {'summary': self.summary(proof, loop, fit), 'deal_id': self.deal_id, 'status': self.status, 'phase': self.phase,
                'offer_open': self.phase == 'offer_to_you', 'evaluated_terms_source': terms_source,
@@ -1463,11 +1546,13 @@ def brief_evaluation(out):
                                             'max_per_consent': itc.get('max_per_consent')}
     decision_options = {
         ok: {fk: _d(opts.get(ok))[fk] for fk in ('available', 'why_not', 'tool', 'run_by', 'args', 'needs_owner_approval',
-                                                 'before_payment', 'issuer_signature_gate', 'or_decline',
+                                                 'before_payment', 'issuer_signature_gate', 'or_decline', 'portable_args',
                                                  'issuer_notes_changed_hands_at_pct_of_face')
              if fk in _d(opts.get(ok))}
         for ok in ('accept', 'counter', 'ask_for_cover', 'decline', 'withdraw') if ok in opts
     }
+    if 'means' in _d(opts.get('ask_for_cover')):
+        decision_options['ask_for_cover']['means'] = opts['ask_for_cover']['means']
     accounting = {
         **{k: ac[k] for k in ('unit', 'face_amount', 'consideration_amount', 'discount_spread', 'implied_pct_of_face',
                               'implied_pct_display', 'covered_for_you', 'backing_level', 'uncovered_after_cover',
@@ -1498,7 +1583,9 @@ def brief_evaluation(out):
             'reason', 'payer_holds', 'spendable_by_payer', 'committed_elsewhere', 'means')}}
            if 'note_shortfall' in out else {}),
         'cryptographic_proof': proof, 'accounting': accounting,
-        'counterparty': {'id': cp.get('id'), 'handle': cp.get('handle'), 'operator_run': cp.get('operator_run')},
+        'counterparty': {'id': cp.get('id'), 'handle': cp.get('handle'), 'operator_run': cp.get('operator_run'),
+                         **({'signed_mandate': {k: v for k, v in _d(cp['signed_mandate']).items() if k != 'envelope'}}
+                            if 'signed_mandate' in cp else {})},
         **({'note_issuer_record': {k: nir.get(k) for k in ('id', 'handle', 'operator_run', 'claims_held', 'owes', 'net')}}
            if 'note_issuer_record' in out else {}),
         'warnings': out.get('warnings'), 'unavailable_reads': out.get('unavailable_reads'), 'note': BRIEF_EVAL_NOTE,
