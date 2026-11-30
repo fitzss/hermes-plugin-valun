@@ -184,17 +184,20 @@ def mandate_statements(body_or_hash, *, recorded_at=None, revoked_at=None, deal_
     return out
 
 
+def _unique_pairs(items):
+    """A JSON object's pairs as a dict, refusing a key given twice (json.loads' object_pairs_hook)."""
+    value = {}
+    for key, item in items:
+        if key in value:
+            raise ValueError(f'duplicate JSON key: {key}')
+        value[key] = item
+    return value
+
+
 def parse_mandate_envelope(envelope):
     """Read a mandate JSON envelope, rejecting duplicate and unknown keys at every signed level."""
-    def pairs(items):
-        value = {}
-        for key, item in items:
-            if key in value:
-                raise ValueError(f'duplicate JSON key: {key}')
-            value[key] = item
-        return value
     if isinstance(envelope, (str, bytes, bytearray)):
-        envelope = json.loads(envelope, object_pairs_hook=pairs)
+        envelope = json.loads(envelope, object_pairs_hook=_unique_pairs)
     _mandate_keys(envelope, 'mandate_id body signatures revocation', 'mandate envelope')
     validate_mandate_body(envelope['body'])
     if not isinstance(envelope['mandate_id'], str) or not MANDATE_ID_RE.fullmatch(envelope['mandate_id']):
@@ -270,6 +273,63 @@ def verify_mandate_offline(envelope, server_pubkey=None, now=None):
             out['in_force'] = out['status'] == 'active'
     except Exception as error:  # malformed untrusted input never escapes the verifier
         check('envelope', False, str(error))
+    return out
+
+
+# M-137: what verify_mandate_answer adds to its report when it read the envelope out of a saved mandate answer.
+MANDATE_ANSWER_WORDS = ('Read from the "mandate" field of a saved mandate answer (what valun mandate show and valun_mandate '
+                        "show print): the answer's other fields (answer_fields_not_checked) are the server's unsigned "
+                        'claims, not checked here.')
+_MANDATE_JSON_DEPTH = 24            # the JavaScript client's strict JSON reader refuses anything nested deeper
+
+
+def _refuse_constant(name):
+    raise ValueError(f'invalid JSON value: {name}')
+
+
+def _nested_deeper_than(value, depth):
+    stack = [(value, 0)]
+    while stack:
+        item, at = stack.pop()
+        if at > depth:
+            return True
+        if isinstance(item, dict):
+            stack.extend((x, at + 1) for x in item.values())
+        elif isinstance(item, list):
+            stack.extend((x, at + 1) for x in item)
+    return False
+
+
+def _mandate_answer(value):
+    """(envelope, answer_fields): the envelope in the "mandate" field of a saved mandate answer ({"mandate": envelope,
+    "status": ..., "room": ...}: a JSON object, or its text, with a "mandate" object and no "body"), and the answer's
+    other keys, sorted; otherwise (value, None), value as it was given. Text is read as strictly as the JavaScript
+    client reads it: with a key given twice at any level (the answer's own included), NaN or Infinity, or nesting deeper
+    than _MANDATE_JSON_DEPTH it is no answer, and the verifier then says why it is no envelope either."""
+    parsed = value
+    if isinstance(value, (str, bytes, bytearray)):
+        try:
+            parsed = json.loads(value, object_pairs_hook=_unique_pairs, parse_constant=_refuse_constant)
+        except (ValueError, RecursionError):
+            return value, None
+        if _nested_deeper_than(parsed, _MANDATE_JSON_DEPTH):
+            return value, None
+    if isinstance(parsed, dict) and 'body' not in parsed and isinstance(parsed.get('mandate'), dict):
+        return parsed['mandate'], sorted(str(k) for k in parsed if k != 'mandate')
+    return value, None
+
+
+def verify_mandate_answer(value, server_pubkey=None, now=None):
+    """verify_mandate_offline of a mandate envelope, or (M-137) of the envelope a saved mandate answer holds: the JSON that
+    `valun mandate show`, valun_mandate show and GET /pilot/v1/mandates/{id} give, {"mandate": envelope, "status",
+    "room", ...}. Only the envelope is verified, as strictly as verify_mandate_offline verifies it: the answer's other
+    fields are the server's unsigned claims, named in the report's answer_fields_not_checked (and its what_this_means).
+    Anything that is not such an answer is verified exactly as verify_mandate_offline verifies it."""
+    envelope, fields = _mandate_answer(value)
+    out = verify_mandate_offline(envelope, server_pubkey=server_pubkey, now=now)
+    if fields is not None:
+        out['answer_fields_not_checked'] = fields
+        out['what_this_means'].append(MANDATE_ANSWER_WORDS)
     return out
 
 

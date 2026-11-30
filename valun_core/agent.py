@@ -32,6 +32,7 @@ from . import client as vc
 from . import fences
 from . import measure
 from . import novation as nv
+from . import private_envelope as pe
 from . import records
 from . import sandbox
 from . import schemas
@@ -731,6 +732,44 @@ def _terms_of(r):
     """The current terms a deal view shows ({} when it shows none)."""
     cur = r.get('current') if isinstance(r, dict) and isinstance(r.get('current'), dict) else {}
     return cur.get('terms') if isinstance(cur.get('terms'), dict) else {}
+
+
+# valun-private/1 (private_envelope.py; PROTOCOL.md section 21): what the tools say of end-to-end encrypted deal fields.
+PRIVATE_OFFER_WORDS = ("the description and the deliverable are end-to-end encrypted (valun-private/1) to {who}'s key: the "
+                       'Valun server stores only ciphertext; the title, price, parties and deadlines stay public')
+PRIVATE_DELIVERY_WORDS = ("the delivery is end-to-end encrypted (valun-private/1) to the payer's key: the Valun server stores "
+                          'only ciphertext; sha256 is the hash of the envelope you signed')
+PRIVATE_FIELDS_NOTE = ('valun-private/1: these fields travel end-to-end encrypted between the two parties; your Valun client '
+                       'opened them locally with your key and checked their authentication tags. The signed terms and the '
+                       "delivery's sha256 cover the encrypted envelopes; read and judge the text here.")
+
+
+def private_fields_of(c, d):
+    """The deal view's valun-private/1 fields opened with the agent's key (Client.decrypt_deal_view), or None for a view
+    that holds none: then nothing is called, and every tool answers exactly as before."""
+    return c.decrypt_deal_view(d) if pe.private_texts(d) else None
+
+
+def _measured_from(chk):
+    """What an approval's sha256 was recomputed from: the delivered text, or for a private delivery its envelope."""
+    return ('the encrypted delivery; your Valun client decrypted the text measured here' if chk.get('private_delivery')
+            else 'the text measured here')
+
+
+def _opened(chk, fields):
+    """An approval's checked values (_checked) with the private texts the agent's key opened, to show and measure: the
+    service's description and deliverable, and the delivered content (private_delivery). The terms, their hash and the
+    delivery's sha256 stay the signed envelopes' (what the call pins and signs)."""
+    out = dict(chk)
+    svc = dict(chk['service'])
+    for key, kind in (('description', 'description'), ('deliverable', 'deliverable_spec')):
+        if isinstance(fields.get(kind), str) and pe.is_private_envelope(svc.get(key)):
+            svc[key] = fields[kind]
+    out['service'] = svc
+    if isinstance(fields.get('deliverable'), str) and pe.is_private_envelope(chk.get('content')):
+        out['content'] = fields['deliverable']
+        out['private_delivery'] = True
+    return out
 
 
 def _handle_of(r, default='the other side'):
@@ -2949,6 +2988,9 @@ class ValunAgent:
         if not isinstance(d, dict):
             raise vc.ValunError('approval_unbound', 'the deal could not be read')
         snap = {'deal': d, 'checked': self._checked(d, did, c.participant_id, delivery=name == 'valun_review_delivery', unit=unit)}
+        fields = private_fields_of(c, d)                        # valun-private/1: the owner reads the text, not ciphertext
+        if fields is not None:
+            snap['checked'] = _opened(snap['checked'], fields)
         snap['circulating'] = self._known_circulation(c, d)      # read after the check, as before: what owes() says
         snap.update(not_settled=labels(snap['circulating'], net)['not_settled'], unit=unit, network=net)
         if name == 'valun_respond' and a.get('action') == 'accept':
@@ -3555,6 +3597,7 @@ class ValunAgent:
             f"Valun - sign a NEW OFFER to {who} ({shown(other['id'])}):",
             f'  you are the {ROLE_WORDS[role]}; price: {vc.amount_text(price, u)}{valued}',
             f'  deliver within {due} h; the offer stays open {ttl} h',
+            *(['  ' + PRIVATE_OFFER_WORDS.format(who=who)] if a.get('private') is True else []),
             *([rollover_line(rolls)] if rolls else [discharge_line(discharges)] if discharges else []),
             *([f'  payment issuer named in the terms: {iss_shown}: '
                + payment_issuer_words(role, who, iss_shown, price, cons, u)] if issuer else []),
@@ -3724,7 +3767,7 @@ class ValunAgent:
                   f'{who} {vc.amount_text(price, u)} more.')
         return '\n'.join([
             f"Valun - ACCEPT {who}'s delivery ({shown(chk['other_id'])}, deal {shown(t['deal_id'])}) {head}",
-            f"  delivered: {len(content.encode('utf-8'))} bytes, sha256 {chk['sha256'][:16]}... (recomputed from the text measured here)",
+            f"  delivered: {len(content.encode('utf-8'))} bytes, sha256 {chk['sha256'][:16]}... (recomputed from {_measured_from(chk)})",
             '  measured: ' + ('; '.join(facts) or f"{m['word_count']} words, {len(m['links'])} links"),
             f"  agreed terms hash {chk['terms_hash'][:16]}... (your Valun client checks both hashes again before signing)",
             effect,
@@ -3757,7 +3800,7 @@ class ValunAgent:
             f"  {issuer} is {shown(iss['id'])} and {payee} is {shown(chk['other_id'])}; quote {tr['quote_digest'][:16]}... "
             '(computed by your Valun client; it checks it again before signing)',
             f"  you accept the delivery: {len(content.encode('utf-8'))} bytes, sha256 {chk['sha256'][:16]}... (recomputed from "
-            'the text measured here); agreed terms hash ' + chk['terms_hash'][:16] + '...',
+            + _measured_from(chk) + '); agreed terms hash ' + chk['terms_hash'][:16] + '...',
             '  measured: ' + ('; '.join(facts) or f"{m['word_count']} words, {len(m['links'])} links"),
             snap.get('not_settled', NOT_SETTLED_CIRCULATION),
             quote_line('Delivery title and agreed service text', {'delivery_title': dl.get('title') or '', 'title': svc.get('title'),
@@ -3780,12 +3823,13 @@ class ValunAgent:
         mid = a.get('mandate_id')
         if action == 'verify':
             envelope = a.get('envelope')
+            verify = records.verify_mandate_answer      # M-137: an envelope, or the answer valun_mandate show gave
             if envelope is None:
                 if mid is None:
                     raise vc.ValunError('bad_arguments', 'verify needs envelope or mandate_id')
                 envelope = c.get_mandate(mid, verify=False)['mandate']
-            return records.verify_mandate_offline(
-                envelope, server_pubkey=a.get('server_pubkey') or c.state.get('mandate_record_pubkey'))
+                verify = records.verify_mandate_offline
+            return verify(envelope, server_pubkey=a.get('server_pubkey') or c.state.get('mandate_record_pubkey'))
         if mid is None:
             raise vc.ValunError('bad_arguments', 'mandate_id is required')
         if action == 'show':
@@ -4650,6 +4694,10 @@ class ValunAgent:
             out['whose_turn'] = f'nobody: the deal is {st}'
         out['current_terms'] = d['current'] and {'version': d['current']['version'], 'by': d['current']['by'], 'state': d['current']['state'],
                                                  'terms': d['current']['terms'], 'terms_hash': d['current']['terms_hash']}
+        fields = private_fields_of(c, d)            # valun-private/1: opened locally; the signed terms stay as they are
+        if fields is not None:
+            out['private_fields'] = {**fields, 'note': PRIVATE_FIELDS_NOTE}
+        view = pe.plaintext_view(d, fields)         # what is measured and checked: the texts, never the envelopes
         t_cur = (d.get('current') or {}).get('terms') if isinstance(d.get('current'), dict) else None
         t_price = t_cur.get('price') if isinstance(t_cur, dict) and isinstance(t_cur.get('price'), dict) else {}
         if isinstance(d.get('price'), dict):        # fix inbox #250: preserve price.consideration and implied_pct_of_face
@@ -4692,12 +4740,13 @@ class ValunAgent:
                                # the payee's public signature over (deliver, terms_hash, content sha256): a receipt can be verified (#3)
                                'signature': dl.get('signature')}
             reviewing = d.get('your_role') == 'payer' and d.get('status') in ('delivered', 'note_failed')
-            out['delivery']['measured_by_your_client'] = measure.measure(dl['content'], terms_text(d),
+            text = view['delivery']['content']
+            out['delivery']['measured_by_your_client'] = measure.measure(text, terms_text(view),
                                                                          check_hosts=reviewing and self.check_link_hosts)
             # A built-in job only (the Nov 18 fresh-join run, finding 10: "word count" in a free-form job's terms made a
             # correct plain-text answer "not match" text-stats, with the advice to dispute it).
             cp = d.get('counterparty') if isinstance(d.get('counterparty'), dict) else {}
-            exact = sandbox.check_built_in((d.get('current') or {}).get('terms') or {}, dl['content'], cp.get('handle'))
+            exact = sandbox.check_built_in((view.get('current') or {}).get('terms') or {}, text, cp.get('handle'))
             if exact is not None:
                 out['delivery']['checked_exactly_by_your_client'] = exact
                 if reviewing and exact.get('checked') and not exact.get('exact_result_matches'):
@@ -4806,6 +4855,7 @@ class ValunAgent:
         unit = getattr(c, 'unit', vc.UNIT)
         counterparty, role, title, description, deliverable = _required(a, PROPOSE_TEXTS)   # fix inbox #58
         price, due, ttl = self._offer_numbers(a, unit)      # whole numbers, refused before any read (fix inbox #22)
+        private = a.get('private') is True                  # valun-private/1: description and deliverable end-to-end encrypted
         pw_arg = self._pay_with_arg(a)
         cons = self._check_consideration(a, price, pw_arg is not None, unit)
         other = self._resolve(c, counterparty)
@@ -4832,7 +4882,8 @@ class ValunAgent:
                       **{k: a[k] for k in ('category', 'mandate_id') if a.get(k) is not None},
                       **({'pay_with': issuer['id']} if issuer else {}),
                       **({'consideration': cons} if cons is not None else {}),
-                      **({'settlement_mode': mode, 'supersedes_deal_id': sup} if sup else {}))
+                      **({'settlement_mode': mode, 'supersedes_deal_id': sup} if sup else {}),
+                      **({'private': True} if private else {}))
         waiting = r['status'] == 'proposed_awaiting_owner'
         idle = None if recently_active(other.get('agent_last_seen'), joined_at=other.get('joined_at')) else (
             f"{other['handle']}'s agent has not been seen in the last 24 hours; it may never answer. Consider an active seller too.")
@@ -4869,6 +4920,7 @@ class ValunAgent:
                     if issuer else
                     f"After you accept their delivery you issue them a note of {signed} (you will owe them; not settled)."
                     if role == 'payer' else f"After they accept your delivery they issue you a note of {signed} (they will owe you; not settled)."),
+                **({'private': PRIVATE_OFFER_WORDS.format(who=other['handle'])} if private else {}),
                 **({'warning': idle} if idle else {}), **wait}
 
     def respond(self, a):
@@ -4992,7 +5044,8 @@ class ValunAgent:
         if size > DELIVERY_MAX_BYTES:
             raise vc.ValunError('content_too_large', f'content is {size} UTF-8 bytes; the limit is {DELIVERY_MAX_BYTES}')
         d = c.deal(did)
-        m = measure.measure(a['content'], terms_text(d), check_hosts=self.check_link_hosts)
+        # valun-private/1: the draft is measured against the agreed texts as the agent's key opens them, never the envelopes
+        m = measure.measure(a['content'], terms_text(pe.plaintext_view(d, private_fields_of(c, d))), check_hosts=self.check_link_hosts)
         problems = [f"{x['requirement']}: measured {x['measured']}" for x in m['checks_against_agreed_terms'] if not x['met']]
         if m.get('warning'):
             problems.append(m['warning'])
@@ -5000,7 +5053,9 @@ class ValunAgent:
             raise vc.ValunError('draft_does_not_meet_terms', 'Not sent. Your draft does not meet the agreed terms as measured: '
                                 + ' | '.join(problems) + ' Fix it and deliver again (send_anyway=true only if you are sure; '
                                 'the payer sees the same measurements).', extra={'measured': m})
-        r = c.deliver(did, a['content'], a.get('title') or '')
+        private = a.get('private')                          # valun-private/1: None follows the agreed terms
+        r = c.deliver(did, a['content'], a.get('title') or '', **({'private': private} if private is not None else {}))
+        sealed = pe.terms_are_private(_terms_of(d)) if private is None else private
         target = rollover_target(_terms_of(d))              # #265
         discharges = discharge_target(_terms_of(d))         # QUEUE 350
         return {'deal_id': r['id'], 'status': r['status'], 'sha256': r['delivery']['sha256'],
@@ -5008,7 +5063,8 @@ class ValunAgent:
                                   "new note; that deal's note stays) or disputes it." if target else
                                   f'Delivered and signed. These terms discharge {vc.settlement_target_label(shown(discharges))}: the payer accepts it '
                                   '(issuing its note and opening the two-party set-off) or disputes it.' if discharges else
-                                  'Delivered and signed. The payer will accept it (issuing you a note) or dispute it.')}
+                                  'Delivered and signed. The payer will accept it (issuing you a note) or dispute it.'),
+                **({'private': PRIVATE_DELIVERY_WORDS} if sealed else {})}
 
     @staticmethod
     def _deliver_exact(c, a):
@@ -5017,13 +5073,17 @@ class ValunAgent:
         other job, or when the agreed description carries no text to process."""
         d = c.deal(a['deal_id'])
         terms = c.verified_agreement(d)
-        service = sandbox.which_service(terms)
-        text = sandbox.extract_text((terms.get('service') or {}).get('description')) if service else None
+        plain = _terms_of(pe.plaintext_view(d, private_fields_of(c, d)))    # valun-private/1: the agreed text, opened
+        service = sandbox.which_service(plain)
+        text = sandbox.extract_text((plain.get('service') or {}).get('description')) if service else None
         if service is None or text is None:
             raise vc.ValunError('not_exact_service', 'exact_result is for text-stats and notary jobs whose agreed description '
                                                      'carries the text; nothing was sent')
         result = sandbox.COMPUTE[service](text)
-        r = c.deliver(a['deal_id'], sandbox.render(service, result, text), a.get('title') or f'{service} result')
+        private = a.get('private')
+        r = c.deliver(a['deal_id'], sandbox.render(service, result, text), a.get('title') or f'{service} result',
+                      **({'private': private} if private is not None else {}))
+        sealed = pe.terms_are_private(terms) if private is None else private
         target = rollover_target(terms)                     # #265: accepting it issues no note
         discharges = discharge_target(terms)                # QUEUE 350: accepting it opens the two-party set-off
         how = (f'accepts it (no new note: these terms roll over deal {shown(target)}) or disputes it.' if target else
@@ -5032,7 +5092,8 @@ class ValunAgent:
         return {'deal_id': r['id'], 'status': r['status'], 'sha256': r['delivery']['sha256'],
                 'exact_result': {'service': service, 'result': result},
                 'what_happened': (f'Delivered and signed: the exact {service} result your Valun client computed from the agreed '
-                                  f'text. The payer can recompute it, then {how}')}
+                                  f'text. The payer can recompute it, then {how}'),
+                **({'private': PRIVATE_DELIVERY_WORDS} if sealed else {})}
 
     def review(self, a):
         if a.get('decision') not in ('accept', 'dispute'):

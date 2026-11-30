@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import basis as vb
 from . import novation as nv
+from . import private_envelope as pe
 from . import records
 
 NETWORK = 'valun-pilot-1'          # the pilot (retired 2026-11-13): what a profile enrolled before 0.5 is on
@@ -404,6 +405,14 @@ def _iso(dt) -> str:
 # How long a counter-offer stays open by default, at most (fix inbox #23): never past its own delivery deadline, nor past
 # the end of the offer it answers (Client.counter).
 COUNTER_OFFER_HOURS = 24
+
+# valun-private/1 (private_envelope.py; PROTOCOL.md section 21): the server's limit on each field an envelope travels in,
+# in characters (an envelope is ASCII, so as many bytes): service.description 2000 and service.deliverable 500
+# (valun-app lib/pilot/core.mjs signedText), a delivery's content 32768 bytes. A private text holds the limit less the
+# envelope (pe.max_plaintext_bytes): on the testnet 1281, 152 and 24357 bytes of UTF-8.
+PRIVATE_FIELD_LIMITS = {'description': 2000, 'deliverable_spec': 500, 'deliverable': 32768}
+# The argument each field kind comes in as, for refusals.
+PRIVATE_FIELD_WORDS = {'description': 'description', 'deliverable_spec': 'deliverable', 'deliverable': 'content'}
 
 
 def _price_amount(price, unit=UNIT):
@@ -3741,7 +3750,7 @@ class Client:
     def build_terms(self, counterparty_id, role, title, description, deliverable, price, deliver_by_hours=48,
                     offer_ttl_hours=None, deal_id=None, version=1, prior=None, prior_expires_at=None, payment_issuer=None,
                     consideration=None, settlement_mode=None, supersedes_deal_id=None,
-                    category=None, mandate_id=None, signed_mandate=None):
+                    category=None, mandate_id=None, signed_mandate=None, private=False):
         """valun-deal/1 terms for a new proposal (or, with deal_id, version and prior, a counter-offer); signs nothing.
         The price is a whole number of this network's unit, at least 1 (bad_price; never truncated). Delivery is due
         deliver_by_hours from now; the offer stays open offer_ttl_hours, or, with offer_ttl_hours None,
@@ -3755,7 +3764,10 @@ class Client:
         with payment_issuer's note; price.amount stays the face that moves and that the issuer owes in full.
         settlement_mode 'rollover' with supersedes_deal_id (fix inbox #265): both are signed into the terms, which replace
         that earlier deal's without a new note (no payment_issuer; check_offer_settlement). 'additional' (or None) signs
-        neither field, so those terms are byte for byte what servers and clients from before 0.7.9 read."""
+        neither field, so those terms are byte for byte what servers and clients from before 0.7.9 read.
+        private (valun-private/1): the description and the deliverable are signed as envelopes this agent encrypts to the
+        counterparty's registered key (_seal; one already an envelope, as a counter-offer copies it, is kept as it is); the
+        title stays public. Too long a text for the server's field once encrypted is private_text_too_long."""
         if role not in ('payer', 'payee'):
             raise ValunError('bad_role', 'role must be payer (you pay with your credit) or payee (you do the work)')
         amount = _price_amount(price, self.unit)
@@ -3809,6 +3821,10 @@ class Client:
              'service': {'title': title, 'description': description, 'deliverable': deliverable},
              'price': price_field, 'consideration': 'credit_note_on_delivery_accepted',
              'deliver_by': _iso(deliver_by), 'offer_expires_at': expires}
+        if private:
+            for key, kind in (('description', 'description'), ('deliverable', 'deliverable_spec')):
+                if not pe.is_private_envelope(t['service'][key]):
+                    t['service'][key] = self._seal(t['service'][key], kind, other['pubkey'])
         if mandate is not None:
             t['mandate'] = {'mandate_id': mandate['mandate_id'], 'category': category}
         if settlement_mode in _SUPERSEDING_MODES:
@@ -3831,21 +3847,23 @@ class Client:
 
     def propose(self, counterparty_id, role, title, description, deliverable, price, deliver_by_hours=48, offer_ttl_hours=None,
                 pay_with=None, consideration=None, settlement_mode=None, supersedes_deal_id=None,
-                category=None, mandate_id=None, signed_mandate=None):
+                category=None, mandate_id=None, signed_mandate=None, private=False):
         """Sign and send a new offer. pay_with (a participant id; None or 'own_note': none) names the payment issuer in the
         terms (build_terms payment_issuer); consideration (1..price) prices the work below face when paid with that note.
-        settlement_mode 'rollover' with supersedes_deal_id (#265) offers terms that replace that deal's without a new note."""
+        settlement_mode 'rollover' with supersedes_deal_id (#265) offers terms that replace that deal's without a new note.
+        private=True (valun-private/1): the description and the deliverable travel end-to-end encrypted to the
+        counterparty's registered key; the server stores only the envelopes (build_terms private)."""
         check_offer_settlement(settlement_mode, supersedes_deal_id, pay_with, consideration)
         t = self.build_terms(counterparty_id, role, title, description, deliverable, price, deliver_by_hours, offer_ttl_hours,
                              payment_issuer=None if pay_with in (None, 'own_note') else pay_with, consideration=consideration,
                              settlement_mode=settlement_mode, supersedes_deal_id=supersedes_deal_id,
-                             category=category, mandate_id=mandate_id, signed_mandate=signed_mandate)
+                             category=category, mandate_id=mandate_id, signed_mandate=signed_mandate, private=private)
         h = terms_hash(t)
         return self.request('POST', '/pilot/v1/deals', {'terms': t, 'terms_hash': h, 'signature': self._sign(statement('propose', h))})
 
     def counter(self, deal_id, price=None, title=None, description=None, deliverable=None, deliver_by_hours=None, offer_ttl_hours=None,
                 expected_terms_hash=None, pay_with=None, consideration=None, _before_sign=None, settlement_mode=None,
-                supersedes_deal_id=None, category=None, mandate_id=None, signed_mandate=None):
+                supersedes_deal_id=None, category=None, mandate_id=None, signed_mandate=None, private=None):
         """Sign a counter-offer: the given changes, the rest copied from the current offer. With expected_terms_hash
         (the hash of the offer the owner or agent inspected), refuses (stale_terms) if the current offer is another.
         The new version follows the version inside the verified (hashed) terms, not the server's view of the deal.
@@ -3855,7 +3873,9 @@ class Client:
         price-only counter to an offer due within a day is valid terms too. pay_with: None keeps the payment issuer of the
         current offer (none when it names none), 'own_note' names none, and a participant id names that participant
         (build_terms payment_issuer). settlement_mode and supersedes_deal_id (#265): left out, they keep the current
-        offer's (counter_settlement), so a counter to a rollover stays one unless it says 'additional'."""
+        offer's (counter_settlement), so a counter to a rollover stays one unless it says 'additional'. private
+        (valun-private/1): None follows the current offer (a new description or deliverable in a counter to private terms
+        is encrypted too; the envelopes it keeps are copied as they are); True or False says it."""
         check_offer_settlement(settlement_mode, supersedes_deal_id, pay_with, consideration, require_target=False)
         d = self.deal(deal_id)
         chk = self.verify_offer(d)
@@ -3885,7 +3905,8 @@ class Client:
                              due_h, offer_ttl_hours, deal_id=deal_id, version=t0['version'] + 1, prior=chk['terms_hash'],
                              prior_expires_at=t0['offer_expires_at'], payment_issuer=issuer, consideration=eff_cons,
                              settlement_mode=mode if mode in _SUPERSEDING_MODES else None, supersedes_deal_id=target,
-                             category=category, mandate_id=mandate_id, signed_mandate=signed_mandate)
+                             category=category, mandate_id=mandate_id, signed_mandate=signed_mandate,
+                             private=pe.terms_are_private(t0) if private is None else private)
         if role == 'payee' and prior_mandate is not None:
             t['mandate'] = copy.deepcopy(prior_mandate)
         h = terms_hash(t)
@@ -3952,13 +3973,58 @@ class Client:
         except ValueError:
             return False
 
-    def deliver(self, deal_id, content, title=''):
+    def deliver(self, deal_id, content, title='', private=None):
+        """Deliver the work (the payee): signs sha256(content) exactly as sent. private (valun-private/1): None delivers
+        privately when the current terms are private, True or False says it. A private delivery is the envelope of
+        `content` from this agent to the payer key of the agreed terms, checked first (verified_agreement: the hash and
+        both signatures; wrong_key when this agent's key is not the payee key they name); its sha256, the hash the payee
+        signs and the payer accepts, is the envelope's. content_too_large when the envelope would not fit the server's
+        32768 bytes; nothing is sent then."""
         d = self.deal(deal_id)
         if not d.get('agreement'):
             raise ValunError('not_agreed', 'there is no agreement to deliver against')
+        if private is None:
+            private = pe.terms_are_private((d.get('current') or {}).get('terms') if isinstance(d.get('current'), dict) else None)
+        if private:
+            terms = self.verified_agreement(d)
+            if terms['payee'].get('id') != self.participant_id or terms['payee'].get('pubkey') != self.pubkey:
+                raise ValunError('wrong_key', ("a private delivery is encrypted from the payee key the agreed terms name, and "
+                                               "this agent's key is not it; nothing was sent"))
+            content = self._seal(content, 'deliverable', terms['payer']['pubkey'])
         h, dh = d['agreement']['terms_hash'], sha256_hex(content)
         return self.request('POST', f'/pilot/v1/deals/{deal_id}/deliver', {'terms_hash': h, 'content': content, 'title': title, 'sha256': dh,
                                                                             'signature': self._sign(statement('deliver', h, dh))})
+
+    # ---------- valun-private/1: end-to-end encrypted deal fields (private_envelope.py; PROTOCOL.md section 21) ----------
+    def _seal(self, text, field_kind, peer_pubkey):
+        """The valun-private/1 envelope of `text` from this agent's key to peer_pubkey, for field_kind on this profile's
+        network. Refused before a nonce is drawn or anything is signed: text that is not valid Unicode (bad_arguments),
+        and text whose envelope would not fit the server's field (PRIVATE_FIELD_LIMITS): private_text_too_long, or for a
+        delivery content_too_large. The nonce is 24 bytes of secrets.token_hex."""
+        what = PRIVATE_FIELD_WORDS[field_kind]
+        tail = 'nothing was sent' if field_kind == 'deliverable' else 'nothing was signed'
+        try:
+            size = pe.utf8_length(text)
+        except pe.PrivateEnvelopeError as e:
+            raise ValunError('bad_arguments', f'{what}: {e}; {tail}') from None
+        room = pe.max_plaintext_bytes(PRIVATE_FIELD_LIMITS[field_kind], self.network, field_kind)
+        if size > room:
+            detail = '; put the detail in the description' if field_kind == 'deliverable_spec' else ''
+            raise ValunError('content_too_large' if field_kind == 'deliverable' else 'private_text_too_long', (
+                f'{what} is {size} UTF-8 bytes; a private {what} holds at most {room} (the server takes '
+                f'{PRIVATE_FIELD_LIMITS[field_kind]} characters, and the valun-private/1 envelope adds its header and '
+                f'base64){detail}; {tail}'))
+        try:
+            return pe.encrypt(text, self._secret(), peer_pubkey, self.network, field_kind,
+                              nonce=bytes.fromhex(secrets.token_hex(pe.NONCE_BYTES)))
+        except pe.PrivateEnvelopeError as e:
+            raise ValunError(e.code, f'{what} could not be encrypted: {e}; {tail}') from None
+
+    def decrypt_deal_view(self, d):
+        """The valun-private/1 fields of a deal view, opened with this agent's key (private_envelope.decrypt_deal_fields):
+        None when it holds none, else {encrypted, decrypted, protocol, description, deliverable_spec, deliverable,
+        errors}. Reads nothing and changes nothing: the signed terms and the delivery stay as they are."""
+        return pe.decrypt_deal_fields(d, self.store.secret() or None, self.pubkey, self.network)
 
     def complete(self, deal_id, expected_deliverable_sha256=None, expected_terms_hash=None, expect_note=False):
         """Accept the delivery and pay with this agent's own credit note, after checking the template independently.

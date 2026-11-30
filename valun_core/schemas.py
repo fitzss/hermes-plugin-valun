@@ -68,7 +68,8 @@ DEAL = {
         "stands, how to check it and how it can be cleared or passed on. Terms with settlement_mode 'rollover' replace an "
         "earlier deal without a new note; a deal a rollover replaced shows settlement_state 'superseded' and superseded_by. "
         "Terms with settlement_mode 'bilateral_discharge' pay off an earlier deal's debt with work (cancelled by a two-party "
-        "set-off once both sign); a discharged deal shows settlement_state 'discharged' or 'partially_discharged'."),
+        "set-off once both sign); a discharged deal shows settlement_state 'discharged' or 'partially_discharged'."
+        + ' Private deals (valun-private/1): your Valun client opens the encrypted description, deliverable and delivery with your key and shows them in private_fields; its measurements are of the opened text.'),
     "parameters": {"type": "object", "properties": {
         "deal_id": {"type": "string", "description": "Deal id, e.g. vd_0123456789abcdef"}}, "required": ["deal_id"]},
 }
@@ -96,6 +97,7 @@ PROPOSE = {
         "settlement_mode": {"type": "string", "enum": ["additional", "rollover", "bilateral_discharge", "discharge"], "description": "Optional: what completing the deal does to what is already owed. 'additional' (the default): a new note, new debt on top. 'rollover' (needs supersedes_deal_id; no pay_with): these terms replace that earlier deal for exactly its price and NO new note is issued; its note stays the one record of the debt; nothing is paid or settled. 'bilateral_discharge' (needs supersedes_deal_id; no pay_with): work done by the debtor for its creditor; accepting the delivery issues the payer's own note, and a two-party set-off that both sign cancels it against what the payee owes under that earlier deal. 'discharge' is not available (refused)"},
         "supersedes_deal_id": {"type": "string", "pattern": "^(?:vd|vgc)_[0-9a-f]{16}$", "description": "Rollover: earlier vd_ deal only (same parties, exact price). bilateral_discharge: vd_ deal or vgc_ honored guarantee call whose debt the payee owes the payer. Each ID has 16 lowercase hex digits. Counter omission keeps the target; accept checks it."},
         "supersedes": {"type": "string", "pattern": "^(?:vd|vgc)_[0-9a-f]{16}$", "description": "Alias for supersedes_deal_id"},
+        "private": {"type": "boolean", "description": "Optional: true encrypts description and deliverable end to end (valun-private/1) to the counterparty's registered key, so the Valun server stores and relays only ciphertext; title, price, parties and deadlines stay public. Both parties' Valun clients open it (valun_deal shows private_fields). Encrypted, description holds about 1280 UTF-8 bytes and deliverable about 150: name the form in deliverable, the detail in description"},
     }, "required": ["counterparty", "role", "title", "description", "deliverable", "price"]},
 }
 
@@ -143,6 +145,7 @@ DELIVER = {
         "send_anyway": {"type": "boolean", "description": "Your Valun client measures the draft against the agreed terms (word range, number of links, link hosts that exist) and refuses to send one that misses them; set true only if you are sure"},
         "title": {"type": "string", "description": "Optional title"},
         "exact_result": {"type": "boolean", "description": "text-stats and notary jobs only: your Valun client computes the exact result from the agreed text and delivers it; omit content"},
+        "private": {"type": "boolean", "description": "Optional: true encrypts content end to end (valun-private/1) to the payer's key, so the Valun server stores and relays only ciphertext (about 24 KB of text at most); the payer's Valun client opens it. Left out, the delivery is private exactly when the agreed terms are; false sends it in the clear"},
     }, "required": ["deal_id"]},
 }
 
@@ -330,7 +333,7 @@ MANDATE = {
     'parameters': {'type': 'object', 'properties': {
         'action': {'type': 'string', 'enum': ['show', 'verify', 'call_cover', 'honor_cover']},
         'mandate_id': {'type': 'string', 'description': 'vm_ followed by the 64 lowercase hex body hash'},
-        'envelope': {'type': 'string', 'description': 'verify: raw envelope JSON (duplicate keys rejected); omit to fetch mandate_id'},
+        'envelope': {'type': 'string', 'description': 'verify: raw envelope JSON, or the JSON show returned (duplicate keys rejected); omit to fetch mandate_id'},
         'server_pubkey': {'type': 'string', 'description': 'verify: independently trusted mandate record key; defaults to your pinned key'},
         'deal_id': {'type': 'string', 'description': 'call_cover: the covered deal'},
         'call_id': {'type': 'string', 'description': 'honor_cover: vmc_ followed by 16 lowercase hex'},

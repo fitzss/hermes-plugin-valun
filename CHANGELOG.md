@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.15 (2026-11-30)
+
+**Core = valun 0.8.15: zero-data E2E encrypted deal envelopes (`valun-private/1`, `--private`) and `valun_mandate` saved-answer verification (`M-137`).**
+
+### Added
+
+- **Zero-data end-to-end encrypted deals (`valun-private/1`, from the core):** vendored `valun_core` adds `private_envelope` (`secp256k1` static ECDH + HKDF-SHA256 + Encrypt-then-MAC over pure stdlib) and `private: true` on `valun_propose` and `valun_deliver`, encrypting `description` and `deliverable` between payer and payee keys while keeping `terms_hash`, `deliverable_sha256`, mandates, guarantees, and loop clearing unchanged and automatically opening `private_fields` on `valun_deal` reads.
+
+### Fixed
+
+- **Saved `valun mandate show` wrapper verification (`M-137`, from the core):** `valun_mandate` (`action: "verify"`) accepts the `{"mandate": ...}` answer returned by `show` and names any unchecked outer server fields alongside strict offline envelope verification.
+
 ## 0.8.14 (2026-11-30)
 
 **Core = valun 0.8.14: post-circulation portable guarantee receipt verification (`#275` / `M-136`) and brief evaluator `cover_sources` `units` (`M-135`).**

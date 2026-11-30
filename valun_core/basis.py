@@ -124,6 +124,22 @@ def validate_public_key(pk: bytes) -> None:
     decompress(pk)
 
 
+def ecdh(secret: bytes, peer_pk: bytes) -> bytes:
+    """Static secp256k1 ECDH (valun-private/1): the 33-byte compressed point secret * peer_pk. The secret must be 32 bytes
+    in [1, n-1]; peer_pk a valid compressed point (decompress: 33 bytes, 02/03 prefix, x < p, on the curve, so never the
+    point at infinity, and secp256k1 has prime order: no small subgroup). The product is checked not to be infinity all
+    the same. Not constant-time (as sign), fine for a local key: never expose it as a service."""
+    if not isinstance(secret, (bytes, bytearray)) or len(secret) != 32:
+        raise SignatureError('secret key out of range')
+    s = int.from_bytes(secret, 'big')
+    if not 0 < s < N:
+        raise SignatureError('secret key out of range')
+    shared = _affine(_mul(s, decompress(bytes(peer_pk))))
+    if shared is None:
+        raise SignatureError('the shared point is the point at infinity')
+    return compress(shared)
+
+
 # ---- Ergo: the spending proof of proveDlog(pk) (the sigma protocol's Schnorr proof, Fiat-Shamir) ----
 def _ergo_prop(pk: bytes) -> bytes:
     # the version-0 ErgoTree with constant segregation of SigmaProp(proveDlog(pk))
