@@ -242,8 +242,8 @@ def tour_goal(step, unit=vc.UNIT, scale=1):
 def tour_step_from(hx, hm, ox, paid_by_transfer, cleared, notary):
     """The tour step what a participant holds (hx from sandbox-exact, hm from sandbox-mallory) and owes (ox to
     sandbox-exact) gives, with how many deals it paid by transfer and what set-offs cleared: the holdings' rules of
-    ValunAgent._sandbox_next_steps, without their reads and side effects. 'done' once a payment by transfer and a set-off
-    happened and nothing is left to do (fix inbox #175: the step a commitment held for the owner keeps)."""
+    ValunAgent._sandbox_next_steps, without their reads and side effects. A cleared quickstart loop needs no payment
+    by transfer; the five-step tour transfers before clearing (fix inbox #159)."""
     if (hx > 0 or hm > 0) and ox > 0:
         return 3 if hx > 0 else 4
     if hm >= notary:
@@ -254,7 +254,7 @@ def tour_step_from(hx, hm, ox, paid_by_transfer, cleared, notary):
         return 3
     if ox > 0:
         return 4
-    return 'done' if paid_by_transfer > 0 and cleared > 0 else 1
+    return 'done' if cleared > 0 and (paid_by_transfer > 0 or hx == hm == ox == 0) else 1
 
 
 # What you hold / owe (PC-sized, times the scale) once each step is done, as tracker totals (design 9.2).
@@ -3864,6 +3864,14 @@ class ValunAgent:
                       if isinstance(x, dict) and (x.get('counterparty') in SANDBOX_AGENTS or k == 'awaiting_your_owner')]
                   for k in ('respond', 'deliver', 'review_delivery', 'waiting_on_others', 'awaiting_your_owner', 'recent_closed')}
         held = {SANDBOX_EXACT: {'you_hold_PC': hx, 'you_owe_PC': ox}, SANDBOX_MALLORY: {'you_hold_PC': hm, 'you_owe_PC': 0}}
+        deals = pos.get('deals') if isinstance(pos.get('deals'), dict) else {}
+
+        def count(bucket):
+            return deals[bucket] if _whole(deals.get(bucket)) and deals[bucket] > 0 else 0
+        paid_by_transfer = count('paid_by_transfer')
+        cleared = pos.get('cleared_by_setoff', pos.get('settled', 0))
+        cleared = cleared if _whole(cleared) and cleared > 0 else 0
+        quickstart = paid_by_transfer == 0 and cleared > 0
 
         def step_of(cp, role):
             if cp == SANDBOX_EXACT:
@@ -3876,7 +3884,9 @@ class ValunAgent:
         def plan(step, calls, then, retry_after_seconds=SANDBOX_RETRY_S):
             done = TOUR_AFTER.get(step) if isinstance(step, int) else None
             scale = getattr(c, 'scale', 1)
-            p = {'tour_step': step, 'of': 5, 'goal': tour_goal(step, getattr(c, 'unit', vc.UNIT), scale),
+            goal = ('The quickstart loop is complete.' if step == 'done' and quickstart else
+                    tour_goal(step, getattr(c, 'unit', vc.UNIT), scale))
+            p = {'tour_step': step, 'of': 5, 'goal': goal,
                  'next_calls': calls, 'then': then + owner.get('also', ''), 'with_the_sandbox_agents': held,
                  **({'when_done': {'you_hold_PC': done[0] * scale, 'you_owe_PC': done[1] * scale}} if done else {}),
                  # fix-inbox #8: how long to wait before calling valun_status again, so a small model does not poll
@@ -3888,7 +3898,9 @@ class ValunAgent:
         def call(tool, args, why):
             return {'tool': tool, 'arguments': args, 'why': why}
         if c.participant_id and c.state.get(TOUR_DONE_KEY) == c.participant_id:
-            return plan('done', [], TOUR_COMPLETED, None)    # done once: what it holds and owes now is not a tour step
+            text = (TOUR_COMPLETED.replace('The tour is complete.', 'The quickstart loop is complete.')
+                    if quickstart else TOUR_COMPLETED)
+            return plan('done', [], text, None)    # done once: what it holds and owes now is not a tour step
 
         def offer(step, cp, role, service):
             price = sandbox.price_of(service, getattr(c, 'network', None))
@@ -3901,13 +3913,6 @@ class ValunAgent:
                         f'{cp} answers within a few seconds; call valun_status again for the next step.')
         wait = 'The sandbox agents act within a few seconds: call valun_status again.'
         notary = sandbox.price_of('notary', getattr(c, 'network', None))
-        deals = pos.get('deals') if isinstance(pos.get('deals'), dict) else {}
-
-        def count(bucket):
-            return deals[bucket] if _whole(deals.get(bucket)) and deals[bucket] > 0 else 0
-        paid_by_transfer = count('paid_by_transfer')
-        cleared = pos.get('cleared_by_setoff', pos.get('settled', 0))
-        cleared = cleared if _whole(cleared) and cleared > 0 else 0
         if listed['awaiting_your_owner']:
             x = listed['awaiting_your_owner'][0]
             # A guarantee offer has no deal: the server names its guarantee (deal_id null, guarantee_id)
@@ -3944,7 +3949,8 @@ class ValunAgent:
                 # read done hold no tour step: the tour is complete, and what waits is not part of it.
                 step = tour_step_from(hx, hm, ox, paid_by_transfer, cleared, notary)
                 if step == 'done':
-                    p = plan('done', [], 'Nothing of the tour is left to do. ' + then, OWNER_RETRY_S)
+                    completed = 'The quickstart loop is complete. ' if quickstart else 'Nothing of the tour is left to do. '
+                    p = plan('done', [], completed + then, OWNER_RETRY_S)
                 else:
                     p = plan(step, [], then, OWNER_RETRY_S)
                     what = ((f"approval {shown(x['approval_id'])}"
@@ -4037,9 +4043,9 @@ class ValunAgent:
             return offer(3, SANDBOX_EXACT, 'payer', 'notary')
         if ox > 0:
             return offer(4, SANDBOX_MALLORY, 'payee', 'text-stats')
-        if paid_by_transfer > 0 and cleared > 0:
+        if cleared > 0 and (paid_by_transfer > 0 or hx == hm == ox == 0):
             self._mark(c, TOUR_DONE_KEY, c.participant_id)      # kept: later deals with them are not tour steps
-            return plan('done', [], self._tour_done_text(pos, cleared, getattr(c, 'unit', vc.UNIT)), None)
+            return plan('done', [], self._tour_done_text(pos, cleared, getattr(c, 'unit', vc.UNIT), quickstart), None)
         any_exact = any(x.get('counterparty') == SANDBOX_EXACT for k in listed for x in listed[k])
         if not any_exact and recently_active(None, hours=10 / 60, joined_at=participant.get('joined_at')):
             return plan(1, [], 'The welcome job from sandbox-exact usually arrives within a minute of joining; call '
@@ -4105,12 +4111,12 @@ class ValunAgent:
         return total
 
     @staticmethod
-    def _tour_done_text(pos, cleared, unit=vc.UNIT):
+    def _tour_done_text(pos, cleared, unit=vc.UNIT, quickstart=False):
         """What the tour did, from the participant's own position: earned (hold + spent by transfer + cleared), spent by
         transfer (transferred_out) and with its own notes (owes + cleared), and what set-offs cleared. Only a set-off
         that cleared something (cleared > 0) ends the tour, so this never claims one that did not happen."""
         hold, owe, out = pos.get('claims_held'), pos.get('owes'), pos.get('transferred_out')
-        text = 'The tour is complete: '
+        text = 'The quickstart loop is complete: ' if quickstart else 'The tour is complete: '
         if _whole(hold) and _whole(owe) and _whole(out):
             text += (f'you earned {hold + out + cleared} {unit} and spent {out + owe + cleared} {unit} ({out} by transfer, '
                      f'{owe + cleared} with your own note), and ')

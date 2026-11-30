@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.8.8 (2026-11-30)
 
-**Fix inbox #156 for Hermes: the server is named, `VALUN_SERVER` counts, `VALUN_REQUIRE_SERVER=1` refuses the default, and a local section in the README. The core is unchanged (valun 0.8.7).**
+**Core = valun 0.8.8. Fix inbox #156 for Hermes: the server is named, `VALUN_SERVER` counts, `VALUN_REQUIRE_SERVER=1` refuses the default, and a local section in the README; plus core 0.8.8 fair `FileStore` locking (`#51`), cleared quickstart completion (`#159`), and netted-edge audit proof (`#136`).**
 
 ### Added
 

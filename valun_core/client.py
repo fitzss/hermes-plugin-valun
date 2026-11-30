@@ -1334,6 +1334,7 @@ def transport_cut(e):
 ENROLL_TRIES = 3                    # the request, and up to two more, the same, while no answer is read
 ENROLL_RETRY_S = (1.0, 3.0)         # the waits before the second and the third
 PENDING_ENROLLMENT_KEY = 'pending_enrollment'
+KEPT_AT_ENROLL = (PENDING_ENROLLMENT_KEY, 'server', 'network')     # what Client.enroll writes before it sends
 _PID_RE = re.compile(r'vp_[0-9a-f]{12}')
 
 
@@ -1348,6 +1349,20 @@ def answer_unread(e):
     if isinstance(e, ValunError):
         return e.code not in NOT_SENT_CODES and (e.status is None or e.status >= 500)
     return isinstance(e, (OSError, http.client.HTTPException, ValueError))
+
+
+def not_reached(e):
+    """Did a request fail before it reached the server, so that the server cannot have done it: refused before it was
+    sent (NOT_SENT_CODES), or unreachable with cause not_connected (no address, a refused connection, a TLS handshake
+    that failed, a server URL or a proxy setting that cannot be used; urllib's URLError)? Never a cut connection, a
+    timeout or an answer that was not read (the server may have done those), nor an exception that is not this
+    client's own (False: not known)."""
+    if not isinstance(e, ValunError):
+        return False
+    if e.code in NOT_SENT_CODES:
+        return True
+    return (e.code == 'unreachable' and e.status is None and isinstance(e.extra, dict)
+            and e.extra.get('cause') == 'not_connected')
 
 
 def said_error(e):
@@ -1647,9 +1662,20 @@ class FileStore:
     exactly that. A stale lock is replaced only by a waiter holding '<path>.lock.break' (also O_CREAT|O_EXCL), after
     judging the lock's age again under it (_replace_stale). The JavaScript client uses the same protocol on the same
     files. profile_server: the server the file names, as last read or written, the one a joined profile's tokens go to
-    (Client.request), whatever server a Client was given."""
-    LOCK_WAIT_S = 5.0
+    (Client.request), whatever server a Client was given.
+
+    Waiters take turns (fix inbox #51): a holder that releases the lock and takes it again at once (back-to-back
+    updates) did so microseconds later, while a waiter looks every 5-25 ms, so a waiter waited for all of the other's
+    updates, and gave up after LOCK_WAIT_S under Windows CI load (one thread made 30 updates in a row while the other
+    waited). Now each look that finds the lock held writes the store's own mark ('<pid> <random>') to
+    '<path>.lock.wait' (made where missing), and one about to take the lock while another's mark there was written
+    within LOCK_WAITER_S first lets that waiter take it: it says it waits too, and waits LOCK_HANDOFF_S, longer than a
+    waiter's look. Its own mark, which says only that it waited itself, gives no turn. With nobody waiting, taking the
+    lock costs one stat more; a '.wait' nobody wrote for LOCK_WAITER_S is removed by the next one that takes the lock."""
+    LOCK_WAIT_S = 15.0
     LOCK_STALE_S = 30.0
+    LOCK_WAITER_S = 0.05            # a '.wait' touched this recently: a waiter looks for the lock right now
+    LOCK_HANDOFF_S = 0.03           # how long one about to take the lock lets such a waiter go first
 
     def __init__(self, path):
         self.path = path
@@ -1771,9 +1797,14 @@ class FileStore:
     @contextlib.contextmanager
     def _locked(self):
         lock = self.path + '.lock'
+        wait = lock + '.wait'
         self._folder()
         deadline = _systime.monotonic() + self.LOCK_WAIT_S
         refused_only = True                    # Windows refused the lock file every time, and no other holder had it
+        looked = self._age(wait)               # seconds since a waiter last looked for the lock; None: no '.wait'
+        if looked is not None and abs(looked) < self.LOCK_WAITER_S and self._another_waits(wait):
+            self._signal(wait)                 # a waiter looks right now: it goes first, and this one waits too (#51)
+            _systime.sleep(self.LOCK_HANDOFF_S)
         while True:
             try:        # O_BINARY (Windows): the mark is read back byte for byte when the lock is released
                 fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
@@ -1782,6 +1813,7 @@ class FileStore:
                 refused_only = False
                 if self._replace_stale(lock) and _systime.monotonic() < deadline:
                     continue
+                self._signal(wait)             # this one waits: one about to take the lock lets it go first
             except PermissionError:            # Windows: the holder is deleting the lock file right now
                 if os.name != 'nt':
                     raise                      # elsewhere it means the folder is not writable: say so at once
@@ -1796,6 +1828,11 @@ class FileStore:
                 raise ValunError('profile_busy', f'another Valun process is using the profile {self.path} (lock file {lock}); '
                                  'try again') from None
             _systime.sleep(0.005 + random.random() * 0.02)
+        if looked is not None:                 # a '.wait' was there: removed when nobody has written it for a while,
+            now = self._age(wait)              # as it is now (a waiter may have written it since the first look)
+            if now is not None and abs(now) >= self.LOCK_WAITER_S:
+                with contextlib.suppress(OSError):
+                    os.unlink(wait)
         mark = f'{os.getpid()} {_systime.time():.3f} {os.urandom(8).hex()}\n'.encode('ascii')    # this holder's own lock
         try:
             try:
@@ -1810,6 +1847,40 @@ class FileStore:
             yield
         finally:
             self._release(lock, mark if written else None)
+
+    def _wait_mark(self):
+        """What this store writes to '<lock>.wait' when it waits: '<pid> <16 random hex>\n', its own, made once. A
+        store tells another waiter's mark from its own, which says only that it waited itself (the review of #51: a
+        store that gave a turn, and so wrote the file, read it as a waiter at its next update, and gave turns to nobody
+        for as long as it went on updating)."""
+        mark = getattr(self, '_own_wait_mark', None)
+        if mark is None:
+            mark = self._own_wait_mark = f'{os.getpid()} {os.urandom(8).hex()}\n'.encode('ascii')
+        return mark
+
+    def _another_waits(self, wait):
+        """Did another store, of this process or another, write '<lock>.wait' last (read as it is now)? Yes too while it
+        cannot be read (it is being written), no when it is gone."""
+        try:
+            with open(wait, 'rb') as f:
+                return f.read() != self._wait_mark()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+
+    def _signal(self, wait):
+        """Say that this one waits for the lock: its own mark (_wait_mark) written to '<lock>.wait' (`wait`), made where
+        missing, so that its time is now. A write, not os.utime: WSL's /mnt/c keeps only whole seconds of a time set
+        that way. Never raises: a waiter that cannot say so only waits its turn as before."""
+        try:
+            fd = os.open(wait, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0), 0o600)
+            try:
+                os.write(fd, self._wait_mark())
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
 
     @staticmethod
     def _release(lock, mark):
@@ -1878,8 +1949,11 @@ class Client:
         self.state = self.store.state
         self.timeout = timeout
         self._server = server.rstrip('/') if server else None    # kept apart: a reloaded profile never redirects requests
-        if self._server:
-            self.state['server'] = self._server
+        # Copied into the state only when it is a server URL (server_problem), so that no save writes one that is not
+        # into the profile (fix inbox #159, as the JavaScript Client); a request to it is refused all the same, naming it.
+        self._state_server = self._server if self._server and server_problem(self._server) is None else None
+        if self._state_server:
+            self.state['server'] = self._state_server
         self._advertised = []                   # the features the last GET /info listed (for the capability header)
         self._novation = None                   # the last GET /info novation: the tracker contract (novation.CONTRACT)
         self.declare_roles = bool(declare_roles)
@@ -1931,8 +2005,8 @@ class Client:
             self.state.clear()
             self.state.update(work)
             self.store.save()
-        if self._server:
-            self.state['server'] = self._server
+        if self._state_server:
+            self.state['server'] = self._state_server
         return result
 
     def _reload(self):
@@ -1940,8 +2014,8 @@ class Client:
         fn = getattr(self.store, 'reload', None)
         if callable(fn):
             fn()
-            if self._server:
-                self.state['server'] = self._server
+            if self._state_server:
+                self.state['server'] = self._state_server
 
     @property
     def connected(self):
@@ -2178,6 +2252,54 @@ class Client:
         except (OSError, ValunError):
             pass
 
+    def _unkeep(self, pubkey, made, before, written):
+        """For enroll(keep_unsent=False) whose enrollment reached no server: the profile as it was before enroll kept the
+        enrollment of `pubkey`. Its pending record, server and network (KEPT_AT_ENROLL) go back to what `before` holds
+        (one absent then is removed); for a profile file that enroll itself made (`made`, judged under the profile lock)
+        none of them was on disk before, so they are removed, and the file itself while it holds only what enroll wrote
+        (`written`). Under the profile lock. Returns True when none of this enrollment is left in the profile (a record
+        that is another enrollment's by now is left as it is), False when it could not be taken out (the profile busy,
+        unreadable or unwritable now: the review of #156), in which case the enrollment stays kept and enroll says so."""
+        store = self.store
+
+        def restored(state, prior):
+            out = dict(state)
+            for k in KEPT_AT_ENROLL:
+                if k in prior:
+                    out[k] = copy.deepcopy(prior[k])
+                else:
+                    out.pop(k, None)
+            return out
+        try:
+            with store._locked():
+                if not os.path.exists(store.path):
+                    return True
+                disk = store._read()
+                p = disk.get(PENDING_ENROLLMENT_KEY)
+                if not (isinstance(p, dict) and p.get('pubkey') == pubkey):
+                    return True                     # another enrollment's record by now: left as it is
+                if made and disk == written:
+                    for attempt in range(100):      # the file this enrollment made, as it made it
+                        try:
+                            os.unlink(store.path)
+                            break
+                        except PermissionError:     # Windows: another process has it open for reading right now
+                            if attempt == 99:
+                                raise
+                            _systime.sleep(0.01)
+                    store.profile_server = None
+                    state = restored(written, before)       # in memory, as it was before it was kept
+                else:
+                    state = restored(disk, {} if made else before)
+                    store._write(state)             # its profile_server too
+        except (OSError, ValunError):
+            return False
+        store.state.clear()
+        store.state.update(state)
+        if self._state_server:
+            self.state['server'] = self._state_server
+        return True
+
     def _registered_now(self, participant_id):
         """The key the public directory names for `participant_id` now: its pubkey, '' for none, None when it cannot be
         read."""
@@ -2189,7 +2311,7 @@ class Client:
             return None
         return p.get('pubkey') if _is_pubkey(p.get('pubkey')) else ''
 
-    def enroll(self, participant_id, code, context=None, secret=None):
+    def enroll(self, participant_id, code, context=None, secret=None, keep_unsent=True):
         """Generate this agent's key locally and register its public key with a proof-of-possession signature, which
         signs the profile's network (state['network']; the pilot's for a profile that names none) with the participant,
         the key and the code. `secret` (hex): a key the caller made and kept already, enrolled instead of a new one
@@ -2211,7 +2333,13 @@ class Client:
         enroll_unconfirmed (no answer read in ENROLL_TRIES tries; extra kept_key: whether the key and code are kept for
         `valun enroll` to send again). A refusal of the server's carries extra signed_for, the network the proof
         signed. The pending record is removed once the key is stored, and on a refusal that shows no key was
-        registered."""
+        registered.
+        keep_unsent: False for a server that is only a client's default (`valun enroll` with no server named: fix inbox
+        #156). When no try of the enrollment reached the server (each one not_reached), the server registered nothing
+        and the code is unused, so what this call kept is taken out of the profile again (_unkeep: the pending
+        enrollment, and the server and network it wrote, as they were; a profile file this call made is removed), and
+        the error is unreachable (cause not_connected, extra kept_key False), not enroll_unconfirmed. Where it cannot be
+        taken out now (the profile busy or unwritable), it stays kept, and the error is enroll_unconfirmed, as before."""
         if self.connected:
             if self.participant_id and self.participant_id != participant_id:
                 raise ValunError('already_connected', 'this client already holds an enrolled key')
@@ -2220,8 +2348,9 @@ class Client:
                 raise ValunError('already_connected', 'this client already holds an enrolled key')
         net = self.state.get('network') or NETWORK          # the network the join named (join, join_sandbox)
         network_of(net)
-        if self._server or self.state.get('server'):
-            self._server_url()          # one that is not a server URL: refused now, before a key is kept or anything sent
+        # none (not_configured), or one that is not a server URL: refused now, before a key is kept or anything sent (a
+        # Client with no server wrote its pending enrollment, server '', into the profile before it refused: #156)
+        self._server_url()
         server = (self._server or self.state.get('server') or '').rstrip('/')
         pending = self.pending_enrollment()
         again = pending is not None and (pending['participant_id'], pending['network'], pending['server'].rstrip('/'),
@@ -2238,6 +2367,8 @@ class Client:
         sig = vb.sign(statement('enroll', net, participant_id, pk, sha256_hex(code)).encode('utf-8'), secret, bytes.fromhex(pk)).hex()
         body = {'participant_id': participant_id, 'code': code, 'pubkey': pk, 'signature': sig}
         kept = self._keeps_pending_keys()
+        made, before, written = [False], {}, {}     # what keep() found and wrote, for _unkeep (keep_unsent False)
+        in_memory = self.state.get('network')       # what a failed enrollment that kept nothing leaves in memory
         if kept:
             rec = {'participant_id': participant_id, 'network': net, 'server': server, 'pubkey': pk, 'secret': secret.hex(),
                    'code': code, 'since': pending['since'] if again else _iso(datetime.now(timezone.utc))}
@@ -2246,15 +2377,20 @@ class Client:
                 rec['context'] = ctx
 
             def keep(state):
+                made[0] = not os.path.exists(self.store.path)       # under the profile lock: a file this call makes
+                before.clear()
+                before.update({k: copy.deepcopy(state[k]) for k in KEPT_AT_ENROLL if k in state})
                 state[PENDING_ENROLLMENT_KEY] = rec
                 state['server'] = server
                 state.setdefault('network', net)
+                written.clear()
+                written.update(copy.deepcopy(state))
             try:
                 self._update(keep)
             except (OSError, ValunError) as e:
                 raise ValunError('profile_unwritable', "this agent's key could not be saved in the profile before its "
                                  f'enrollment was sent ({said_error(e)}); nothing was sent') from None
-        tries = 0
+        tries, reached = 0, False                   # reached: a try that may have arrived (not not_reached)
         while True:
             tries += 1
             try:
@@ -2264,9 +2400,21 @@ class Client:
                 break
             except Exception as e:  # noqa: BLE001 - answer_unread decides; anything else is raised as it is
                 if answer_unread(e):
+                    reached = reached or not not_reached(e)
                     if tries < ENROLL_TRIES:
                         _systime.sleep(ENROLL_RETRY_S[min(tries, len(ENROLL_RETRY_S)) - 1])
                         continue
+                    # fix inbox #156: no try reached the server, which registered nothing; the code is unused. What this
+                    # call kept is taken out again; where that cannot be done now, it stays kept, and the error says so.
+                    if not keep_unsent and not reached and (not kept or self._unkeep(pk, made[0], before, written)):
+                        if in_memory is not None:
+                            self.state['network'] = in_memory
+                        raise ValunError('unreachable', f'no try of this enrollment reached {server} ({tries} tries; the '
+                                         f'last: {unsent_words(e)}), so it registered nothing and the enrollment code is '
+                                         'unused; nothing of it was kept in the profile', None,
+                                         {'cause': 'not_connected', 'participant_id': participant_id, 'pubkey': pk,
+                                          'tries': tries, 'kept_key': False, 'last': unsent_words(e),
+                                          'signed_for': net}) from None
                     # what failed, without a write's general advice to read what the server holds first (WRITE_SENT):
                     # the enrollee has nothing to read, its agent token being only in the lost answer, and the next
                     # step sends the same enrollment again (the RC's review, regressions missed[0], as for the join)
