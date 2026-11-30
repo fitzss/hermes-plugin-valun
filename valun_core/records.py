@@ -32,6 +32,7 @@ Rules
   caller's verifier) and is not older than the confirmed state. The tracker enforces the rest (bound notes).
 """
 import datetime
+import math
 import re
 import time
 import copy
@@ -43,6 +44,14 @@ MAX_U64 = 2 ** 64
 MANDATE_PROTOCOL = 'valun-mandate/1'
 MANDATE_ID_RE = re.compile(r'vm_[0-9a-f]{64}\Z')
 MANDATE_CATEGORY_RE = re.compile(r'[a-z0-9][a-z0-9_-]{0,31}\Z')
+# ASCII digits only, as the JavaScript client reads a date (in a str pattern, Python's \d also matches other scripts' digits).
+_MANDATE_DATE_RE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z\Z')
+_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+_MS = datetime.timedelta(milliseconds=1)
+
+# Every refusal of a mandate below (validate_mandate_body, parse_mandate_envelope, verify_mandate_offline and the strict
+# JSON reader) is checked in the same order and worded word for word as js/src/records.js words it, so a failed check's
+# detail is the same text in both clients (js/test/mandates.test.js replays js/test/fixtures/mandate-parity-python.json).
 
 
 def _mandate_keys(value, keys, label):
@@ -51,12 +60,22 @@ def _mandate_keys(value, keys, label):
 
 
 def _mandate_date(value):
-    if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z', value):
+    if not isinstance(value, str) or not _MANDATE_DATE_RE.match(value):
         raise ValueError('mandate dates must be YYYY-MM-DDTHH:mm:ss.sssZ')
     try:
-        return datetime.datetime.fromisoformat(value.replace('Z', '+00:00'))
+        at = datetime.datetime.fromisoformat(value.replace('Z', '+00:00'))
     except ValueError:
-        raise ValueError('invalid mandate date') from None
+        at = None
+    # Only the canonical writing of a real instant, as JavaScript's toISOString() writes it back: CPython 3.14 also reads
+    # hour 24 as the next midnight (3.10 to 3.13 and JavaScript refuse it).
+    if at is None or at.isoformat(timespec='milliseconds').replace('+00:00', 'Z') != value:
+        raise ValueError('invalid mandate date')
+    return at
+
+
+def _mandate_ms(value):
+    """A mandate date as whole milliseconds since the epoch (what JavaScript's Date.parse gives for it)."""
+    return (_mandate_date(value) - _EPOCH) // _MS
 
 
 def _mandate_integer(value, name, nullable=False):
@@ -112,8 +131,12 @@ def validate_mandate_body(body):
             _mandate_integer(cover[name], 'owner_cover.' + name)
         if _mandate_date(cover['expires_at']) < end:
             raise ValueError('owner cover must not expire before the mandate')
-    # Also reject lone surrogates and values canonical JSON cannot represent.
-    return _signed_value(body)
+    # Also reject lone surrogates and values canonical JSON cannot represent. Only the network and the unit are free text
+    # here; a lone surrogate there is refused in the JavaScript client's words, not the UTF-8 codec's.
+    try:
+        return _signed_value(body)
+    except UnicodeEncodeError:
+        raise ValueError('a lone surrogate') from None
 
 
 def build_mandate_body(*, owner, agent, network, tracker_nft_id, unit, per_deal, outstanding,
@@ -184,20 +207,115 @@ def mandate_statements(body_or_hash, *, recorded_at=None, revoked_at=None, deal_
     return out
 
 
-def _unique_pairs(items):
-    """A JSON object's pairs as a dict, refusing a key given twice (json.loads' object_pairs_hook)."""
-    value = {}
-    for key, item in items:
-        if key in value:
-            raise ValueError(f'duplicate JSON key: {key}')
-        value[key] = item
+_MANDATE_JSON_DEPTH = 24            # the JavaScript client's strict JSON reader refuses anything nested deeper
+_JSON_SCALAR_RE = re.compile(r'null|true|false|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?')
+_JSON_WORDS = {'null': None, 'true': True, 'false': False}
+
+
+def _json_text(value):
+    """JSON text as a str: bytes are read by their encoding (UTF-8, with or without a BOM, or UTF-16/32), as json.loads
+    reads bytes."""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode(json.detect_encoding(value))
     return value
 
 
+def _strict_json(text):
+    """The value of JSON text, read exactly as the JavaScript client's strictJson (js/src/records.js) reads it, refusing
+    in its words (ValueError): a key given twice in one object (escaped spellings included), NaN and Infinity, a number
+    beyond the range of a double ('JSON number out of range': JavaScript would read it as Infinity), a malformed string,
+    nesting deeper than _MANDATE_JSON_DEPTH, and anything after the value."""
+    pos, end_of_text = 0, len(text)
+
+    def at():
+        return text[pos] if pos < end_of_text else None
+
+    def skip_space():
+        nonlocal pos
+        while pos < end_of_text and text[pos] in ' \t\n\r':
+            pos += 1
+
+    def string():
+        nonlocal pos
+        start = pos
+        pos += 1
+        while pos < end_of_text:
+            if text[pos] == '\\':
+                pos += 2
+                continue
+            pos += 1
+            if text[pos - 1] == '"':
+                try:
+                    return json.loads(text[start:pos])
+                except ValueError:
+                    raise ValueError('invalid JSON string') from None
+        raise ValueError('unterminated JSON string')
+
+    def value(depth):
+        nonlocal pos
+        if depth > _MANDATE_JSON_DEPTH:
+            raise ValueError('mandate JSON is too deeply nested')
+        skip_space()
+        if at() == '"':
+            return string()
+        if at() in ('{', '['):
+            is_object = at() == '{'
+            close = '}' if is_object else ']'
+            pos += 1
+            out, seen = ({} if is_object else []), set()
+            skip_space()
+            if at() == close:
+                pos += 1
+                return out
+            while True:
+                skip_space()
+                if is_object:
+                    if at() != '"':
+                        raise ValueError('expected JSON key')
+                    key = string()
+                    if key in seen:
+                        raise ValueError(f'duplicate JSON key: {key}')
+                    seen.add(key)
+                    skip_space()
+                    colon = at()
+                    pos += 1
+                    if colon != ':':
+                        raise ValueError('expected JSON colon')
+                item = value(depth + 1)
+                if is_object:
+                    out[key] = item
+                else:
+                    out.append(item)
+                skip_space()
+                after = at()
+                pos += 1
+                if after == close:
+                    return out
+                if after != ',':
+                    raise ValueError('expected JSON comma')
+        match = _JSON_SCALAR_RE.match(text, pos)
+        if not match:
+            raise ValueError('invalid JSON value')
+        pos = match.end()
+        token = match.group()
+        if token in _JSON_WORDS:
+            return _JSON_WORDS[token]
+        if math.isinf(float(token)):
+            raise ValueError('JSON number out of range')
+        return float(token) if any(c in token for c in '.eE') else int(token)
+
+    result = value(0)
+    skip_space()
+    if pos != end_of_text:
+        raise ValueError('trailing JSON content')
+    return result
+
+
 def parse_mandate_envelope(envelope):
-    """Read a mandate JSON envelope, rejecting duplicate and unknown keys at every signed level."""
+    """Read a mandate JSON envelope (an object, or its JSON text read by _strict_json), rejecting duplicate and unknown
+    keys at every signed level."""
     if isinstance(envelope, (str, bytes, bytearray)):
-        envelope = json.loads(envelope, object_pairs_hook=_unique_pairs)
+        envelope = _strict_json(_json_text(envelope))
     _mandate_keys(envelope, 'mandate_id body signatures revocation', 'mandate envelope')
     validate_mandate_body(envelope['body'])
     if not isinstance(envelope['mandate_id'], str) or not MANDATE_ID_RE.fullmatch(envelope['mandate_id']):
@@ -223,8 +341,35 @@ def parse_mandate_envelope(envelope):
     return copy.deepcopy(envelope)
 
 
+def _verification_ms(now):
+    """The time a mandate's dates are judged at, as milliseconds since the epoch, taken as the JavaScript client takes it:
+    None (this computer's clock), a canonical date, a finite number of epoch milliseconds, or a timezone-aware datetime.
+    Milliseconds, not a datetime, so any finite number is judged (a datetime holds years 1 to 9999 only)."""
+    if now is None:
+        return time.time() * 1000
+    if isinstance(now, datetime.datetime):
+        if now.tzinfo is None:
+            raise ValueError('now must have a timezone')
+        return (now - _EPOCH) // _MS
+    if isinstance(now, str):
+        try:
+            return _mandate_ms(now)
+        except ValueError:
+            raise ValueError('now must be a canonical date') from None
+    if isinstance(now, (int, float)) and not isinstance(now, bool):
+        try:
+            finite = math.isfinite(now)
+        except OverflowError:               # an int beyond a double's range: JavaScript holds it as Infinity
+            finite = False
+        if finite:
+            return now
+    raise ValueError('invalid verification time')
+
+
 def verify_mandate_offline(envelope, server_pubkey=None, now=None):
-    """Verify owner, agent and server statements offline; current usage and undisclosed revocations are not proved."""
+    """Verify owner, agent and server statements offline; current usage and undisclosed revocations are not proved.
+    now: when the validity dates are judged (see _verification_ms). The report is the JavaScript client's
+    verifyMandateOffline report, word for word."""
     from .client import _text_signed
     out = {'protocol': MANDATE_PROTOCOL, 'ok': False, 'status': 'invalid', 'in_force': False,
            'mandate_id': None, 'mandate_hash': None, 'revoked': False, 'revoked_at': None, 'checks': [],
@@ -256,20 +401,11 @@ def verify_mandate_offline(envelope, server_pubkey=None, now=None):
             check('revocation', valid, 'Owner signature over the mandate hash and revoked time')
             if valid:
                 out.update(revoked=True, revoked_at=revoked_at)
-        if now is None:
-            instant = datetime.datetime.now(datetime.timezone.utc)
-        elif isinstance(now, datetime.datetime):
-            if now.tzinfo is None:
-                raise ValueError('now must have a timezone')
-            instant = now
-        elif isinstance(now, (int, float)) and not isinstance(now, bool):
-            instant = datetime.datetime.fromtimestamp(now / 1000, datetime.timezone.utc)
-        else:
-            instant = _mandate_date(now)
+        instant = _verification_ms(now)
         out['ok'] = all(item['ok'] is True for item in out['checks'])
         if out['ok']:
-            out['status'] = ('revoked' if out['revoked'] else 'not_yet_valid' if instant < _mandate_date(body['valid_from'])
-                             else 'expired' if instant >= _mandate_date(body['expires_at']) else 'active')
+            out['status'] = ('revoked' if out['revoked'] else 'not_yet_valid' if instant < _mandate_ms(body['valid_from'])
+                             else 'expired' if instant >= _mandate_ms(body['expires_at']) else 'active')
             out['in_force'] = out['status'] == 'active'
     except Exception as error:  # malformed untrusted input never escapes the verifier
         check('envelope', False, str(error))
@@ -280,39 +416,20 @@ def verify_mandate_offline(envelope, server_pubkey=None, now=None):
 MANDATE_ANSWER_WORDS = ('Read from the "mandate" field of a saved mandate answer (what valun mandate show and valun_mandate '
                         "show print): the answer's other fields (answer_fields_not_checked) are the server's unsigned "
                         'claims, not checked here.')
-_MANDATE_JSON_DEPTH = 24            # the JavaScript client's strict JSON reader refuses anything nested deeper
-
-
-def _refuse_constant(name):
-    raise ValueError(f'invalid JSON value: {name}')
-
-
-def _nested_deeper_than(value, depth):
-    stack = [(value, 0)]
-    while stack:
-        item, at = stack.pop()
-        if at > depth:
-            return True
-        if isinstance(item, dict):
-            stack.extend((x, at + 1) for x in item.values())
-        elif isinstance(item, list):
-            stack.extend((x, at + 1) for x in item)
-    return False
 
 
 def _mandate_answer(value):
     """(envelope, answer_fields): the envelope in the "mandate" field of a saved mandate answer ({"mandate": envelope,
     "status": ..., "room": ...}: a JSON object, or its text, with a "mandate" object and no "body"), and the answer's
-    other keys, sorted; otherwise (value, None), value as it was given. Text is read as strictly as the JavaScript
-    client reads it: with a key given twice at any level (the answer's own included), NaN or Infinity, or nesting deeper
-    than _MANDATE_JSON_DEPTH it is no answer, and the verifier then says why it is no envelope either."""
+    other keys, sorted; otherwise (value, None), value as it was given. Text is read by _strict_json, exactly as the
+    JavaScript client reads it: with a key given twice at any level (the answer's own included), NaN, Infinity, a number
+    beyond a double's range, or nesting deeper than _MANDATE_JSON_DEPTH it is no answer, and the verifier then says why
+    it is no envelope either."""
     parsed = value
     if isinstance(value, (str, bytes, bytearray)):
         try:
-            parsed = json.loads(value, object_pairs_hook=_unique_pairs, parse_constant=_refuse_constant)
-        except (ValueError, RecursionError):
-            return value, None
-        if _nested_deeper_than(parsed, _MANDATE_JSON_DEPTH):
+            parsed = _strict_json(_json_text(value))
+        except ValueError:
             return value, None
     if isinstance(parsed, dict) and 'body' not in parsed and isinstance(parsed.get('mandate'), dict):
         return parsed['mandate'], sorted(str(k) for k in parsed if k != 'mandate')

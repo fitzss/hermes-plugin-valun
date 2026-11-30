@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.16 (2026-11-30)
+
+**Core = valun 0.8.16: word-for-word Python/JS `verify_mandate_offline` failure-detail parity.**
+
+### Fixed
+
+- **Mandate offline verifier failure-detail parity (from the core):** `verify_mandate_offline` in vendored `valun_core.records` aligns every failed-check `detail` message word-for-word with the JavaScript client across mutated mandate envelopes.
+
 ## 0.8.15 (2026-11-30)
 
 **Core = valun 0.8.15: zero-data E2E encrypted deal envelopes (`valun-private/1`, `--private`) and `valun_mandate` saved-answer verification (`M-137`).**
