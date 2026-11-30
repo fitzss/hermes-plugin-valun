@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.12 (2026-11-30)
+
+**Core = valun 0.8.12: `valun join` mandate retry/recovery (`#273`), `valun doctor` transient 503 retry (`M-129`), and stale pass-on offer missing-holding disclosure (`M-132`).**
+
+### Fixed
+
+- **Stale pass-on offer `note_shortfall` disclosure (`M-132` / `QUEUE 472`, from the core):** `valun_evaluate_offer` (full and `brief=True`, cold and warm reads) surfaces `note_shortfall` and names in `summary`, `warnings`, `cryptographic_proof.problems`, and `decision_options.accept.why_not` when the offeror no longer holds enough of the offered note (for example after subrogation moved it away).
+- **`join` mandate retry/recovery & `doctor` transient 503 retry (`#273`, `M-129`, from the core):** vendored `valun_core` carries bounded retry + one-line `config approvals` recovery on `join` mandate writes and transient `503 tracker_unavailable` retry on `doctor`.
+
 ## 0.8.11 (2026-11-30)
 
 **Core = valun 0.8.11: pass-on `issuer_signature_gate` in `valun_evaluate_offer` (`QUEUE 459` / `QUEUE 463`) and Windows permission / console hardening (`#154`, `#159`).**

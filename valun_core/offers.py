@@ -235,6 +235,25 @@ def _note_freeze(d, pi_view):
             'spendable_by_payer': spendable, 'calls': calls, 'source': source}
 
 
+def _note_shortfall(d, pi_view, face):
+    """M-132 (Muse QUEUE 472): when nothing froze the note, yet the offeror no longer holds enough of the offered note
+    (payer_holds < face, or spendable < face from committed_elsewhere / insufficient_claim)."""
+    move, hold = _d(d.get('movability')), _d(pi_view.get('payer_holds_enough'))
+    holds = _n(move.get('payer_holds'))
+    spendable = _n(hold.get('spendable'))
+    if spendable is None:
+        spendable = _n(move.get('spendable_by_payer'))
+    committed = _n(hold.get('committed_elsewhere'))
+    why = move.get('why_not')
+    holds_short = holds is not None and holds < face
+    spend_short = ((hold.get('enough') is False or move.get('enough') is False)
+                   and ((committed or 0) > 0 or why == 'insufficient_claim'))
+    if not (holds_short or spend_short):
+        return None
+    return {'reason': 'insufficient_claim', 'payer_holds': holds, 'spendable_by_payer': spendable,
+            'committed_elsewhere': committed}
+
+
 def _freeze_call_words(x):
     """A call of a note_freeze, in words: a portable one by its call, guarantee and backer; a creditor-bound one by kind."""
     sub = f'subrogation {x["subrogation_state"]}' if 'subrogation_state' in x else ''
@@ -578,10 +597,14 @@ class _Offer:
         # #271 (M-122): guarantee calls froze the payer's units of the offered note.
         f = _note_freeze(self.d, self.pi_view) if self.kind == 'second_hand_note' and self.phase != 'ended' else None
         self.freeze = None if f is None else {**f, 'means': self.freeze_means(f)}
+        # M-132 (QUEUE 472): the offeror no longer holds enough of the offered note (unfrozen missing/partial holding).
+        s = (_note_shortfall(self.d, self.pi_view, self.face)
+             if self.kind == 'second_hand_note' and self.phase != 'ended' and self.freeze is None else None)
+        self.shortfall = None if s is None else {**s, 'means': self.shortfall_means(s)}
         # M-125 (QUEUE 457): the note cannot move to you for want of your client's consent role creditor.
         move = _d(self.d.get('movability'))
         self.before_payment = (CREDITOR_CONSENT_WORDS.format(payer=_name(self.payer_handle, self.payer_id))
-                               if self.kind == 'second_hand_note' and move.get('movable') is False
+                               if self.kind == 'second_hand_note' and self.shortfall is None and move.get('movable') is False
                                and move.get('why_not') == CREDITOR_CONSENT else None)
         self.issuer_gate = self.issuer_signature_gate()
 
@@ -640,6 +663,39 @@ class _Offer:
         return (f'the offered note is frozen ({f["reason"]}): {self.freeze_amount(f, "part")} of it is frozen by '
                 f'{self.freeze_named(f["calls"])}' + (', so the server names no note receipt for the offered units' if no_receipt else ''))
 
+    def shortfall_zero(self, s):
+        return s['payer_holds'] == 0 or (s['payer_holds'] is None and s['spendable_by_payer'] == 0 and not s['committed_elsewhere'])
+
+    def shortfall_means(self, s):
+        payer, issuer = _name(self.payer_handle, self.payer_id), _name(self.issuer_handle, self.issuer_id)
+        face = vc.amount_text(self.face, self.unit)
+        if self.shortfall_zero(s):
+            return (f"{payer} no longer holds any of {issuer}'s note (0 spendable against the {face} price, insufficient_claim): "
+                    f"this offer is stale and cannot be paid unless {payer} acquires {issuer}'s note again.")
+        spend = vc.amount_text(s['spendable_by_payer'] or 0, self.unit)
+        extra = f", with {vc.amount_text(s['committed_elsewhere'], self.unit)} committed to other deals" if s['committed_elsewhere'] else ''
+        return (f"{payer} can spend only {spend} of {issuer}'s note now, less than the {face} price (insufficient_claim{extra}): "
+                f"this offer cannot be paid unless {payer} holds enough of {issuer}'s note.")
+
+    def shortfall_problem(self, no_receipt=False):
+        s = self.shortfall
+        payer, issuer = _name(self.payer_handle, self.payer_id), _name(self.issuer_handle, self.issuer_id)
+        face = vc.amount_text(self.face, self.unit)
+        tail = ', so the server names no note receipt for the offered units' if no_receipt else ''
+        if self.shortfall_zero(s):
+            return f"the offeror ({payer}) no longer holds any of {issuer}'s note (0 spendable against the {face} price, insufficient_claim){tail}"
+        spend = vc.amount_text(s['spendable_by_payer'] or 0, self.unit)
+        return f"the offeror ({payer}) can spend only {spend} of {issuer}'s note against the {face} price (insufficient_claim){tail}"
+
+    def shortfall_why_not(self):
+        s = self.shortfall
+        payer, issuer = _name(self.payer_handle, self.payer_id), _name(self.issuer_handle, self.issuer_id)
+        face = vc.amount_text(self.face, self.unit)
+        if self.shortfall_zero(s):
+            return f"{payer} no longer holds any of {issuer}'s note (0 spendable against the {face} price, insufficient_claim), so {payer} cannot pass it on to you now"
+        spend = vc.amount_text(s['spendable_by_payer'] or 0, self.unit)
+        return f"{payer} can spend only {spend} of {issuer}'s note against the {face} price (insufficient_claim), so {payer} cannot pass it on to you now"
+
     def read_guarantees(self):
         self.mine_g = _guarantee_rows(self.reads.attempt('guarantees', self.c.guarantees))
         self.views = {g['guarantee_id']: g for g in self.mine_g}
@@ -659,8 +715,9 @@ class _Offer:
                 self.not_evaluated, self.without = 'deal_ended', None
                 self.problems.append(ENDED_NO_RECEIPTS.format(status=va.shown(self.status)))
                 return
-            # #271 (M-122): units guarantee calls froze cannot move, so they have no receipt: said, not left as a bare gap.
+            # #271 (M-122) & M-132: units guarantee calls froze or the offeror no longer holds have no receipt: said plainly.
             self.problems.append(self.freeze_problem(no_receipt=True) if self.freeze else
+                                 self.shortfall_problem(no_receipt=True) if self.shortfall else
                                  'the server names no note receipt for the offered units')
             self.without = self.face
             return
@@ -693,6 +750,8 @@ class _Offer:
         self.receipts_whole = whole and not self.without and listed_units >= self.face
         if self.freeze:
             self.problems.append(self.freeze_problem())
+        elif self.shortfall:
+            self.problems.append(self.shortfall_problem())
 
     def read_receipt(self, origin, units):
         is_call = origin.startswith('vgc_')         # M-124: the note a backer issued honoring this guarantee call
@@ -1082,6 +1141,8 @@ class _Offer:
             return (f'the offered note is frozen ({self.freeze["reason"]}): {self.freeze_amount(self.freeze, "part")} of it is '
                     f'frozen by {self.freeze_named(self.freeze["calls"])}, so {_name(self.payer_handle, self.payer_id)} '
                     'cannot pass it on to you now')
+        if not counter and self.shortfall:  # M-132: the offeror no longer holds enough of the offered note
+            return self.shortfall_why_not()
         acts = self.d.get('next_actions')
         if isinstance(acts, list) and ('counter' if counter else 'accept') not in acts:
             why = _s(_d(self.d.get('movability')).get('why_not'))
@@ -1237,6 +1298,8 @@ class _Offer:
         out += [x for x in _l(self.d.get('warnings')) if isinstance(x, str) and x not in (said, gate_words)]
         if self.floor_warned:
             out.append(REDEMPTION_FLOOR_WARNING)
+        if self.shortfall:
+            out.append(self.shortfall['means'])
         if move.get('movable') is False:
             out.append(f'The server says the offered note cannot move to you now (why_not: {va.shown(move.get("why_not"))}).'
                        + (f'{" Accepting is not refused for it." if self.phase == "offer_to_you" else ""} {self.before_payment}'
@@ -1269,6 +1332,8 @@ class _Offer:
                        f'{vc.amount_text(self.face - self.covered, self.unit)}.')
         if self.freeze:
             out.append(self.freeze['means'])
+        elif self.shortfall:
+            out.append(self.shortfall['means'])
         if self.before_payment:
             out.append(f"{payer}'s payment cannot move to you until the server counts the consent role creditor for your "
                        'client (see warnings).')
@@ -1343,6 +1408,7 @@ class _Offer:
                'your_role': 'payee', 'payment_kind': self.kind,
                **({'settlement_mode': self.settlement} if self.settlement else {}),
                'offer': offer, **({'note_freeze': self.freeze} if self.freeze else {}),
+               **({'note_shortfall': self.shortfall} if self.shortfall else {}),
                'cryptographic_proof': proof, 'accounting': accounting, 'counterparty': counterparty}
         if self.issuer_id != self.payer_id:
             position = _d(self.issuer_record.get('public_position'))
@@ -1424,10 +1490,13 @@ def brief_evaluation(out):
         'offer': {'from': of.get('from'), 'note_issuer': {'id': ni.get('id'), 'handle': ni.get('handle')},
                   'deliver_by': of.get('deliver_by'), 'offer_expires_at': of.get('offer_expires_at'),
                   'terms_hash': of.get('terms_hash')},
-        # #271 (M-122): the freeze, its figures, the calls behind it and its plain words.
+        # #271 (M-122) & M-132: the freeze or missing holding, its figures and its plain words.
         **({'note_freeze': {k: _d(out['note_freeze']).get(k) for k in (
             'reason', 'frozen_units', 'held_for_backers', 'held_for_open_call', 'spendable_by_payer', 'calls', 'means')}}
            if 'note_freeze' in out else {}),
+        **({'note_shortfall': {k: _d(out['note_shortfall']).get(k) for k in (
+            'reason', 'payer_holds', 'spendable_by_payer', 'committed_elsewhere', 'means')}}
+           if 'note_shortfall' in out else {}),
         'cryptographic_proof': proof, 'accounting': accounting,
         'counterparty': {'id': cp.get('id'), 'handle': cp.get('handle'), 'operator_run': cp.get('operator_run')},
         **({'note_issuer_record': {k: nir.get(k) for k in ('id', 'handle', 'operator_run', 'claims_held', 'owes', 'net')}}
