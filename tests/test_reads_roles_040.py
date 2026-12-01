@@ -460,7 +460,7 @@ class RolesWithdrawn(Base):
 # answer names one), and the sandbox commands in comments of agent.py (TOUR_DONE_KEY) and sandbox.py.
 DOCSTRING_ONLY = ('`valun attempts`', '`valun call`', '`valun config approvals`', '`valun sandbox seller`',
                   '`valun --profile NAME`', '`valun config server`', '`valun config server http://`', '`valun console`',
-                  '`valun sandbox buy`', '`valun sandbox earn`', '`valun sandbox tour`', '`valun mandate show`')
+                  '`valun sandbox buy`', '`valun sandbox earn`', '`valun sandbox tour`', '`valun mandate show`', '`valun tools`')
 # 0.7.2: core texts that name a core-CLI command but never reach a plugin answer, each for the reason its test checks:
 # the default rejoin_hint (agent.DEFAULT_REJOIN_HINT; the plugin passes tools.REJOIN_HINT), and the words of
 # client.wrong_server_refusal and profile_server_refusal, which need a FileStore (its profile_server, or its file in a

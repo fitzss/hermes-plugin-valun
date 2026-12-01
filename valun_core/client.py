@@ -12,6 +12,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 import random
 import re
@@ -281,15 +282,84 @@ def sha256_hex(s) -> str:
     return hashlib.sha256(s.encode('utf-8') if isinstance(s, str) else s).hexdigest()
 
 
+def _utf16_order(key):
+    """The sort key of an object key as the server sorts it: by UTF-16 code units (ECMAScript's default sort, and RFC
+    8785), not by code points (Python's sorted). The two differ only where a key in U+E000..U+FFFF meets one above
+    U+FFFF: UTF-16 writes the latter with a surrogate (0xD800..0xDBFF), so it sorts first."""
+    if not isinstance(key, str):
+        raise ValunError('bad_terms', 'unsupported value in terms: an object key that is not text')
+    return key.encode('utf-16-be', 'surrogatepass')
+
+
 def canonical(v) -> str:
-    """Same canonical JSON as the server (sorted keys, no whitespace, non-ASCII kept as is)."""
+    """Same canonical JSON as the server (keys sorted by UTF-16 code units, no whitespace, non-ASCII kept as is)."""
     if isinstance(v, dict):
-        return '{' + ','.join(json.dumps(k, ensure_ascii=False) + ':' + canonical(v[k]) for k in sorted(v)) + '}'
+        return '{' + ','.join(json.dumps(k, ensure_ascii=False) + ':' + canonical(v[k])
+                              for k in sorted(v, key=_utf16_order)) + '}'
     if isinstance(v, list):
         return '[' + ','.join(canonical(x) for x in v) + ']'
     if isinstance(v, bool) or v is None or isinstance(v, (int, str)):
         return json.dumps(v, ensure_ascii=False)
     raise ValunError('bad_terms', f'unsupported value in terms: {type(v).__name__}')
+
+
+MAX_SAFE_INTEGER = 2 ** 53 - 1      # ECMAScript's Number.MAX_SAFE_INTEGER
+CANONICAL_STRICT_DEPTH = 32         # the deepest nesting canonical_strict (and the JavaScript canonicalStrict) takes
+
+
+def _strict_text(s):
+    try:
+        s.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValunError('bad_terms', 'unsupported value: text with a lone surrogate') from None
+    return json.dumps(s, ensure_ascii=False)
+
+
+def js_safe_int(v):
+    """v as the int ECMAScript's JSON.parse would read it, when that is a safe integer (|v| <= 2^53 - 1), else None.
+    JSON.parse reads 1, 1.0 and 1e0 as the same Number, so an integral float is that integer here too (-0.0 is 0, as
+    the server's canonical() and RFC 8785 write it); a bool, a fraction, NaN, an infinity and anything beyond 2^53 - 1
+    (which JavaScript would round) is None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if isinstance(v, float):
+        if not math.isfinite(v) or not v.is_integer():
+            return None
+        v = int(v)
+    return int(v) if -MAX_SAFE_INTEGER <= v <= MAX_SAFE_INTEGER else None
+
+
+def canonical_strict(v, _depth=0) -> str:
+    """canonical(v) over the one value domain the Python and the JavaScript clients read identically from the same JSON
+    text, and the server hashes identically; anything outside it is refused (ValunError bad_terms), never guessed:
+      - numbers: safe integers only, taken by the value JSON.parse gives them (js_safe_int): 30.0 is 30 (JavaScript
+        cannot tell the two apart) and -0.0 is 0; a fraction, NaN, an infinity or a magnitude above 2^53 - 1 is refused,
+        because JavaScript would round it and the two clients would hash different values;
+      - text, values and keys alike: well-formed Unicode only (a lone surrogate is refused: JavaScript would escape it,
+        Python cannot encode it);
+      - keys: sorted by UTF-16 code units, as the server's canonical() (ECMAScript's default sort) and RFC 8785 sort them;
+      - nesting deeper than CANONICAL_STRICT_DEPTH is refused, at the same depth in both clients.
+    The JavaScript client's canonicalStrict (js/src/protocol.js) is the same function; spec/vectors/verifier-parity.json
+    pins the two."""
+    if _depth > CANONICAL_STRICT_DEPTH:
+        raise ValunError('bad_terms', 'unsupported value: nested too deeply')
+    if v is None:
+        return 'null'
+    if v is True or v is False:
+        return 'true' if v else 'false'
+    if isinstance(v, (int, float)):
+        n = js_safe_int(v)
+        if n is None:
+            raise ValunError('bad_terms', 'unsupported value: a number that is not a safe whole number')
+        return str(n)
+    if isinstance(v, str):
+        return _strict_text(v)
+    if isinstance(v, list):
+        return '[' + ','.join(canonical_strict(x, _depth + 1) for x in v) + ']'
+    if isinstance(v, dict):
+        items = sorted(((_utf16_order(k), _strict_text(k), x) for k, x in v.items()), key=lambda item: item[0])
+        return '{' + ','.join(text + ':' + canonical_strict(x, _depth + 1) for _order, text, x in items) + '}'
+    raise ValunError('bad_terms', f'unsupported value: {type(v).__name__}')
 
 
 def terms_hash(terms) -> str:

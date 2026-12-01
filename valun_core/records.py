@@ -1295,6 +1295,25 @@ class _Receipt:
         return claims, limits
 
 
+# The clock a note receipt's signed dates are judged at: whole epoch milliseconds that a JavaScript Date can hold (its
+# time value range, 8.64e15 ms either side of 1970, inside the safe integers, so every comparison and age is the same
+# number in both clients). Anything else (a bool, text, NaN, an infinity, a fraction, a list or an object) is no clock:
+# NaN compares false with every date, which would make an unusable clock read as within the guarantee's window.
+NOTE_RECEIPT_CLOCK_LIMIT_MS = 8_640_000_000_000_000
+INVALID_CLOCK = 'invalid_clock'
+INVALID_CLOCK_DETAIL = ('invalid_clock: the clock must be whole epoch milliseconds that a JavaScript Date can hold (a '
+                        'safe integer, at most 8.64e15 from 1970); nothing else was checked')
+
+
+def note_receipt_clock(now_ms):
+    """now_ms as the int epoch milliseconds verify_note_receipt judges dates at (None: this computer's clock), or None
+    when it is no clock (see NOTE_RECEIPT_CLOCK_LIMIT_MS). An integral float is the int JSON.parse would read."""
+    if now_ms is None:
+        return int(time.time() * 1000)
+    n = _safe_int(now_ms)
+    return n if n is not None and -NOTE_RECEIPT_CLOCK_LIMIT_MS <= n <= NOTE_RECEIPT_CLOCK_LIMIT_MS else None
+
+
 def verify_note_receipt(receipt, now_ms=None):
     """Check a valun-note-receipt/1 offline. Returns
       {'valid', 'status', 'instrument_verified', 'signature_checks', 'errors', 'server_claims', 'reserve_proof',
@@ -1310,16 +1329,21 @@ def verify_note_receipt(receipt, now_ms=None):
     unavailable), detail}]. server_claims: what only the server says (None when the receipt cannot be read).
     reserve_proof: 'unavailable' (none in the receipt) or 'unverified' (reserve or HTLC evidence, or a signed shared
     reserve reference: no offline verifier). live_collateral_proven_offline is always False: signatures never show a
-    box's state. now_ms: the time the signed dates are judged at (default: this computer's clock). It reads no network
-    and does not raise for a malformed receipt."""
+    box's state. now_ms: the time the signed dates are judged at (default: this computer's clock), whole epoch
+    milliseconds (note_receipt_clock); any other value is refused before anything is read: status 'invalid', the one
+    failed check 'clock' and reason 'invalid_clock' (the only result that carries a reason). It reads no network and
+    does not raise for a malformed receipt or clock."""
     from . import basis as vb
     from . import client as vc
-    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    now = note_receipt_clock(now_ms)
     report, claims, limits = _Receipt(vb, vc), None, []
-    try:
-        claims, limits = report.run(receipt, now_ms)
-    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
-        report.check('receipt', False, 'it cannot be read')
+    if now is None:
+        report.check('clock', False, INVALID_CLOCK_DETAIL)
+    else:
+        try:
+            claims, limits = report.run(receipt, now)
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+            report.check('receipt', False, 'it cannot be read')
     status = 'invalid' if report.errors else 'incomplete' if report.missing else 'verified'
     backing = receipt.get('backing') if isinstance(receipt, dict) and isinstance(receipt.get('backing'), dict) else {}
     terms = backing.get('terms') if isinstance(backing.get('terms'), dict) else {}
@@ -1340,4 +1364,5 @@ def verify_note_receipt(receipt, now_ms=None):
         'reserve_proof': 'unverified' if referenced else 'unavailable',
         'live_collateral_proven_offline': False,
         'limitations': [*limits, *NOTE_RECEIPT_LIMITS],
+        **({'reason': INVALID_CLOCK} if now is None else {}),
     }

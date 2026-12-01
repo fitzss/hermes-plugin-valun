@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.18 (2026-12-01)
+
+**Core = valun 0.8.18: wave-31 red-team verifier hardening (`RT-M1`, `RT-L1`–`L4`, `RT-L8`) and `#131` enroll consent defaults.**
+
+### Fixed
+
+- **Canonical JSON UTF-16 key ordering, note-receipt clock validation, and Basis input parity (`RT-L2`, `RT-L3`, `RT-L8`, from the core):** vendored `valun_core` aligns `client.canonical` key sorting with ECMAScript UTF-16 code units, validates `now_ms` in `verify_note_receipt` (`invalid_clock` on non-integer / out-of-range inputs), documents static-ECDH endpoint sender semantics in `private_envelope`, and enforces strict `basis` byte/type bounds without raising on malformed public `verify` inputs.
+- **Enroll consent defaults and mojibake check (`#131`, from the core):** `hermes valun enroll` writes default invited-participant consent settings when participant kind cannot be read, and `join` / `profile` warn on Windows-1252 mojibake sequences in public text.
+
 ## 0.8.17 (2026-11-30)
 
 **Core = valun 0.8.17: lost-answer commitment read-back (`#148`).**

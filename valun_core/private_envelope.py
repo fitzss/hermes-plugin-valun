@@ -40,6 +40,12 @@ What it protects and what it does not (spec/PROTOCOL.md section 21):
   with whom it knows anyway;
 - integrity: a change to any part of the header or the ciphertext fails the tag; inside signed terms or a signed
   delivery the envelope string is also covered by the parties' Schnorr signatures (terms_hash, deliverable_sha256);
+- membership, not direction: static-static ECDH gives both parties the same encryption and MAC keys, so a valid tag
+  shows that one of the pair {sender, recipient} made the envelope (confidentiality and integrity against any third
+  party, the coordinating server included), never which of the two. Either party can write the other's key as
+  sender_pubkey, so the header's sender (and decrypt's expected_sender) is a routing assertion, not proof of origin:
+  directional non-repudiation between the two comes only from the outer signed message that carries the envelope
+  (the payer's and payee's signatures over terms_hash, the payee's signed delivery over deliverable_sha256);
 - static-static ECDH has no forward secrecy: whoever later learns either party's secret key opens every envelope
   between the two that it holds, and a party that re-keys can no longer open envelopes sent to its old key;
 - the peer key comes from terms both parties signed, or from the participant directory: a server that hands out a
@@ -305,10 +311,18 @@ def encrypt(plaintext, secret, recipient_pubkey, network, field_kind, nonce=None
 
 def decrypt(envelope, secret, network, field_kind, peer_pubkey, expected_sender=None):
     """The text of a valun-private/1 envelope, opened with the key of `secret`. The caller says what it expects: the
-    network, the field kind, the other party's key (peer_pubkey) and, optionally, which of the two sent it
-    (expected_sender: a key, the caller's or the peer's). The header must name exactly these; the tag is then checked
-    in constant time (hmac.compare_digest) before anything is decrypted. Refuses with PrivateEnvelopeError (the codes of
-    the module docstring, in its order)."""
+    network, the field kind, the other party's key (peer_pubkey) and, optionally, which of the two the header names as
+    sender (expected_sender: a key, the caller's or the peer's). The header must name exactly these; the tag is then
+    checked in constant time (hmac.compare_digest) before anything is decrypted. Refuses with PrivateEnvelopeError (the
+    codes of the module docstring, in its order).
+
+    What a successful decrypt proves: the envelope was made by one of the two parties, {sender, recipient}, and nobody
+    else changed it (confidentiality and integrity against any third party, the server included). It does not prove
+    which of the two made it: static-static ECDH gives both the same MAC key, so either can write either key as the
+    header's sender, and expected_sender checks that header assertion only (the caller itself could have written it).
+    Directional non-repudiation between the two endpoints comes from the outer signed message that carries the
+    envelope (terms both signed; the payee's signed delivery statement over deliverable_sha256), never from this
+    symmetric HMAC tag alone."""
     network, field_kind = _network(network), _field_kind(field_kind)
     sk = _secret_bytes(secret)
     me = _own_key(sk)
@@ -377,9 +391,14 @@ def decrypt_deal_fields(deal, secret, my_pubkey, network):
     deliverable), 'deliverable' (the delivery)}, with 'errors' {field: {code, message}} for those not opened.
 
     The parties are the ones the current terms name (payer and payee pubkey, which both signed): this party's key
-    (my_pubkey, the key of `secret`) must be one of them and the envelope must be between the two; a delivery must have
-    been sent by the payee. The terms and the delivery are never changed: their hashes and signatures still cover the
-    envelopes exactly as they are. A view that is not shaped as a deal is read as having no private fields."""
+    (my_pubkey, the key of `secret`) must be one of them and the envelope must be between the two; a delivery's header
+    must name the payee as its sender. That is a check of the header, not proof that the payee wrote the text: the
+    tag authenticates membership in the {payer, payee} pair (nobody else, the server included, can make or change
+    the envelope), but both parties hold the same MAC key, so the payer could write an envelope naming the payee as
+    sender. That the payee delivered this envelope is shown by the payee's signed delivery statement over
+    deliverable_sha256 (the hash of the envelope exactly as delivered), which this function does not verify. The
+    terms and the delivery are never changed: their hashes and signatures still cover the envelopes exactly as they
+    are. A view that is not shaped as a deal is read as having no private fields."""
     found = private_texts(deal)
     if not found:
         return None
@@ -391,6 +410,8 @@ def decrypt_deal_fields(deal, secret, my_pubkey, network):
             if not (isinstance(my_pubkey, str) and my_pubkey and my_pubkey in keys.values()):
                 raise PrivateEnvelopeError('not_a_party', "this agent's key is not a party key of these terms")
             peer = keys['payee'] if my_pubkey == keys['payer'] else keys['payer']
+            # The header of a delivery must name the payee. A header check only: either party can name either key as
+            # sender (static-static ECDH), so the payee's signed delivery, not this, proves who delivered it.
             out[kind] = decrypt(envelope, secret, network, kind, peer,
                                 expected_sender=keys['payee'] if kind == 'deliverable' else None)
         except PrivateEnvelopeError as e:
