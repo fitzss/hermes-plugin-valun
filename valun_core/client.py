@@ -774,7 +774,8 @@ def _transient(e):
 # sent again after each of READ_RETRY_WAITS seconds when its answer was cut, when its connection was cut while it was
 # set up (SETUP_CUT: a reset, or a TLS stream that ended; not a refused connection or an address that does not resolve,
 # which a second try does not change), when its answer is not JSON, or when a proxy answered PROXY_STATUSES itself (no
-# Valun error in its body). A write never is: its outcome is then unknown (extra outcome: unknown). Nor is a request
+# Valun error in its body). A write never is: its outcome is then unknown (extra outcome: unknown), also when a proxy
+# answered it PROXY_STATUSES itself (http_error with that status, cause proxy_answered; fix inbox #148). Nor is a request
 # whose answer did not come within the client's timeout (cause timed_out; the 0.7.2 review: three tries of a read to a
 # busy server took three timeouts, tripled its load, and were reported as a network cut). What still fails is
 # ValunError('unreachable') with extra cause (connection_cut: the server was reached and the connection was cut;
@@ -1385,6 +1386,55 @@ def not_reached(e):
         return True
     return (e.code == 'unreachable' and e.status is None and isinstance(e.extra, dict)
             and e.extra.get('cause') == 'not_connected')
+
+
+# Fix inbox #148 (the first-tester readiness assessment of 2026-11-18): when the answer to a commitment (a proposal, a
+# counter-offer, an acceptance) was lost, 0.7.1 said internal_error, and the natural retry made a second commitment (two
+# held offers; with approvals none, two agreed deals). The client never sends a write again (#132). It reads the deal it
+# signed instead (Client._commit): GET /pilot/v1/deals/{deal_id}. When the server holds what was signed (holds_offer: a
+# version of the deal, or the counter-offer that waits for this agent's owner, with the signed terms' hash;
+# holds_acceptance: this agent's acceptance, by its signature), that deal view is the answer, as it would have come, with
+# read_back {deal_id, kind, found: True, error, cause}: what was lost. Otherwise the error itself is raised again, its
+# extra naming read_back {deal_id, kind, found: False} (the server did not hold it when read right after: it may not have
+# arrived, or the server may still be working on it, so its outcome stays unknown) or {..., found: None, read_error}
+# (that read failed too). The server refuses a reused deal id (409 duplicate), and a second counter-offer or acceptance
+# of an offer that has one, so only a NEW proposal (a new deal id) could double one: what to read first says so.
+READ_BACK_KINDS = ('propose', 'counter', 'accept')
+# The server's 5xx answers that say nothing was recorded (PROTOCOL.md 6 and 14: 503 signer_unavailable, "retry the same
+# signed request"): never read back. Any other 5xx may come after the server acted (502 "internal error" once its state
+# changed, or a tracker read of the deal view that answers it), so its outcome is not known.
+NOTHING_RECORDED_CODES = ('signer_unavailable',)
+
+
+def answer_lost(e):
+    """Is `e` the failure of a write whose answer was lost, so that the server may have done it: outcome unknown (a cut
+    answer, no answer in time, an answer that is not JSON or too large to read, a proxy's own 502, 503 or 504), or a 5xx
+    but for NOTHING_RECORDED_CODES? Not a request refused before it was sent, nor a 4xx: the server's answer, which says
+    what happened."""
+    return isinstance(e, ValunError) and ((isinstance(e.extra, dict) and e.extra.get('outcome') == 'unknown')
+                                          or (isinstance(e.status, int) and e.status >= 500
+                                              and e.code not in NOTHING_RECORDED_CODES))
+
+
+def holds_offer(view, h):
+    """Does deal view `view` hold the offer or counter-offer whose terms hash to `h`: one of its versions, its current
+    offer, or the counter-offer that waits for this agent's owner (pending_counter, which only its proposer sees)?"""
+    if not isinstance(view, dict):
+        return False
+    versions = view.get('versions')
+    if isinstance(versions, list) and any(isinstance(v, dict) and v.get('terms_hash') == h for v in versions):
+        return True
+    return any(isinstance(view.get(k), dict) and view[k].get('terms_hash') == h for k in ('current', 'pending_counter'))
+
+
+def holds_acceptance(view, participant_id, signature):
+    """Does deal view `view` hold this agent's acceptance signed `signature` (a signature is drawn anew each time, and the
+    server shows its acceptor its own): the acceptance, or the agreement it formed?"""
+    if not isinstance(view, dict):
+        return False
+    acc, agr = view.get('acceptance'), view.get('agreement')
+    return ((isinstance(acc, dict) and acc.get('by') == participant_id and acc.get('signature') == signature)
+            or (isinstance(agr, dict) and agr.get('acceptor_signature') == signature))
 
 
 def said_error(e):
@@ -2143,6 +2193,12 @@ class Client:
                 if safe and again and e.code in PROXY_STATUSES and 'error' not in j:
                     _systime.sleep(READ_RETRY_WAITS[attempt])   # the proxy's own answer: the server did not answer yet
                     continue
+                if not safe and e.code in PROXY_STATUSES and 'error' not in j:
+                    # A proxy's own 502, 503 or 504 to a write (fix inbox #148): the server's answer did not come through,
+                    # and the server may have done it (an app that stalled or restarted mid-request), as for a cut answer.
+                    raise ValunError('http_error', f'HTTP {e.code} from a proxy or gateway between this machine and {server}, '
+                                     "not the Valun server's own answer" + WRITE_SENT, e.code,
+                                     {'cause': 'proxy_answered', 'outcome': 'unknown'}) from None
                 raise ValunError(j.get('error', 'http_error'), j.get('message') or j.get('error') or f'HTTP {e.code}', e.code,
                                  {k: v for k, v in j.items() if k not in ('error', 'message')}) from None
             except urllib.error.URLError as e:
@@ -3859,7 +3915,39 @@ class Client:
                              settlement_mode=settlement_mode, supersedes_deal_id=supersedes_deal_id,
                              category=category, mandate_id=mandate_id, signed_mandate=signed_mandate, private=private)
         h = terms_hash(t)
-        return self.request('POST', '/pilot/v1/deals', {'terms': t, 'terms_hash': h, 'signature': self._sign(statement('propose', h))})
+        return self._commit('propose', t['deal_id'], '/pilot/v1/deals',
+                            {'terms': t, 'terms_hash': h, 'signature': self._sign(statement('propose', h))},
+                            lambda view: holds_offer(view, h))
+
+    def _commit(self, kind, deal_id, path, body, holds):
+        """POST a commitment of `kind` (READ_BACK_KINDS) on deal `deal_id` and return the server's deal view. Its answer
+        lost (answer_lost), it is never sent again: deal `deal_id` is read back (fix inbox #148). When holds(view), the
+        server did it once, and that view is the answer, with read_back {deal_id, kind, found: True, error, cause}.
+        Otherwise the error is raised again with its extra's read_back {deal_id, kind, found: False} (the server did not
+        hold it when read) or {deal_id, kind, found: None, read_error} (that read failed too), and its words say so."""
+        try:
+            return self.request('POST', path, body)
+        except ValunError as e:
+            if not answer_lost(e):
+                raise
+            lost = e
+        extra = lost.extra if isinstance(lost.extra, dict) else {}
+        try:
+            view = self.deal(deal_id)
+        except Exception as r:  # noqa: BLE001 - any failure of the read leaves the write's own error as it was
+            code = r.code if isinstance(r, ValunError) else type(r).__name__
+            found = False if isinstance(r, ValunError) and r.status == 404 else None
+            back = {'deal_id': deal_id, 'kind': kind, 'found': found, **({} if found is False else {'read_error': code})}
+        else:
+            if isinstance(view, dict) and view.get('id') == deal_id and holds(view):
+                cause = extra.get('cause')
+                return {**view, 'read_back': {'deal_id': deal_id, 'kind': kind, 'found': True, 'error': lost.code,
+                                              'cause': cause if isinstance(cause, str) else None}}
+            back = {'deal_id': deal_id, 'kind': kind, 'found': False}
+        tail = (f'. Read right after, the server did not hold it (deal {deal_id}): it may not have arrived, or the server '
+                'may still be working on it' if back['found'] is False
+                else f'. Deal {deal_id} could not be read right after either ({back["read_error"]})')
+        raise ValunError(lost.code, str(lost) + tail, lost.status, {**extra, 'read_back': back}) from None
 
     def counter(self, deal_id, price=None, title=None, description=None, deliverable=None, deliver_by_hours=None, offer_ttl_hours=None,
                 expected_terms_hash=None, pay_with=None, consideration=None, _before_sign=None, settlement_mode=None,
@@ -3910,7 +3998,9 @@ class Client:
         if role == 'payee' and prior_mandate is not None:
             t['mandate'] = copy.deepcopy(prior_mandate)
         h = terms_hash(t)
-        return self.request('POST', f'/pilot/v1/deals/{deal_id}/counter', {'terms': t, 'terms_hash': h, 'signature': self._sign(statement('propose', h))})
+        return self._commit('counter', deal_id, f'/pilot/v1/deals/{deal_id}/counter',
+                            {'terms': t, 'terms_hash': h, 'signature': self._sign(statement('propose', h))},
+                            lambda view: holds_offer(view, h))
 
     def accept(self, deal_id, expected_terms_hash=None, _before_sign=None, settlement_mode=None):
         """Accept the current offer, after verify_offer(). settlement_mode (#265): what you mean the terms to do. It must
@@ -3925,10 +4015,12 @@ class Client:
         if _before_sign is not None:
             _before_sign(d, chk)
         h = chk['terms_hash']
-        body = {'terms_hash': h, 'signature': self._sign(statement('accept', h))}
+        signature = self._sign(statement('accept', h))
+        body = {'terms_hash': h, 'signature': signature}
         if settlement_mode is not None:
             body['settlement_mode'] = settlement_mode
-        return self.request('POST', f'/pilot/v1/deals/{deal_id}/accept', body)
+        return self._commit('accept', deal_id, f'/pilot/v1/deals/{deal_id}/accept', body,
+                            lambda view: holds_acceptance(view, self.participant_id, signature))
 
     def decline(self, deal_id, reason=''):
         d = self.deal(deal_id)

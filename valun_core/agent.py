@@ -2299,6 +2299,9 @@ TRANSPORT_WORDS = {
                          "server's), so " + _WRITE_UNKNOWN),
     'too_large|unknown': ("Your request reached the Valun server, but its answer was too large to read (not the "
                           "server's), so " + _WRITE_UNKNOWN),
+    # a write a proxy or gateway answered 502, 503 or 504 itself (client.request: http_error, cause proxy_answered)
+    'proxy_answered|unknown': ('Your request was sent, but a proxy or gateway between this machine and the Valun server '
+                               'answered in its place with an error, so ' + _WRITE_UNKNOWN),
     'not_connected|': 'The Valun server could not be reached, so nothing was sent to it. ' + _READ_AGAIN,
     '|': ('The Valun server could not be reached, or its answer did not arrive. If this call was a commitment, read what '
           f'the server holds now ({_READ_FIRST}) before you send it again. ' + _READ_AGAIN),
@@ -2334,9 +2337,42 @@ WRONG_SERVER_TEXT = ("This call was meant for another Valun server than the one 
 INTERRUPTED_WORDS = 'Your Valun client was stopped (Ctrl+C) before the answer to this call arrived, so ' + _WRITE_UNKNOWN
 
 
+# What the client's read-back of a commitment whose answer was lost found (fix inbox #148; client.Client._commit's
+# read_back): found, the answer that took the lost one's place (answer_lost of valun_propose and valun_respond); not
+# found, or not read, what to read before sending it again, after the transport's own words (error_payload).
+READ_BACK_WHAT = {'propose': 'offer', 'counter': 'counter-offer', 'accept': 'acceptance'}
+
+
+def read_back_words(back):
+    """The words of a commitment's read_back (client.Client._commit), or None for one that is not of that shape (found
+    exactly True, False or None, as JavaScript reads it: never 1 or a missing found)."""
+    if not (isinstance(back, dict) and isinstance(back.get('kind'), str) and back['kind'] in READ_BACK_WHAT
+            and isinstance(back.get('deal_id'), str) and 'found' in back
+            and any(back['found'] is v for v in (True, False, None))):
+        return None
+    deal, what = shown(back['deal_id']), READ_BACK_WHAT[back['kind']]
+    if back['found'] is True:
+        return (f"The server's answer to this call did not arrive, so your Valun client read deal {deal} back: the server "
+                f'holds your signed {what}, once. Do not send it again.')
+    if back['found'] is False:
+        return (f'Your Valun client read deal {deal} right after, and the server did not hold your signed {what} then: it '
+                f'may not have arrived, or the server may still be working on it. Read valun_deal {deal} before you send '
+                'it again' + (' (a new offer gets a new deal id: if both reach the server, withdraw one).'
+                              if back['kind'] == 'propose' else '.'))
+    return f'Your Valun client could not read deal {deal} right after either. Read valun_deal {deal} before you send it again.'
+
+
+def answer_lost_of(r):
+    """{'answer_lost': words} for a deal view the client read back after its commitment's answer was lost (read_back
+    found), else {}."""
+    back = r.get('read_back') if isinstance(r, dict) else None
+    words = read_back_words(back) if isinstance(back, dict) and back.get('found') is True else None
+    return {'answer_lost': words} if words else {}
+
+
 def transport_words(code, cause, outcome):
-    """TRANSPORT_WORDS for an error with no HTTP status (unreachable, bad_response): None when none applies (a
-    bad_response that names no cause)."""
+    """TRANSPORT_WORDS for an error with no HTTP status (unreachable, bad_response), or a write a proxy answered itself
+    (cause proxy_answered): None when none applies (a bad_response that names no cause)."""
     known = lambda v: v is None or isinstance(v, str)  # noqa: E731
     fallback = TRANSPORT_WORDS['|'] if code == 'unreachable' else None
     if not (known(cause) and known(outcome)):
@@ -2375,10 +2411,16 @@ def error_payload(e, setup_hint='run `valun join` (or `valun enroll`) in a termi
                       'outstanding', 'held', 'face', 'discharged', 'older_deal_ids'):
                 if k in e.extra:
                     out[k] = e.extra[k]
-        if e.code in ('unreachable', 'bad_response') and 'what_this_means' not in out and e.status is None:
+        if 'what_this_means' not in out and ((e.code in ('unreachable', 'bad_response') and e.status is None)
+                                             or out.get('cause') == 'proxy_answered'):
             words = transport_words(e.code, out.get('cause'), out.get('outcome'))
             if words is not None:
                 out['what_this_means'] = words
+        back = e.extra.get('read_back')
+        tail = read_back_words(back) if isinstance(back, dict) and back.get('found') is not True else None
+        if tail is not None:                                # fix inbox #148: what the read-back of a lost commitment found
+            out['read_back'] = back
+            out['what_this_means'] = f"{out['what_this_means']} {tail}" if out.get('what_this_means') else tail
         if e.code == 'redirected' and 'what_this_means' not in out:
             out['what_this_means'] = redirected_text(e.extra.get('location'))
         if e.code == 'plain_http' and 'what_this_means' not in out:
@@ -4911,6 +4953,7 @@ class ValunAgent:
                 **({'discharge': r['discharge']} if r.get('discharge') is not None else {}),
                 'what_happened': (held if waiting
                                   else f"{other['handle']} can now accept, decline or counter your signed offer."),
+                **answer_lost_of(r),                # fix inbox #148: the answer was lost, and the offer read back
                 'if_agreed': no_note or discharge_note or (
                     (f"After you accept their delivery you pay them by passing on {signed} of {issuer['handle']}'s note "
                      f"(the terms name {issuer['handle']} as the payment issuer; no other note pays the deal{discount})."
@@ -5021,8 +5064,8 @@ class ValunAgent:
                    'withdrawn': ('The overdue undelivered deal is withdrawn (not_delivered); nothing is owed.'
                                  if r.get('reason') == 'not_delivered' or r.get('agreement') else
                                  'Your offer is withdrawn.' + (f' {vc.settlement_target_label(shown(target)).capitalize()} stays as it was.' if target else ''))}
-        out = {'deal_id': did, 'status': r['status'], 'what_happened': explain.get(r['status'], r['status']), 'next_actions': r.get('next_actions'),
-               **wait}
+        out = {'deal_id': did, 'status': r['status'], 'what_happened': explain.get(r['status'], r['status']),
+               **answer_lost_of(r), 'next_actions': r.get('next_actions'), **wait}
         if r.get('discharge') is not None:
             out.update(settlement_mode='bilateral_discharge', supersedes_deal_id=target, discharge=r['discharge'])
         return out

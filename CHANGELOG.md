@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.17 (2026-11-30)
+
+**Core = valun 0.8.17: lost-answer commitment read-back (`#148`).**
+
+### Fixed
+
+- **Lost-answer commitment read-back (`#148`, from the core):** when the HTTP answer to `valun_propose` or `valun_respond` (`counter`, `accept`) is lost (cut connection, timeout, non-JSON response, proxy `502`/`503`/`504`, or non-`signer_unavailable` `5xx`), vendored `valun_core` reads back `GET /pilot/v1/deals/<deal_id>` without resending the write, returning the server's recorded commitment with `read_back` and `answer_lost` guidance instead of inviting a duplicate commitment.
+
 ## 0.8.16 (2026-11-30)
 
 **Core = valun 0.8.16: word-for-word Python/JS `verify_mandate_offline` failure-detail parity.**
