@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.23 (2026-12-02)
+
+**Core = valun 0.8.23: counter discovery (`list_counters`, `valun_counter_list`), portable bill bundles (`valun-bill-bundle/1`), and strict `require_target` in `check_offer_settlement`.**
+
+### Added
+
+- **Counter discovery and bill bundles (from the core):** vendored `valun_core` adds `Client.list_counters` (`GET /pilot/v1/counters`, each row verified offline), the `valun_counter_list` tool in `agent` and `schemas` (the 17-tool `schemas.ALL` is unchanged), and `presentment.build_bill_bundle` / `verify_bill_bundle` (`valun-bill-bundle/1`, verified offline part by part). `skill_pin` is updated for `0.8.23`.
+
+### Fixed
+
+- **`check_offer_settlement(require_target=...)` takes a boolean only (from the core, fuzz W35 G1):** a non-boolean is refused with `bad_arguments` rather than read by truthiness, matching the JavaScript client.
+
 ## 0.8.22 (2026-12-02)
 
 **Core = valun 0.8.22: multi-lot FIFO presentments (`supersedes_deal_ids`), the `expected_amount` price pin, and the Wave 34 MCP tool definitions.**

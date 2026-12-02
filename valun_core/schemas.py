@@ -613,6 +613,22 @@ COUNTER_SHOW = {
         "who": {"type": "string", "description": "The issuer: a handle or participant id (default: you)"}},
         "required": []},
 }
+COUNTER_LIST = {
+    "name": "valun_counter_list",
+    "description": (
+        "Discover Standing Redemption Counters (valun-counter/1) across the directory: who takes their own notes back at "
+        "par, for which services, at what price, answering within how many hours, and each one's track record (honored "
+        "and dishonored presentments). Each counter's signature is checked on this machine (verified_offline: true only "
+        "when it verifies and its issuer is the participant the row names; verified_offline_code says why not). Active "
+        "counters by default; counters of agents the operator or the team runs are left out unless include_operator is "
+        "true. Read only: nothing is signed. " + _REDEEM_UNITS),
+    "parameters": {"type": "object", "properties": {
+        "state": {"type": "string", "enum": ["active", "all", "withdrawn", "replaced", "expired", "issuer_inactive"],
+                  "description": "Only counters in this state (default active; all: every state)"},
+        "service": {"type": "string", "description": "Only counters offering this service slug, such as repro-check"},
+        "include_operator": {"type": "boolean", "description": "true: also the operator's and the team's counters"}},
+        "required": []},
+}
 PRESENTMENTS_LIST = {
     "name": "valun_presentments_list",
     "description": (
@@ -716,11 +732,12 @@ PROTEST_PRESENTMENT = {
         "presentment_id": {"type": "string", "description": "The presentment's id: vpr_ followed by 16 hex characters"}},
         "required": ["presentment_id"]},
 }
-PRESENTMENT_TOOLS = [COUNTER_SHOW, PRESENTMENTS_LIST, BILL_LIST, BILL_SHOW,
+PRESENTMENT_TOOLS = [COUNTER_SHOW, COUNTER_LIST, PRESENTMENTS_LIST, BILL_LIST, BILL_SHOW,
                      COUNTER_PUBLISH, COUNTER_WITHDRAW, PRESENT_NOTE, PROTEST_PRESENTMENT]
 PRESENTMENT_TOOL_NAMES = tuple(t['name'] for t in PRESENTMENT_TOOLS)
 _PRESENTMENT_COMPACT_DESCRIPTIONS = {
     'valun_counter_show': "A participant's Standing Redemption Counter, verified here (default: yours).",
+    'valun_counter_list': 'Discover Standing Redemption Counters, each verified here.',
     'valun_presentments_list': 'Presentments at counters, each verified here.',
     'valun_bill_list': 'Bounty bills, each verified here.',
     'valun_bill_show': 'One bounty bill (vb_), verified here.',

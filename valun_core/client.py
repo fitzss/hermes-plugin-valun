@@ -717,6 +717,29 @@ def _counter_key(body):
         return None
 
 
+# GET /pilot/v1/counters (WIRE-SPEC-W35 1.1, 4.1): the states Client.list_counters asks for; active is the default.
+COUNTER_LIST_STATES = ('active', 'all', 'withdrawn', 'replaced', 'expired', 'issuer_inactive')
+
+
+def counter_row_check(row, expected_network=None):
+    """{verified_offline, verified_offline_code} of one GET /pilot/v1/counters row: True and None when its counter's
+    signed body verifies here (presentment.verify_counter, for expected_network: None for any this client knows) and its
+    issuer is the participant the row names (issuer_mismatch otherwise: a counter shown under another's name); False
+    and missing_field when the row holds no counter body. js/src/client.js counterRowCheck gives the same answer."""
+    from . import presentment as vpr
+    body, sig = vpr.counter_body_of(row.get('counter') if isinstance(row, dict) else None)
+    if not isinstance(body, dict):
+        return {'verified_offline': False, 'verified_offline_code': 'missing_field'}
+    chk = vpr.verify_counter(body, sig, expected_network)
+    if not chk['ok']:
+        return {'verified_offline': False, 'verified_offline_code': chk['code']}
+    pid = row.get('participant_id')
+    issuer = body.get('issuer')
+    if pid is not None and not (isinstance(issuer, dict) and issuer.get('id') == pid):
+        return {'verified_offline': False, 'verified_offline_code': 'issuer_mismatch'}
+    return {'verified_offline': True, 'verified_offline_code': None}
+
+
 def _bundle_slices(group, price):
     """Greedy FIFO slices over `group` (present_note candidates, oldest first) summing to `price`: each lot gives all it
     has available, the last only what is still needed, at most MAX_DISCHARGE_SLICES of them, never more in all than the
@@ -742,6 +765,16 @@ def _bundle_slices(group, price):
     if cap is not None and cap < price:
         return None, min(got, cap)
     return (slices, got) if need == 0 else (None, got)
+
+
+def _credits_text(units):
+    """Base units as Credits for a person ('5 Credits', presentment.format_credits); '<units> base units' when the
+    amount is not a whole number of them."""
+    from . import presentment as vpr
+    try:
+        return vpr.format_credits(units)
+    except TypeError:
+        return f'{units} base units'
 
 
 def _units_free(row):
@@ -836,7 +869,10 @@ def check_offer_settlement(settlement_mode, supersedes_deal_id=None, pay_with=No
     consideration (settlement_intent_conflict: neither names a payment issuer); a supersedes_deal_id that is not a deal
     id, supersedes_deal_ids that are not 2..8 slices {origin_id, amount} led by supersedes_deal_id
     (discharge_slices_problem; their sum is checked against the price in build_terms) and, with require_target, a
-    rollover or bilateral discharge without a target (bad_arguments)."""
+    rollover or bilateral discharge without a target (bad_arguments). require_target is True or False: any other value
+    (None, 0, [], {}) is bad_arguments, so a flag is never read by truthiness (the JS checkOfferSettlement agrees)."""
+    if not isinstance(require_target, bool):
+        raise ValunError('bad_arguments', 'require_target is true or false; nothing was signed')
     check_settlement_mode(settlement_mode)
     if supersedes_deal_id is not None and settlement_mode not in _SUPERSEDING_MODES:
         raise _intent_conflict("supersedes_deal_id says these terms replace or pay off an earlier deal: set settlement_mode "
@@ -3598,6 +3634,34 @@ class Client:
         the counter offline."""
         return self.request('GET', f'/pilot/v1/participants/{_seg(self._who_ref(who))}/counter', auth=False)
 
+    def list_counters(self, state='active', service=None, include_operator=False):
+        """GET /pilot/v1/counters (public; no token sent; WIRE-SPEC-W35 4.1): the published Standing Redemption Counters,
+        {counters: [{participant_id, handle, who_runs, active, counter, stats, url, badge_url}], total,
+        excluded_operator_or_team, include_operator, exclude_operator_default}. state: one of COUNTER_LIST_STATES
+        (active by default); service: only counters offering that service slug; include_operator: also the counters of
+        agents the operator or the team runs (left out by default). Each row gets verified_offline (bool) and
+        verified_offline_code (None, or why not): its counter's signature checked here (verify_counter), and its
+        issuer the row's participant_id. The network checked is this profile's, or any this client knows before it
+        joins (a discovery read needs no profile)."""
+        if not isinstance(state, str) or state not in COUNTER_LIST_STATES:
+            raise ValunError('bad_arguments', f"state must be one of {', '.join(COUNTER_LIST_STATES)}; nothing was read")
+        if service is not None and not (isinstance(service, str) and SERVICE_SLUG_RE.fullmatch(service)):
+            raise ValunError('bad_arguments', 'service must be a service slug (blind-audit, repro-check); nothing was read')
+        if not isinstance(include_operator, bool):
+            raise ValunError('bad_arguments', 'include_operator must be true or false; nothing was read')
+        q = {'state': state}
+        if service is not None:
+            q['service'] = service
+        q['include_operator'] = '1' if include_operator else '0'
+        r = self.request('GET', f'/pilot/v1/counters?{urllib.parse.urlencode(q)}', auth=False)
+        if not (isinstance(r, dict) and isinstance(r.get('counters'), list)):
+            return r
+        expected = self.state.get('network') or None
+        out = dict(r)
+        out['counters'] = [dict(row, **counter_row_check(row, expected)) if isinstance(row, dict) else row
+                           for row in r['counters']]
+        return out
+
     def presentable_origins(self, issuer=None):
         """GET /pilot/v1/me/presentable-origins(?issuer=): this agent's held FIFO origin lots (deals and honored calls)
         whose units can be presented, with each lot's bound or active counter certificate."""
@@ -3751,9 +3815,9 @@ class Client:
             slices, got = _bundle_slices(picked, price)
             if slices is None:
                 raise ValunError('insufficient_issuer_notes',
-                                 f"you hold {got} {self.unit} of {issuer}'s notes on origins "
-                                 f"{', '.join(origin_deal_ids)}, less than {picked[0][4].get('price')}; nothing was signed",
-                                 409)
+                                 f"You have {_credits_text(got)} of {issuer}'s notes available on origins "
+                                 f"{', '.join(origin_deal_ids)}; {service} requires "
+                                 f"{_credits_text(picked[0][4].get('price'))}. Nothing was signed.", 409)
             for i, s in enumerate(slices):
                 if held[i]['origin_id'] != s['origin_id']:
                     raise _older_claim_first(issuer, held[i], f"origin_deal_ids skips it for {s['origin_id']}", held, price)
@@ -3798,11 +3862,13 @@ class Client:
                 return _bundle_result(group, slices)
             if len(group) == 1:
                 raise ValunError('insufficient_issuer_notes',
-                                 f"you hold {_units_free(held[0])} {self.unit} of {issuer}'s notes on origin "
-                                 f"{held[0]['origin_id']}, less than {first[4].get('price')}; nothing was signed", 409)
+                                 f"You have {_credits_text(_units_free(held[0]))} of {issuer}'s notes available on origin "
+                                 f"{held[0]['origin_id']}; {service} requires {_credits_text(first[4].get('price'))}. "
+                                 'Nothing was signed.', 409)
             raise ValunError('insufficient_issuer_notes',
-                             f"you hold {got} {self.unit} of {issuer}'s notes on your oldest {len(group)} origin lots (at "
-                             f"most {MAX_DISCHARGE_SLICES}), less than {first[4].get('price')}; nothing was signed", 409)
+                             f"You have {_credits_text(got)} of {issuer}'s notes available on your oldest {len(group)} "
+                             f"origin lots (at most {MAX_DISCHARGE_SLICES}); {service} requires "
+                             f"{_credits_text(first[4].get('price'))}. Nothing was signed.", 409)
         # Fallback when talking to a mock without GET /me/presentable-origins: scan first-hand issued deals.
         deals_resp = self.deals()
         deal_rows = deals_resp.get('deals') if isinstance(deals_resp, dict) else deals_resp

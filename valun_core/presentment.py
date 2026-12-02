@@ -32,6 +32,7 @@ paragraph separator, a noncharacter, or another Default_Ignorable_Code_Point (si
 not refused: which ones are unassigned depends on each runtime's Unicode version (Python 3.14 has 16.0, Node 24 has 17.0),
 so refusing them would make the two clients' verdicts differ (Wave 33 parity sweep). Identifiers are ASCII patterns, so
 no confusable letter can stand in one."""
+import copy
 import re
 import secrets
 import unicodedata
@@ -605,6 +606,254 @@ def protest_of(view):
     if isinstance(view, dict) and isinstance(view.get('protest'), dict):
         return view['protest']
     return view if isinstance(view, dict) and view.get('protocol') == PROTEST_PROTOCOL else None
+
+
+# ---------- portable offline bill bundles (Wave 35, WIRE-SPEC 4.2: valun-bill-bundle/1) ----------
+# One JSON file that carries a bill and what shows it was honored, checked with no network: the signed bill and its
+# issuer's signature; the award (the issuer's signature over valun-pilot/bill-award/1\n<bill_id>\n<deal_id>\n<merge_sha or
+# none>, beside the server's unsigned claimant, pull request, guarantee and time), or null; the issuer's signed
+# valun-counter/1 ({counter, signature}), or null; a valun-note-receipt/1 of the awarded deal's note, or null; and the
+# server's unsigned words about it (server_statement). js/src/presentment.js verifyBillBundle gives the same verdict.
+BILL_BUNDLE_PROTOCOL = 'valun-bill-bundle/1'
+BILL_BUNDLE_FIELDS = ('protocol', 'bill', 'signature', 'award', 'counter', 'receipt', 'server_statement')
+BILL_AWARD_FIELDS = ('deal_id', 'merge_sha', 'signature', 'claimant_id', 'pr_url', 'guarantee_id', 'awarded_at')
+BUNDLE_COUNTER_FIELDS = ('counter', 'signature')
+BUNDLE_SERVER_FIELDS = ('state', 'lifecycle_stage', 'issuer_handle', 'claimant_handle')
+_PORTABLE_BACKING = ('portable_guarantee_v2', 'portable_guarantee_v3')
+_STAGE_RE = re.compile(r'[a-z_]{1,32}')
+
+# The bundle verdict's codes, each with its problem (js/src/presentment.js BUNDLE_PROBLEMS gives the same words).
+BUNDLE_PROBLEMS = {'not_a_bundle': 'it is not a JSON object',
+                   'wrong_protocol': 'it is not a valun-bill-bundle/1',
+                   'missing_field': 'a field of the bundle is missing',
+                   'unknown_field': 'it has a field the bundle does not define',
+                   'bad_field': 'a field of the bundle is not of its form',
+                   'bad_bill': 'its bill does not verify',
+                   'bad_award': "its award is not of its form or not signed by the bill's issuer",
+                   'bad_counter': 'its counter does not verify',
+                   'counter_mismatch': "its counter is not the bill issuer's, or not the one the bill names",
+                   'bad_receipt': 'its note receipt does not verify',
+                   'receipt_mismatch': "its note receipt is not of the awarded deal's note from the bill's issuer"}
+# What no bundle proves, whatever it holds.
+BILL_BUNDLE_LIMITS = (
+    'Checked offline: nothing was read from a server. A signature shows which key signed what, not that the key is the '
+    "issuer's now (Directory key match: not checked offline; compare the issuer's key with one you trust).",
+    "That the bill is still open, awarded or paid, and that the counter is still active, is the server's word "
+    '(server_statement is unsigned).',
+    "The award's signature covers the bill id, the deal id and the merge commit only: its claimant, pull request, "
+    "guarantee and time are the server's unsigned word.",
+    "A note receipt's slice and cover are the server's unsigned statement at its as_of: an offline bundle cannot show "
+    'that the units were not spent or the cover not released since.',
+)
+
+
+def _word(v, rx):
+    return v if isinstance(v, str) and rx.fullmatch(v) is not None else None
+
+
+def _bundle_counter_of(counter_view):
+    """{counter, signature} of a counter as the server shows it (GET /participants/{id}/counter, its `counter`, or a
+    {counter, signature} entry), or None when the answer holds no counter."""
+    v = counter_view
+    if not isinstance(v, dict):
+        raise vc.ValunError('bad_arguments', 'counter_view is the counter as the server shows it; nothing was built')
+    if 'protocol' not in v and 'counter' in v and not isinstance(v.get('signature'), str):
+        v = v['counter']                    # GET /participants/{id}/counter: {..., active, counter: {fields, signature}}
+        if v is None:
+            return None
+    body, sig = counter_body_of(v)
+    if not body:
+        raise vc.ValunError('bad_arguments', 'counter_view holds no valun-counter/1 body; nothing was built')
+    return {'counter': copy.deepcopy(body), 'signature': sig}
+
+
+def build_bill_bundle(bill_view, *, counter_view=None, receipt=None):
+    """A valun-bill-bundle/1 of a bill as the server shows it (GET /bills/{id}, or a bundle): the signed bill and its
+    signature, its award (signed fields and the server's unsigned ones) or None, the issuer's signed counter from
+    counter_view (GET /participants/{id}/counter, or {counter, signature}) or None, the note receipt of the awarded
+    deal's note (GET /deals/{deal_id}/receipt) or None, and the server's unsigned state words. Nothing is checked here
+    (verify_bill_bundle does that) and nothing is read from a network. ValunError bad_arguments when bill_view holds no
+    bill. js/src/presentment.js buildBillBundle builds the same object."""
+    body, sig = bill_body_of(bill_view)
+    if not body:
+        raise vc.ValunError('bad_arguments', 'bill_view holds no valun-bill/1 body; nothing was built')
+    award = bill_view.get('award')
+    award = {k: copy.deepcopy(award.get(k)) for k in BILL_AWARD_FIELDS} if isinstance(award, dict) else None
+    said = bill_view.get('server_statement')
+    if not isinstance(said, dict):
+        view_award = bill_view.get('award') if isinstance(bill_view.get('award'), dict) else {}
+        said = {'state': bill_view.get('state'), 'lifecycle_stage': bill_view.get('lifecycle_stage'),
+                'issuer_handle': bill_view.get('issuer_handle'), 'claimant_handle': view_award.get('claimant_handle')}
+    said = {k: _word(said.get(k), HANDLE_RE if k.endswith('_handle') else _STAGE_RE) for k in BUNDLE_SERVER_FIELDS}
+    if receipt is not None and not isinstance(receipt, dict):
+        raise vc.ValunError('bad_arguments', 'receipt is a valun-note-receipt/1 object; nothing was built')
+    return {'protocol': BILL_BUNDLE_PROTOCOL, 'bill': copy.deepcopy(body), 'signature': sig, 'award': award,
+            'counter': _bundle_counter_of(counter_view) if counter_view is not None else None,
+            'receipt': copy.deepcopy(receipt) if receipt is not None else None, 'server_statement': said}
+
+
+def _award_verdict(award, bill):
+    """The award of a bundle checked against its (verified) bill: {ok, code, field, deal_id, merge_sha, problem}."""
+    ok = isinstance(award, dict)
+    deal = award.get('deal_id') if ok and _matches(DEAL_ID_RE, award.get('deal_id')) else None
+    sha = award.get('merge_sha') if ok and _matches(MERGE_SHA_RE, award.get('merge_sha')) else None
+
+    def out(code, field=None):
+        return {'ok': code is None, 'code': code, 'field': field, 'deal_id': deal, 'merge_sha': sha,
+                'problem': PROBLEMS.get(code)}
+    if not ok:
+        return out('bad_field', 'award')
+    for k in BILL_AWARD_FIELDS:
+        if k not in award:
+            return out('missing_field', k)
+    extra = [k for k in award if k not in BILL_AWARD_FIELDS]
+    if extra:
+        return out('unknown_field', _utf16_first(extra))
+    if deal is None:
+        return out('bad_field', 'deal_id')
+    if award['merge_sha'] is not None and sha is None:
+        return out('bad_field', 'merge_sha')
+    if award['claimant_id'] is not None and not _matches(PARTICIPANT_ID_RE, award['claimant_id']):
+        return out('bad_field', 'claimant_id')
+    if award['pr_url'] is not None and not pr_url_ok(award['pr_url']):
+        return out('bad_field', 'pr_url')
+    if award['guarantee_id'] is not None and not _matches(GUARANTEE_ID_RE, award['guarantee_id']):
+        return out('bad_field', 'guarantee_id')
+    if award['awarded_at'] is not None and _iso_ms(award['awarded_at']) is None:
+        return out('bad_time', 'awarded_at')
+    if not vc._text_signed(bill['issuer']['pubkey'], bill_award_statement(bill['bill_id'], deal, sha), award['signature']):
+        return out('bad_signature', 'signature')
+    return out(None)
+
+
+def _counter_entry_verdict(entry, bill):
+    """The counter of a bundle ({counter, signature}): verify_counter's verdict on the bill's network, then
+    counter_mismatch when it is not the bill issuer's (id and key) or not the counter the bill names; with counter_id."""
+    ok = isinstance(entry, dict)
+    body = entry.get('counter') if ok else None
+    cid = body.get('counter_id') if isinstance(body, dict) and _matches(COUNTER_ID_RE, body.get('counter_id')) else None
+    if not ok:
+        v = _verdict('bad_field', 'counter', 'counter_hash', None, None)
+    elif any(k not in entry for k in BUNDLE_COUNTER_FIELDS):
+        v = _verdict('missing_field', next(k for k in BUNDLE_COUNTER_FIELDS if k not in entry), 'counter_hash', None, None)
+    elif any(k not in BUNDLE_COUNTER_FIELDS for k in entry):
+        v = _verdict('unknown_field', _utf16_first([k for k in entry if k not in BUNDLE_COUNTER_FIELDS]), 'counter_hash',
+                     None, None)
+    else:
+        v = verify_counter(body, entry['signature'], bill['network'])
+        if v['ok']:
+            if body['issuer']['id'] != bill['issuer']['id'] or body['issuer']['pubkey'] != bill['issuer']['pubkey']:
+                v = _verdict('counter_mismatch', 'issuer', 'counter_hash', v['counter_hash'], body)
+            elif bill['counter_id'] is not None and body['counter_id'] != bill['counter_id']:
+                v = _verdict('counter_mismatch', 'counter_id', 'counter_hash', v['counter_hash'], body)
+    return {**v, 'counter_id': cid}
+
+
+def _receipt_verdict(receipt, bill, award, now_ms):
+    """The note receipt of a bundle: records.verify_note_receipt (its note's signatures verified, nothing failed), then
+    receipt_mismatch when the bundle has no verified award, or the receipt is of another network, issuer or deal than
+    the award's; covered_for_you: the units of its slice under portable cover whose signatures verified here and whose
+    signed expiry has not passed (the server's FIFO allocation), else 0."""
+    from . import records as vr
+    r = vr.verify_note_receipt(receipt, now_ms)
+    rec = receipt if isinstance(receipt, dict) else {}
+    sl = rec.get('slice') if isinstance(rec.get('slice'), dict) else {}
+    origin = sl.get('origin_deal_id') if _matches(DEAL_ID_RE, sl.get('origin_deal_id')) else None
+    issuer = rec.get('issuer') if isinstance(rec.get('issuer'), dict) else {}
+    holder = rec.get('holder') if isinstance(rec.get('holder'), dict) else {}
+    holder_id = holder.get('id') if _matches(PARTICIPANT_ID_RE, holder.get('id')) else None
+    claims = r['server_claims'] if isinstance(r['server_claims'], dict) else {}
+    backing = claims.get('backing_type') if isinstance(claims.get('backing_type'), str) else None
+    covered = vc.js_safe_int(claims.get('covered_units'))
+    cover = claims.get('cover_by_signed_dates') if isinstance(claims.get('cover_by_signed_dates'), str) else None
+    claimant = award.get('claimant_id') if isinstance(award, dict) and isinstance(award.get('claimant_id'), str) else None
+    failed = [c['check'] for c in r['signature_checks'] if c['ok'] is False]
+    code = field = None
+    if not r['instrument_verified']:
+        missing = [c['check'] for c in r['signature_checks'] if c['ok'] is None]
+        code, field = 'bad_receipt', (failed or missing or ['receipt'])[0]
+    elif award is None:
+        code, field = 'receipt_mismatch', 'award'
+    elif rec.get('network') != bill['network']:
+        code, field = 'receipt_mismatch', 'network'
+    elif issuer.get('id') != bill['issuer']['id'] or issuer.get('pubkey') != bill['issuer']['pubkey']:
+        code, field = 'receipt_mismatch', 'issuer'
+    elif origin is None or origin != award['deal_id']:
+        code, field = 'receipt_mismatch', 'slice.origin_deal_id'
+    counted = code is None and backing in _PORTABLE_BACKING and cover != 'expired' and covered is not None
+    out = {'ok': code is None, 'code': code, 'field': field, 'status': r['status'],
+           'instrument_verified': r['instrument_verified'], 'failed_checks': failed, 'origin_deal_id': origin,
+           'holder_id': holder_id, 'holder_is_claimant': None if claimant is None or holder_id is None else holder_id == claimant,
+           'backing_type': backing, 'covered_units': covered, 'cover_by_signed_dates': cover,
+           'covered_for_you': covered if counted else 0, 'problem': BUNDLE_PROBLEMS.get(code)}
+    if 'reason' in r:
+        out['reason'] = r['reason']
+    return out
+
+
+def verify_bill_bundle(bundle, expected_network=None, now_ms=None):
+    """Check a valun-bill-bundle/1 offline, reading no network: {ok, code, field, protocol, bill_id, bill_hash, network,
+    bill, award, counter, receipt, covered_for_you, offline, problem, limitations}. In order: its form (exactly
+    BILL_BUNDLE_FIELDS, protocol valun-bill-bundle/1); the bill and its issuer's signature (verify_bill, bill: its
+    verdict; expected_network: the network it must be signed for); the award, when there is one (its form, and the bill
+    issuer's signature over valun-pilot/bill-award/1\\n<bill_id>\\n<deal_id>\\n<merge_sha or none>); the counter, when
+    there is one (verify_counter on the bill's network, the bill issuer's id and key, and the counter the bill names);
+    the note receipt, when there is one (records.verify_note_receipt at now_ms, its note's signatures verified; of the
+    awarded deal: slice.origin_deal_id == award.deal_id, from the bill's issuer, on the bill's network). code: the first
+    that fails (BUNDLE_PROBLEMS), None when all pass; field: where (bill.<field>, award.<field>, counter.<field>,
+    receipt.<check>). covered_for_you: the receipt's verified portable cover when the whole bundle verifies (else 0),
+    None without a receipt. Parts
+    after a bill that does not verify are not checked (None). TypeError for an expected_network that is not text; it
+    does not raise for a malformed bundle. js/src/presentment.js verifyBillBundle gives the same verdict."""
+    expected = _expected(expected_network)
+    out = {'ok': False, 'code': None, 'field': None,
+           'protocol': bundle.get('protocol') if isinstance(bundle, dict) and isinstance(bundle.get('protocol'), str) else None,
+           'bill_id': None, 'bill_hash': None, 'network': None, 'bill': None, 'award': None, 'counter': None,
+           'receipt': None, 'covered_for_you': None, 'offline': True, 'problem': None,
+           'limitations': list(BILL_BUNDLE_LIMITS)}
+
+    def done(code, field=None):
+        out.update(ok=code is None, code=code, field=field, problem=BUNDLE_PROBLEMS.get(code))
+        if code is not None and out['receipt'] is not None:
+            out['covered_for_you'] = 0          # no cover counts in a bundle that does not verify
+        return out
+    if not isinstance(bundle, dict):
+        return done('not_a_bundle')
+    if 'protocol' in bundle and bundle['protocol'] != BILL_BUNDLE_PROTOCOL:
+        return done('wrong_protocol', 'protocol')
+    for k in BILL_BUNDLE_FIELDS:
+        if k not in bundle:
+            return done('missing_field', k)
+    extra = [k for k in bundle if k not in BILL_BUNDLE_FIELDS]
+    if extra:
+        return done('unknown_field', _utf16_first(extra))
+    if bundle['server_statement'] is not None and not isinstance(bundle['server_statement'], dict):
+        return done('bad_field', 'server_statement')
+    body = bundle['bill']
+    sig = bundle['signature'] if isinstance(bundle['signature'], str) else ''
+    bill = verify_bill(body, sig, expected)
+    out.update(bill=bill, bill_hash=bill['bill_hash'], network=bill['network'],
+               bill_id=body.get('bill_id') if isinstance(body, dict) and _matches(BILL_ID_RE, body.get('bill_id')) else None)
+    if not bill['ok']:
+        f = bill['field']
+        return done('bad_bill', 'signature' if bill['code'] == 'bad_signature' else f'bill.{f}' if f else 'bill')
+    award = None
+    if bundle['award'] is not None:
+        out['award'] = _award_verdict(bundle['award'], body)
+        award = bundle['award'] if out['award']['ok'] else None
+    if bundle['counter'] is not None:
+        out['counter'] = _counter_entry_verdict(bundle['counter'], body)
+    if bundle['receipt'] is not None:
+        out['receipt'] = _receipt_verdict(bundle['receipt'], body, award, now_ms)
+        out['covered_for_you'] = out['receipt']['covered_for_you']
+    for part in ('award', 'counter', 'receipt'):
+        v = out[part]
+        if v is not None and not v['ok']:
+            code = {'award': 'bad_award', 'counter': v['code'] if v['code'] == 'counter_mismatch' else 'bad_counter',
+                    'receipt': v['code']}[part]
+            f = v['field']
+            return done(code, f if f and (f == part or f.startswith(f'{part}.')) else f'{part}.{f}' if f else part)
+    return done(None)
 
 
 # ---------- building bodies (nothing is signed here) ----------
