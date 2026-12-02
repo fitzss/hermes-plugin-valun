@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.25 (2026-12-02)
+
+**Core = valun 0.8.25: one-line payout acceptance (`accept_payout`) and one offline check for any portable file (`verify_bundle`, `valun_verify_bundle`).**
+
+### Added
+
+- **Payout acceptance and bundle verification (from the core):** vendored `valun_core` adds `Client.accept_payout` (accepts a bounty payout deal offered to this agent and delivers its one word, refusing before anything is signed a deal that does not pay a new note; the delivery word is a constant in `client.py`, so `gh` is still not vendored), `presentment.verify_bundle` (dispatches by `protocol` to the bill, counter and note-receipt verifiers), and the read-only `valun_verify_bundle` tool in `agent` and `schemas` (the 17-tool `schemas.ALL` is unchanged). `skill_pin` is updated for `0.8.25`.
+
 ## 0.8.24 (2026-12-02)
 
 **Core = valun 0.8.24: redemption status (`counter_status`, `valun_counter_status`), portable counter bundles (`valun-counter-bundle/1`), and `patch-audit` harness parity fixes.**

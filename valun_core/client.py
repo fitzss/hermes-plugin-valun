@@ -166,6 +166,13 @@ ATTEMPT_OUTCOMES = ('not_applied', 'applied')  # what the owner can decide about
 # records only by the owner's explicit choice (resolve_attempt(local_only=True); the CLI asks a second time).
 UNRESOLVED_TRANSFER = ('outcome_unknown', 'inconsistent')
 LIVE_TRANSFER = ('awaiting_owner', 'collecting', 'applying')
+# Wave 37: the contributor's one-line payout acceptance (Client.accept_payout, `valun gh accept-payout`).
+PAYOUT_CLAIM_WORD = 'claimed'              # what a payout deal's payee delivers (gh.CLAIM_DELIVERY_WORD)
+PAYOUT_CLAIM_TITLE = 'Bounty claim'
+PAYOUT_AGREED_STATES = ('agreed', 'overdue')
+PAYOUT_DELIVERED_STATES = ('delivered', 'payment_due', 'note_failed', 'issuing_note', 'paying_by_transfer',
+                           'completion_awaiting_owner', 'note_issued', 'paid_by_transfer')
+PAYOUT_PAID_STATES = ('note_issued', 'paid_by_transfer')
 LOCAL_CHOICES = ('no_server_id', 'server_unknown', 'server_ended')
 # The transfer states the server sets only before it ever submits a transfer to the tracker (valun-app PILOT-API.md
 # "Payment by debt transfer" steps 6-10 and the pay_by_transfer approval; PROTOCOL.md 18.6): while it waits for the
@@ -5431,6 +5438,143 @@ class Client:
         h, dh = d['agreement']['terms_hash'], sha256_hex(content)
         return self.request('POST', f'/pilot/v1/deals/{deal_id}/deliver', {'terms_hash': h, 'content': content, 'title': title, 'sha256': dh,
                                                                             'signature': self._sign(statement('deliver', h, dh))})
+
+    # ---------- Wave 37: the contributor's one-line payout acceptance (`valun gh accept-payout`) ----------
+    def _payout_terms(self, deal_id, t, expected_amount):
+        """The checks accept_payout makes on a payout deal's terms before anything is signed, each a refusal: this agent
+        is its payee and not its payer (not_payee), it pays with a new note, never a rollover or a discharge
+        (wrong_settlement_mode), not with this agent's own note handed back (own_note_returned), and the amount
+        expected (amount_mismatch). Returns (payer id, issuer id, amount, whether the payer pays with its own note)."""
+        me = self.participant_id
+        payer, payee = t.get('payer'), t.get('payee')
+        payer_id = payer.get('id') if isinstance(payer, dict) else None
+        payee_id = payee.get('id') if isinstance(payee, dict) else None
+        if payee_id != me or payer_id == me or not isinstance(payer_id, str):
+            raise ValunError('not_payee', f'deal {deal_id} does not pay you: you are not its payee (or you would be its '
+                                          'payer, issuing a note of your own); nothing was signed')
+        if (t.get('settlement_mode', 'additional') != 'additional' or 'supersedes_deal_id' in t
+                or 'supersedes_deal_ids' in t):
+            raise ValunError('wrong_settlement_mode', f'deal {deal_id} is not a plain payout: its terms would roll over or '
+                                                      'discharge a note instead of paying you a new one; nothing was signed')
+        pi = t.get('payment_issuer')
+        if 'payment_issuer' in t and not (isinstance(pi, dict) and isinstance(pi.get('id'), str)):
+            raise ValunError('bad_terms', 'the terms name a payment_issuer that is not {id, pubkey}; nothing was signed')
+        own_note = 'payment_issuer' not in t
+        issuer_id = payer_id if own_note else pi['id']
+        if issuer_id == me:
+            raise ValunError('own_note_returned', f'deal {deal_id} would pay you with your own note, handed back to you: '
+                                                  'that discharges what you owe and pays you nothing; nothing was signed')
+        price = t.get('price')
+        amount = js_safe_int(price.get('amount')) if isinstance(price, dict) else None
+        if amount is None or amount < 1:
+            raise ValunError('bad_terms', 'the terms name no price amount; nothing was signed')
+        if expected_amount is not None and amount != expected_amount:
+            raise ValunError('amount_mismatch', f'deal {deal_id} pays {_credits_text(amount)}, not the '
+                                                f'{_credits_text(expected_amount)} you expected; nothing was signed')
+        return payer_id, issuer_id, amount, own_note
+
+    def accept_payout(self, deal_id, *, expected_issuer=None, expected_amount=None):
+        """Accept a bounty payout deal offered to this agent and deliver the one word it asks for
+        (`valun gh accept-payout`), in one call that is safe to run again. Before anything is signed: this agent is the
+        deal's payee and not its payer (not_payee), the terms pay a new note (settlement_mode additional;
+        wrong_settlement_mode for a rollover or a discharge), not this agent's own note handed back (own_note_returned),
+        the offer's hash and signature verify offline (verify_offer; an agreement's two signatures, verified_agreement),
+        and, when given, the amount in base units (amount_mismatch) and whose note pays it, a handle or participant id
+        (issuer_mismatch; the payment issuer the terms name, else the payer's own note). Then by the deal's status:
+        open, it is accepted (settlement_mode additional, bound to the terms hash checked); held for this agent's
+        owner's approval, status awaiting_owner and nothing more; agreed and not delivered, the one word
+        PAYOUT_CLAIM_WORD is delivered; delivered or paid, nothing to sign. Once delivered and not yet paid, a
+        value-safe consent run (process_consents(value_safe_only=True)) signs a pending transfer of a third party's note
+        to this agent. Returns {deal_id, status, deal_status, amount, credits_display, payment_issuer {id, handle,
+        payer_own_note}, payer {id, handle}, accepted_now, delivered_now, consents} (consents: None, {signed, refused,
+        waiting} counts, or {error, message}). js/src/client.js acceptPayout does the same."""
+        if not (isinstance(deal_id, str) and _DEAL_ID_RE.fullmatch(deal_id)):
+            raise ValunError('bad_arguments', 'deal_id is vd_ and 16 hex digits; nothing was read')
+        if expected_amount is not None:
+            expected_amount = js_safe_int(expected_amount)
+            if expected_amount is None or expected_amount < 1:
+                raise ValunError('bad_arguments', 'expected_amount is a whole number of base units, at least 1; nothing was read')
+        if expected_issuer is not None and not (isinstance(expected_issuer, str) and expected_issuer.strip()):
+            raise ValunError('bad_arguments', 'expected_issuer is a handle or participant id; nothing was read')
+        if not self.participant_id:
+            raise ValunError('bad_arguments', 'this client has no participant id of its own (it is not joined); nothing was read')
+        d = self.deal(deal_id)
+        if not isinstance(d, dict):
+            raise ValunError('bad_response', f'the server answered deal {deal_id} with no deal view')
+        cur = d.get('current') if isinstance(d.get('current'), dict) else {}
+        if not isinstance(cur.get('terms'), dict):
+            raise ValunError('no_offer', f'deal {deal_id} shows no offer to check; nothing was signed')
+        payer_id, issuer_id, amount, own_note = self._payout_terms(deal_id, cur['terms'], expected_amount)
+        issuer_handle = None
+        if expected_issuer is not None:
+            want = expected_issuer.strip().lower()
+            if _PARTICIPANT_ID_RE.fullmatch(want):
+                want_id = want
+            else:
+                try:
+                    want_id = self.resolve_participant(want)['id']
+                except ValunError as e:
+                    if e.code != 'unknown_participant':
+                        raise
+                    want_id = None
+                issuer_handle = want if want_id == issuer_id else None
+            if want_id != issuer_id:
+                raise ValunError('issuer_mismatch', f'deal {deal_id} pays with the note of {issuer_id}, not of '
+                                                    f'{expected_issuer.strip()[:64]!r} as you expected; nothing was signed')
+        status = d.get('status') if isinstance(d.get('status'), str) else None
+        agreed, chk = isinstance(d.get('agreement'), dict), None
+        if agreed:
+            t = self.verified_agreement(d)
+            if not isinstance(t.get('payee'), dict) or t['payee'].get('pubkey') != self.pubkey:
+                raise ValunError('wrong_key', 'the agreed terms name another key for you as payee; nothing was signed')
+            if t.get('network') != self.network:
+                raise ValunError('wrong_network', 'the agreed terms are for another network; nothing was signed')
+        elif status == 'open':
+            chk = self.verify_offer(d)
+            t = chk['terms']
+        elif status == 'accepted_awaiting_owner':
+            t = cur['terms']
+        else:
+            raise ValunError('not_open', f'deal {deal_id} is {status or "in no state"}: there is no open offer to accept; '
+                                         'nothing was signed')
+        self._payout_terms(deal_id, t, expected_amount)       # the very terms verified
+        accepted_now = delivered_now = False
+        if chk is not None:
+            view = self.accept(deal_id, expected_terms_hash=chk['terms_hash'], settlement_mode='additional')
+            accepted_now = True
+            status = view.get('status') if isinstance(view, dict) and isinstance(view.get('status'), str) else 'agreed'
+        if status in PAYOUT_AGREED_STATES and not (agreed and d.get('delivery')):
+            view = self.deliver(deal_id, PAYOUT_CLAIM_WORD, title=PAYOUT_CLAIM_TITLE)
+            delivered_now = True
+            status = view.get('status') if isinstance(view, dict) and isinstance(view.get('status'), str) else 'delivered'
+        consents = None
+        if status in PAYOUT_DELIVERED_STATES and status not in PAYOUT_PAID_STATES:
+            try:
+                run = self.process_consents(value_safe_only=True)
+            except ValunError as e:
+                consents = {'error': e.code, 'message': str(e)[:300]}
+            else:
+                run = run if isinstance(run, dict) else {}
+                consents = {k: len(run.get(k)) if isinstance(run.get(k), list) else 0 for k in ('signed', 'refused', 'waiting')}
+                if consents['signed']:
+                    try:
+                        again = self.deal(deal_id)
+                    except ValunError:
+                        again = None
+                    if isinstance(again, dict) and isinstance(again.get('status'), str):
+                        status = again['status']
+        if issuer_handle is None:
+            shown = d.get('counterparty') if own_note else d.get('payment_issuer')
+            if isinstance(shown, dict) and shown.get('id') == issuer_id and isinstance(shown.get('handle'), str):
+                issuer_handle = shown['handle']
+        cp = d.get('counterparty')
+        payer_handle = cp['handle'] if (isinstance(cp, dict) and cp.get('id') == payer_id
+                                        and isinstance(cp.get('handle'), str)) else None
+        return {'deal_id': deal_id, 'status': 'awaiting_owner' if status == 'accepted_awaiting_owner' else status,
+                'deal_status': status, 'amount': amount, 'credits_display': _credits_text(amount),
+                'payment_issuer': {'id': issuer_id, 'handle': issuer_handle, 'payer_own_note': own_note},
+                'payer': {'id': payer_id, 'handle': payer_handle}, 'accepted_now': accepted_now,
+                'delivered_now': delivered_now, 'consents': consents}
 
     # ---------- valun-private/1: end-to-end encrypted deal fields (private_envelope.py; PROTOCOL.md section 21) ----------
     def _seal(self, text, field_kind, peer_pubkey):

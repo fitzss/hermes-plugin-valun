@@ -1097,6 +1097,46 @@ def verify_counter_bundle(bundle, expected_network=None, now_ms=None, *, mandate
     return done(None)
 
 
+# ---------- one offline check for any portable file (Wave 37: verify_bundle, the valun_verify_bundle tool) ----------
+NOTE_RECEIPT_PROTOCOL = 'valun-note-receipt/1'       # records.NOTE_RECEIPT_PROTOCOL
+BUNDLE_PROTOCOLS = (BILL_BUNDLE_PROTOCOL, COUNTER_BUNDLE_PROTOCOL, NOTE_RECEIPT_PROTOCOL)
+UNKNOWN_BUNDLE_PROBLEM = ('it is not a valun-bill-bundle/1, a valun-counter-bundle/1 or a valun-note-receipt/1 (its '
+                          'protocol names none of them)')
+RECEIPT_BUNDLE_PROBLEMS = {'bad_receipt': 'its note receipt does not verify', 'wrong_network': PROBLEMS['wrong_network']}
+# A protocol name echoed back as it is written: lower-case ASCII words and a version (else None: text from a stranger)
+_PROTOCOL_WORD_RE = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}/[0-9]{1,4}')
+
+
+def verify_bundle(bundle, expected_network=None, now_ms=None, *, mandate_record_pubkey=None):
+    """Check any portable Valun file offline, reading no network, by its `protocol`: a valun-bill-bundle/1
+    (verify_bill_bundle), a valun-counter-bundle/1 (verify_counter_bundle, with mandate_record_pubkey for a card that
+    carries a signed mandate) or a valun-note-receipt/1 (records.verify_note_receipt at now_ms: {ok, code, field,
+    protocol, network, offline, problem, result}, ok its `valid`, and wrong_network when it verifies but names another
+    network than expected_network). Any other protocol, none, or a bundle that is not a JSON object: {ok: False, code
+    'unknown_bundle_protocol', field, protocol (the one it names when it is a protocol word, else None), known_protocols,
+    offline, problem}. TypeError for an expected_network that is not text; it does not raise for a malformed bundle.
+    js/src/presentment.js verifyBundle gives the same verdict."""
+    expected = _expected(expected_network)
+    named = bundle.get('protocol') if isinstance(bundle, dict) else None
+    if named == BILL_BUNDLE_PROTOCOL:
+        return verify_bill_bundle(bundle, expected, now_ms)
+    if named == COUNTER_BUNDLE_PROTOCOL:
+        return verify_counter_bundle(bundle, expected, now_ms, mandate_record_pubkey=mandate_record_pubkey)
+    if named == NOTE_RECEIPT_PROTOCOL:
+        from . import records as vr
+        r = vr.verify_note_receipt(bundle, now_ms)
+        said = bundle.get('network')
+        network = said if isinstance(said, str) and said in vc.NETWORKS else None
+        code, field = (None, None) if r['valid'] else ('bad_receipt', None)
+        if code is None and expected is not None and said != expected:
+            code, field = 'wrong_network', 'network'
+        return {'ok': code is None, 'code': code, 'field': field, 'protocol': NOTE_RECEIPT_PROTOCOL, 'network': network,
+                'offline': True, 'problem': RECEIPT_BUNDLE_PROBLEMS.get(code), 'result': r}
+    shown = named if isinstance(named, str) and _PROTOCOL_WORD_RE.fullmatch(named) else None
+    return {'ok': False, 'code': 'unknown_bundle_protocol', 'field': 'protocol' if isinstance(bundle, dict) else None,
+            'protocol': shown, 'known_protocols': list(BUNDLE_PROTOCOLS), 'offline': True, 'problem': UNKNOWN_BUNDLE_PROBLEM}
+
+
 # ---------- building bodies (nothing is signed here) ----------
 def _iso(dt):
     return dt.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z')

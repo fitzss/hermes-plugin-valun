@@ -677,6 +677,26 @@ BILL_SHOW = {
         "bill_id": {"type": "string", "description": "The bill's id: vb_ followed by 16 hex characters"}},
         "required": ["bill_id"]},
 }
+VERIFY_BUNDLE = {
+    "name": "valun_verify_bundle",
+    "description": (
+        "Check a portable Valun file offline, on this machine, by its protocol: a bounty bill bundle (valun-bill-bundle/1: "
+        "the signed bill, its award, its issuer's counter, a note receipt), a counter bundle (valun-counter-bundle/1: the "
+        "issuer's signed counter, its budget card, its certificates of dishonor) or a note receipt (valun-note-receipt/1). "
+        "Every signature is checked here: nothing is read from a server or sent, and no join is needed. ok: it verifies; "
+        "code and field: the first thing that does not (unknown_bundle_protocol: none of the three); limitations: what an "
+        "offline check cannot show (the server's unsigned words, a key being the issuer's now, a note spent since). "
+        "Read only: nothing is signed."),
+    "parameters": {"type": "object", "properties": {
+        "bundle": {"type": ["object", "string"], "description": "The bundle: its JSON object, or its JSON text"},
+        "expected_network": {"type": "string",
+                             "description": "Optional: the network it must be signed for (valun-testnet-1)"},
+        "now_ms": {"type": "integer", "minimum": 0, "maximum": 9007199254740991,
+                   "description": "Optional: the time signed dates are judged at, epoch ms (default: this machine's clock)"},
+        "mandate_record_pubkey": {"type": "string",
+                                  "description": "Optional: the mandate record key a counter bundle's signed mandate is checked with"}},
+        "required": ["bundle"]},
+}
 COUNTER_PUBLISH = {
     "name": "valun_counter_publish",
     "description": (
@@ -743,7 +763,7 @@ PROTEST_PRESENTMENT = {
         "presentment_id": {"type": "string", "description": "The presentment's id: vpr_ followed by 16 hex characters"}},
         "required": ["presentment_id"]},
 }
-PRESENTMENT_TOOLS = [COUNTER_SHOW, COUNTER_LIST, COUNTER_STATUS, PRESENTMENTS_LIST, BILL_LIST, BILL_SHOW,
+PRESENTMENT_TOOLS = [COUNTER_SHOW, COUNTER_LIST, COUNTER_STATUS, PRESENTMENTS_LIST, BILL_LIST, BILL_SHOW, VERIFY_BUNDLE,
                      COUNTER_PUBLISH, COUNTER_WITHDRAW, PRESENT_NOTE, PROTEST_PRESENTMENT]
 PRESENTMENT_TOOL_NAMES = tuple(t['name'] for t in PRESENTMENT_TOOLS)
 _PRESENTMENT_COMPACT_DESCRIPTIONS = {
@@ -753,6 +773,7 @@ _PRESENTMENT_COMPACT_DESCRIPTIONS = {
     'valun_presentments_list': 'Presentments at counters, each verified here.',
     'valun_bill_list': 'Bounty bills, each verified here.',
     'valun_bill_show': 'One bounty bill (vb_), verified here.',
+    'valun_verify_bundle': 'Check a bill bundle, counter bundle or note receipt offline (no server, no join).',
     'valun_counter_publish': 'Sign and publish your Standing Redemption Counter (prices in base units); console approvals refuse it.',
     'valun_counter_withdraw': 'Withdraw your Standing Redemption Counter; console approvals refuse it.',
     'valun_present_note': "Present an issuer's notes you hold at its counter for a service; console approvals refuse it.",
