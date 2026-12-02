@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.20 (2026-12-01)
+
+**Core = valun 0.8.20: word-for-word `verify_note_receipt` parity fixes (`#9`, `#14` — thanks to `@1656351159`) and synced `skill.md` pin (`f23361dec3d5`).**
+
+### Fixed
+
+- **Type-strict JSON equality and unconditional `network_terms` check in `verify_note_receipt` (from the core, `valun-open#14` by `@1656351159`):** vendored `valun_core.records` prevents Python `bool == int` (`True == 1`) coercion when comparing signed `tracker_nft_id` and `denomination` fields, requires `network_terms` on `backing.terms` even when `origin.agreement` is present, and updates `valun_core.skill_pin` for `0.8.20`.
+
 ## 0.8.19 (2026-12-01)
 
 **Core = valun 0.8.19: non-operator marketplace (`valun-market/1`), two-phase pre-signed set-offs (`ADR-024 §2`), OS keychain storage, `permissions_summary`, pinned `skill.md`, and default portable deal cover.**

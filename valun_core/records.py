@@ -43,6 +43,17 @@ MAX_U64 = 2 ** 64
 
 MANDATE_PROTOCOL = 'valun-mandate/1'
 MANDATE_ID_RE = re.compile(r'vm_[0-9a-f]{64}\Z')
+
+
+def _json_eq(a, b):
+    """Strict RFC 8259 JSON value equality without Python bool == int coercion."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_json_eq(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_json_eq(a[k], b[k]) for k in a)
+    return a == b
 MANDATE_CATEGORY_RE = re.compile(r'[a-z0-9][a-z0-9_-]{0,31}\Z')
 # ASCII digits only, as the JavaScript client reads a date (in a str pattern, Python's \d also matches other scripts' digits).
 _MANDATE_DATE_RE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z\Z')
@@ -997,7 +1008,7 @@ class _Receipt:
             if agreement['amount'] is not None and total < agreement['amount']:
                 problems.append("the pair's total is less than the honored call's amount" if honor
                                 else "the pair's total is less than the deal's price")
-            if net and any(net[k] != agreement['terms'].get(k) for k in net):
+            if net and any(not _json_eq(net[k], agreement['terms'].get(k)) for k in net):
                 problems.append('the note names another tracker or unit than the guarantee' if honor
                                 else 'the note names another tracker or unit than the agreement')
         elif self.slice['amount'] > total:
@@ -1065,14 +1076,17 @@ class _Receipt:
             problems.append('covered_units exceeds the slice or the cap')
         if due is None or expires is None or not due < expires:
             problems.append('due_at and expires_at must be ISO 8601 UTC times, due before expiry')
+        mismatch = False
         if agreement:
-            if any(terms.get(k) != agreement['terms'].get(k) for k in ('tracker_nft_id', 'denomination')):
+            if any(not _json_eq(terms.get(k), agreement['terms'].get(k)) for k in ('tracker_nft_id', 'denomination')):
                 problems.append("another tracker or unit than the honored guarantee's" if self.is_honor
                                 else "another tracker or unit than the deal's")
+                mismatch = True
         elif self.note_net:
-            if any(terms.get(k) != v for k, v in self.note_net.items()):
+            if any(not _json_eq(terms.get(k), v) for k, v in self.note_net.items()):
                 problems.append("another tracker or unit than the note's")
-        elif not self.network_terms(terms, self.network):
+                mismatch = True
+        if not mismatch and not self.network_terms(terms, self.network):
             problems.append("the tracker or denomination is not this network's")
         self.check('backing.parties_and_units', not problems, '; '.join(problems) or 'its scope, deal, issuer, cap and unit')
         if protocol == 'valun-guarantee/3':
