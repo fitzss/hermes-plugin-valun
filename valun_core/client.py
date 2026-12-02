@@ -8,15 +8,18 @@ stored in a private state file and are never returned by any method.
 import calendar
 import contextlib
 import copy
+import errno
 import hashlib
 import http.client
 import ipaddress
+import itertools
 import json
 import math
 import os
 import random
 import re
 import secrets
+import select
 import socket
 import ssl
 import stat
@@ -812,13 +815,15 @@ _GH_OPENER = None
 
 def _github_get(base, path, token, timeout=30):
     """GET {base}{path} from the GitHub REST API: its JSON answer. No redirect is followed (a moved repository is
-    ValunError redirected: the token goes nowhere else), at most _GH_ANSWER_MAX bytes are read. ValunError
+    ValunError redirected: the token goes nowhere else), at most _GH_ANSWER_MAX bytes are read. Connected as every
+    Valun request is (_ServerHTTPHandler, _ServerHTTPSHandler: dual-stack Happy Eyeballs, tls_context()). ValunError
     unauthorized, forbidden, not_found, unprocessable, rate_limited, http_error, redirected, unreachable, too_large or
     bad_response, with the HTTP status; never the token."""
     global _GH_OPENER
     from . import __version__
     if _GH_OPENER is None:
-        _GH_OPENER = urllib.request.build_opener(_RefuseRedirects())
+        _GH_OPENER = urllib.request.build_opener(_ServerHTTPHandler(), _ServerHTTPSHandler(context=tls_context()),
+                                                 _RefuseRedirects())
     url = base + path
     req = urllib.request.Request(url, method='GET', headers={
         'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
@@ -1004,6 +1009,54 @@ def _presentment_row(view, network, now_ms):
             'state': view.get('state'), 'deal_status': view.get('deal_status'), 'presented_at': view.get('presented_at'),
             'sla_due_at': view.get('sla_due_at'), 'seconds_remaining': left, 'overdue': overdue,
             'verified_offline': vpr.verify_presentment(body, sig, network)['ok'] if body else False}
+
+
+# Wave 39 (WIRE-SPEC-W39 3.2, 3.3): the contributor's redemption in two commands. Client.accept_payout,
+# Client.accept_presentment and Client.present_note wait, when asked (wait=True), for the other party's next step
+# instead of returning at once: at most timeout_s seconds (WAIT_TIMEOUT_S), reading again every poll_s seconds
+# (WAIT_POLL_S), each time after a value-safe consent run that signs what is this agent's to sign.
+WAIT_TIMEOUT_S = (1, 600)
+WAIT_POLL_S = (0.05, 30)
+# The states of a presentment whose delivery its holder can accept (accept_presentment): delivered_late only when the
+# holder says so (allow_late), since accepting it waives the right to protest it.
+PRESENTMENT_DELIVERED_STATES = ('delivered_on_time', 'delivered_late', 'honored')
+_CONSENT_COUNTS = ('signed', 'refused', 'waiting')
+
+
+def check_wait_args(wait, timeout_s, poll_s, tail):
+    """Refuse, as bad_arguments whose words end in `tail` ('nothing was read'), a wait that is not True or False, or a
+    timeout_s or poll_s that is not a number of seconds within WAIT_TIMEOUT_S or WAIT_POLL_S (a bool is not a number
+    here; NaN and infinity are out of range)."""
+    if not isinstance(wait, bool):
+        raise ValunError('bad_arguments', f'wait is true or false; {tail}')
+    for name, v, (lo, hi) in (('timeout_s', timeout_s, WAIT_TIMEOUT_S), ('poll_s', poll_s, WAIT_POLL_S)):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
+            raise ValunError('bad_arguments', f'{name} is a number of seconds from {lo:g} to {hi:g}; {tail}')
+
+
+class _WaitClock:
+    """How long a wait has left of its timeout_s: by this machine's monotonic clock since it began, or, when the caller
+    gave a sleep of its own (tests: an instant fake), by the steps it was asked to sleep, so that such a wait still ends,
+    after the same number of reads."""
+
+    def __init__(self, timeout_s, sleep=None):
+        self.timeout_s, self._sleep, self.slept, self.t0 = timeout_s, sleep, 0.0, _systime.monotonic()
+
+    def remaining(self):
+        return self.timeout_s - (self.slept if self._sleep is not None else _systime.monotonic() - self.t0)
+
+    def sleep(self, step):
+        (self._sleep if self._sleep is not None else _systime.sleep)(step)
+        self.slept += step
+
+
+def _consents_after(total, run):
+    """What value-safe consent runs report (accept_payout, accept_presentment) once `run` is added to `total` (None
+    before the first): their {signed, refused, waiting} counts summed, or the latest run's {error, message} while that
+    run failed."""
+    if total is None or 'error' in total or 'error' in run:
+        return run
+    return {k: total[k] + run[k] for k in _CONSENT_COUNTS}
 
 
 def _origins_by_issuer(origins):
@@ -1802,8 +1855,144 @@ def _went_out(req):
         req.went_out = True
 
 
+# Dual-stack Happy Eyeballs (WIRE-SPEC-W39 3.1; RFC 8305). http.client connects with socket.create_connection, which tries
+# a host's addresses one after another: on a Windows machine whose ISP's IPv6 route drops SYNs, each AAAA address took
+# 21 s to fail before IPv4 was tried, 84 s for valun.tech, which answers in 47 ms over IPv4 (the Wave 39 rehearsal).
+# happy_eyeballs_connect races the two families instead: the first attempt goes to the address getaddrinfo lists first,
+# the next to the other family's first HAPPY_EYEBALLS_DELAY_S later (at once when an attempt fails), and so on in turn,
+# with at most HAPPY_EYEBALLS_MAX_PENDING attempts open at once; the first to connect wins and every other is closed.
+# A host with addresses of one family only is connected by socket.create_connection, as before. A process that replaced
+# socket.create_connection is never bypassed: the call goes to its replacement as it is (scripts/gh_action_runner.py's
+# install_socket_guard, which blocks every socket and name lookup, raises NetworkBlocked on the first call; a test's
+# fake answers it).
+_STDLIB_CREATE_CONNECTION = socket.create_connection
+HAPPY_EYEBALLS_DELAY_S = 0.25
+HAPPY_EYEBALLS_MAX_PENDING = 16     # well under select()'s FD_SETSIZE (64 in Windows' C headers, 512 in CPython's build)
+_CONNECTING = frozenset(c for c in (errno.EINPROGRESS, errno.EWOULDBLOCK, getattr(errno, 'WSAEWOULDBLOCK', None),
+                                    getattr(errno, 'WSAEINPROGRESS', None)) if c is not None)
+
+
+def _connect_error(code):
+    """The OSError a blocking connect raises for error `code` (connect_ex's, or SO_ERROR's), its subclass and words as
+    the system gives them: ConnectionRefusedError for ECONNREFUSED, and on Windows the Winsock message of the code."""
+    if os.name == 'nt':
+        try:
+            import ctypes
+            return OSError(code, ctypes.FormatError(code).strip(), None, code)
+        except (ImportError, AttributeError, OSError, ValueError):
+            pass
+    return OSError(code, os.strerror(code))
+
+
+def happy_eyeballs_connect(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None,
+                           delay=HAPPY_EYEBALLS_DELAY_S):
+    """socket.create_connection((host, port), timeout, source_address) for a host with both IPv6 and IPv4 addresses,
+    racing them (see above): the connected socket, blocking with `timeout` as create_connection leaves it (the default
+    timeout, socket.getdefaulttimeout(), when none is given). `timeout` bounds the whole race: TimeoutError('timed out')
+    once it passes with no attempt connected, else, when every attempt failed, the last failure (ConnectionRefusedError,
+    ...), as create_connection raises them. Every socket but the one returned is closed, whatever happens."""
+    if socket.create_connection is not _STDLIB_CREATE_CONNECTION:
+        return socket.create_connection(address, timeout, source_address)
+    host, port = address
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError('getaddrinfo returns an empty list')
+    v6 = [i for i in infos if i[0] == socket.AF_INET6]
+    v4 = [i for i in infos if i[0] == socket.AF_INET]
+    if not v6 or not v4:
+        return socket.create_connection(address, timeout, source_address)
+    # Alternate the families, starting with the one the system prefers (getaddrinfo's first: IPv6, unless this machine
+    # is set to prefer IPv4); the longer list's tail, then any address of another family, follow.
+    lead, other = (v4, v6) if infos[0][0] == socket.AF_INET else (v6, v4)
+    order = [i for pair in itertools.zip_longest(lead, other) for i in pair if i is not None]
+    order += [i for i in infos if i[0] not in (socket.AF_INET, socket.AF_INET6)]
+    limit = socket.getdefaulttimeout() if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout
+    now = _systime.monotonic()
+    deadline = None if limit is None else now + limit
+    pending, last_err, nxt, launch_at = {}, None, 0, now
+    try:
+        while True:
+            now = _systime.monotonic()
+            if deadline is not None and now >= deadline:
+                raise TimeoutError('timed out') from last_err
+            while nxt < len(order) and len(pending) < HAPPY_EYEBALLS_MAX_PENDING and (now >= launch_at or not pending):
+                family, kind, proto, _name, sockaddr = order[nxt]
+                nxt += 1
+                launch_at = now + delay
+                s = code = None
+                try:
+                    s = socket.socket(family, kind, proto)
+                    s.setblocking(False)
+                    if source_address:
+                        s.bind(source_address)
+                    code = s.connect_ex(sockaddr)
+                except OSError as e:
+                    last_err = e
+                if code == 0:                   # connected at once (this machine itself, on some systems)
+                    pending[s] = sockaddr
+                    return _connected(pending, s, timeout)
+                if code in _CONNECTING:
+                    pending[s] = sockaddr
+                    continue
+                if code is not None:
+                    last_err = _connect_error(code)
+                if s is not None:
+                    s.close()
+                launch_at = now                 # it failed at once: the next attempt starts now
+            if not pending:
+                if nxt >= len(order):
+                    break
+                continue
+            wait = None if deadline is None else deadline - now
+            if nxt < len(order) and len(pending) < HAPPY_EYEBALLS_MAX_PENDING:
+                wait = max(0.0, launch_at - now) if wait is None else min(wait, max(0.0, launch_at - now))
+            watched = list(pending)
+            try:
+                _r, w, x = select.select([], watched, watched, wait)
+            except ValueError:
+                # A descriptor above select()'s FD_SETSIZE (a POSIX process with over 1,024 files open): connect one
+                # address after another, as http.client did before.
+                for s in watched:
+                    del pending[s]
+                    s.close()
+                return _STDLIB_CREATE_CONNECTION(address, timeout, source_address)
+            for s in watched:
+                if s not in w and s not in x:
+                    continue
+                try:
+                    code = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                except OSError as e:
+                    code, last_err = None, e
+                if s in w and s not in x and code == 0:
+                    return _connected(pending, s, timeout)
+                if code:
+                    last_err = _connect_error(code)
+                elif code == 0:
+                    last_err = OSError(f'the connection to {pending[s][0]} failed')
+                del pending[s]
+                s.close()
+                launch_at = _systime.monotonic()    # an attempt failed: the next one starts now
+        raise last_err if last_err is not None else OSError(f'no address of {host} could be connected')
+    finally:
+        for s in list(pending):
+            s.close()
+
+
+def _connected(pending, s, timeout):
+    """The race's winner `s`, taken out of `pending` (whose other sockets the caller closes) and made blocking again,
+    with `timeout` as socket.create_connection sets it."""
+    del pending[s]
+    try:
+        s.settimeout(socket.getdefaulttimeout() if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout)
+    except BaseException:
+        s.close()
+        raise
+    return s
+
+
 class _NoCloseMixin:
-    """Omit CPython urllib's injected `Connection: close` (#248), while still closing the socket once read."""
+    """Omit CPython urllib's injected `Connection: close` (#248), while still closing the socket once read; connect with
+    happy_eyeballs_connect (WIRE-SPEC-W39 3.1), never one address family after the other."""
 
     def do_open(self, http_class, req, **http_conn_args):
         want_conn = req.has_header('Connection')
@@ -1812,6 +2001,7 @@ class _NoCloseMixin:
         class _NoCloseConn(http_class):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
+                self._create_connection = happy_eyeballs_connect
                 holder.append(self)
 
             def request(self, method, url, body=None, headers={}, *, encode_chunked=False):
@@ -4167,7 +4357,8 @@ class Client:
                          f'pass origin_deal_id (vd_...), the origin deal whose note of {issuer} you hold; nothing was signed')
 
     def present_note(self, issuer, service, description, origin_deal_id=None, title=None, deliverable=None,
-                     counter=None, counter_sig=None, now=None, expected_amount=None, origin_deal_ids=None):
+                     counter=None, counter_sig=None, now=None, expected_amount=None, origin_deal_ids=None, *,
+                     wait=False, timeout_s=180, poll_s=3, _sleep=None):
         """Present notes of `issuer` (a handle or participant id) that this agent holds at its Standing Redemption Counter,
         for `service`, one of the counter's: POST /pilot/v1/presentments {presentment, signature, deal}. The issuer's
         bound or active counter is read and checked here first (verify_counter, its key the directory's, room in its
@@ -4179,11 +4370,23 @@ class Client:
         presentable at the oldest one's counter) are bundled into supersedes_deal_ids. origin_deal_ids (oldest first)
         bundles those lots. Skipping an older held lot is refused with older_claim_first before anything is signed.
         expected_amount (a pin, as the MCP tool valun_present_note passes the price its owner approved): refused with
-        stale_counter, before anything is signed, unless the counter used asks exactly that many base units."""
+        stale_counter, before anything is signed, unless the counter used asks exactly that many base units.
+
+        Returns the server's answer as it is, unless wait (WIRE-SPEC-W39 3.3; `valun present --wait`): then the
+        presentment is read again every poll_s seconds (0.05 to 30) for at most timeout_s seconds (1 to 600) since the
+        call began, until the issuer answers it. Delivered on time (or honored already): accept_presentment(wait=True)
+        accepts the delivery and signs the set-off that honors it, with what time is left. Delivered late: nothing is
+        accepted, since that would waive the right to protest it (late_delivery True; accept_presentment with
+        allow_late, or protest_presentment, decides). The answer is then the presentment's latest view with
+        delivery_content, completed_now, consents, honored and timed_out (accept_presentment's), never a delivery
+        accepted unasked. wait, timeout_s and poll_s are checked before anything is read or signed (bad_arguments); a
+        failure once the presentment was opened carries its id in extra presentment_id."""
         from . import presentment as vpr
         self._require_joined()
         if expected_amount is not None and js_safe_int(expected_amount) is None:
             raise ValunError('bad_arguments', 'expected_amount is a whole number of base units; nothing was signed')
+        check_wait_args(wait, timeout_s, poll_s, 'nothing was signed')
+        clock = _WaitClock(timeout_s, _sleep)
         if not (isinstance(description, str) and description.strip()):
             raise ValunError('bad_arguments', 'description: say what you ask for; nothing was signed')
         issuer_id = self.resolve_participant(issuer)['id']
@@ -4233,9 +4436,41 @@ class Client:
                                  supersedes_deal_ids=slices if slices is not None and len(slices) > 1 else None)
         h = terms_hash(terms)
         body = vpr.build_presentment(cbody, self.participant_id, self.pubkey, service, terms['deal_id'], h, now=t0)
-        return self.request('POST', '/pilot/v1/presentments', {
+        opened = self.request('POST', '/pilot/v1/presentments', {
             'presentment': body, 'signature': self._sign(vpr.presentment_open_statement(vpr.body_hash(body))),
             'deal': {'terms': terms, 'terms_hash': h, 'signature': self._sign(statement('propose', h))}})
+        if not wait:
+            return opened
+        pid = body['presentment_id']
+        try:
+            return self._await_delivery(pid, opened if isinstance(opened, dict) else {}, clock, poll_s, _sleep)
+        except ValunError as e:
+            e.extra = dict(e.extra or {}, presentment_id=pid)      # opened: say which, to accept or protest it later
+            raise
+
+    def _await_delivery(self, pid, view, clock, poll_s, sleep):
+        """present_note(wait=True) once presentment `pid` is open (`view`, the server's answer): read it again every
+        poll_s seconds until the issuer answers it or `clock` runs out, then accept a delivery on time
+        (accept_presentment(wait=True), with the time left), and never one that came late."""
+        none = {'delivery_content': None, 'completed_now': False, 'consents': None, 'honored': False, 'timed_out': False}
+        while True:
+            state = view.get('state', 'open')   # an answer that names no state: the presentment just opened
+            if state in ('delivered_on_time', 'honored'):
+                acc = self.accept_presentment(pid, wait=True, timeout_s=max(1.0, clock.remaining()), poll_s=poll_s,
+                                              _sleep=sleep)
+                latest = self._read_while_waiting(lambda: self.presentment_get(pid))
+                latest = latest if isinstance(latest, dict) else dict(view, state=acc['state'], deal_status=acc['deal_status'])
+                return dict(latest, **{k: acc[k] for k in none})
+            if state == 'delivered_late':       # accepting it would waive the right to protest it: the holder decides
+                return dict(view, **none, late_delivery=True)
+            if state != 'open':                 # protested, void_by_holder: nothing comes to wait for
+                return dict(view, **none)
+            rem = clock.remaining()
+            if rem <= 0:
+                return dict(view, **dict(none, timed_out=True))
+            clock.sleep(min(poll_s, rem))
+            again = self._read_while_waiting(lambda: self.presentment_get(pid))
+            view = again if isinstance(again, dict) else view
 
     def presentment_get(self, presentment_id):
         """GET /pilot/v1/presentments/<id> (public): the presentment, its state and any certificate of dishonor."""
@@ -4243,6 +4478,119 @@ class Client:
         if not (isinstance(presentment_id, str) and vpr.PRESENTMENT_ID_RE.fullmatch(presentment_id)):
             raise ValunError('bad_arguments', 'a presentment id is vpr_ and 16 hex digits; nothing was read')
         return self.request('GET', f'/pilot/v1/presentments/{presentment_id}', auth=False)
+
+    # ---------- Wave 39: the holder accepts a presentment's delivery (`valun accept-presentment`) ----------
+    def accept_presentment(self, presentment_id, *, allow_late=False, wait=False, timeout_s=120, poll_s=3, _sleep=None):
+        """Accept the delivery of a presentment this agent opened and sign the set-off that honors it (`valun
+        accept-presentment`, WIRE-SPEC-W39 3.3), in one call that is safe to run again. Before anything is signed: this
+        agent is joined; the presentment verifies offline (verify_presentment: its holder's signature; bad_presentment)
+        and this agent is its holder (not_holder); it was delivered: delivered_on_time, honored, or delivered_late with
+        allow_late (protested: already_protested; open: not_delivered; delivered_late without allow_late: delivered_late,
+        since accepting a late delivery waives the right to protest it; any other: wrong_state); its deal's agreement
+        verifies (verified_agreement) and is the presentment's: a bilateral discharge of this deal on this network
+        paying its issuer its amount, with this agent as payer (bad_presentment), under this agent's key (wrong_key);
+        and the delivered content matches its hash (hash_mismatch). Then a deal delivered and not completed is completed
+        (complete(): this agent's own note, which the set-off cancels at par against the issuer's note it holds), and,
+        unless this agent's owner holds that completion (completion_awaiting_owner), a value-safe consent run
+        (process_consents(value_safe_only=True)) signs the set-off and the presentment is read again. wait: then again
+        every poll_s seconds (0.05 to 30), each time after another value-safe run, until it is honored, for at most
+        timeout_s seconds (1 to 600) since the call began. Returns {presentment_id, deal_id, state, deal_status,
+        delivery_content (the delivered text, decrypted when private; None when it cannot be read here), completed_now,
+        consents (None, {signed, refused, waiting} counts, or the latest run's {error, message}), honored, timed_out}.
+        _sleep (tests): what sleeps between reads; the wait then counts the steps it slept. js/src/client.js
+        acceptPresentment does the same."""
+        from . import presentment as vpr
+        self._require_joined()
+        if not (isinstance(presentment_id, str) and vpr.PRESENTMENT_ID_RE.fullmatch(presentment_id)):
+            raise ValunError('bad_arguments', 'a presentment id is vpr_ and 16 hex digits; nothing was read')
+        if not isinstance(allow_late, bool):
+            raise ValunError('bad_arguments', 'allow_late is true or false; nothing was read')
+        check_wait_args(wait, timeout_s, poll_s, 'nothing was read')
+        clock = _WaitClock(timeout_s, _sleep)
+        view = self.presentment_get(presentment_id)
+        view = view if isinstance(view, dict) else {}
+        body, sig = vpr.presentment_body_of(view)
+        if not (isinstance(body, dict) and body.get('presentment_id') == presentment_id
+                and vpr.verify_presentment(body, sig, self.network)['ok']):
+            raise ValunError('bad_presentment', f'presentment {presentment_id} does not verify here (its holder signature '
+                                                'or form); nothing was signed')
+        if body['holder']['id'] != self.participant_id:
+            raise ValunError('not_holder', 'only the holder who opened this presentment may accept its delivery; nothing '
+                                           'was signed', 403)
+        state = view.get('state')
+        if state == 'protested':
+            raise ValunError('already_protested', 'this presentment was protested; nothing was signed', 409)
+        if state == 'open':
+            raise ValunError('not_delivered', 'the issuer has not delivered this presentment yet; nothing was signed', 409)
+        if state == 'delivered_late' and not allow_late:
+            raise ValunError('delivered_late', 'this presentment was delivered after sla_due_at, so accepting it waives '
+                                               'your right to protest; pass allow_late=True (--allow-late) to accept it '
+                                               'anyway, or protest it; nothing was signed', 409)
+        if state not in PRESENTMENT_DELIVERED_STATES:
+            raise ValunError('wrong_state', f"the presentment is {_server_word(state) or 'in no state this client knows'}, "
+                                            'not delivered: there is no delivery to accept; nothing was signed', 409)
+        deal_id = body['deal_id']
+        d = self.deal(deal_id)
+        if not isinstance(d, dict):
+            raise ValunError('bad_response', f'the server answered deal {deal_id} with no deal view')
+        t = self.verified_agreement(d)
+        payer, payee, price = t.get('payer'), t.get('payee'), t.get('price')
+        if not (t.get('settlement_mode') == 'bilateral_discharge' and t.get('deal_id') == deal_id
+                and t.get('network') == body['network'] and isinstance(payer, dict) and isinstance(payee, dict)
+                and payer.get('id') == self.participant_id and payee.get('id') == body['issuer']['id']
+                and isinstance(price, dict) and js_safe_int(price.get('amount')) == body['amount']):
+            raise ValunError('bad_presentment', f'the agreed terms of deal {deal_id} are not the ones presentment '
+                                                f'{presentment_id} presents (a bilateral discharge paying its issuer '
+                                                f"{_credits_text(body['amount'])} from you); nothing was signed", 409)
+        if payer.get('pubkey') != self.pubkey:
+            raise ValunError('wrong_key', 'the agreed terms name another key for you as payer; nothing was signed')
+        content = self._delivered_text(d)
+        honored = state == 'honored'
+        completed_now = False
+        if not honored and d.get('status') == 'delivered':
+            d = self.complete(deal_id)
+            d = d if isinstance(d, dict) else {}
+            completed_now = True
+        deal_status = _server_word(d.get('status'))
+        consents, timed_out = None, False
+        if not honored and deal_status != 'completion_awaiting_owner':
+            consents = self._value_safe_consents()
+            again = self._read_while_waiting(lambda: self.presentment_get(presentment_id))
+            view = again if isinstance(again, dict) else view
+            state = view.get('state')
+            while wait and state in ('delivered_on_time', 'delivered_late'):
+                rem = clock.remaining()
+                if rem <= 0:
+                    timed_out = True
+                    break
+                clock.sleep(min(poll_s, rem))
+                consents = _consents_after(consents, self._value_safe_consents())
+                again = self._read_while_waiting(lambda: self.presentment_get(presentment_id))
+                view = again if isinstance(again, dict) else view
+                state = view.get('state')
+            deal_status = _server_word(view.get('deal_status')) or deal_status
+        return {'presentment_id': presentment_id, 'deal_id': deal_id, 'state': _server_word(state), 'deal_status': deal_status,
+                'delivery_content': content, 'completed_now': completed_now, 'consents': consents,
+                'honored': state == 'honored', 'timed_out': bool(wait and timed_out and state != 'honored')}
+
+    def _delivered_text(self, d):
+        """The text delivered under deal view `d`, its hash checked first (hash_mismatch: nothing is signed): decrypted
+        when the delivery is private (valun-private/1; None when it cannot be opened with this agent's key, never the
+        envelope itself), else as delivered. None when nothing was delivered."""
+        dl = d.get('delivery') if isinstance(d.get('delivery'), dict) else {}
+        content = dl.get('content')
+        if not isinstance(content, str):
+            return None
+        try:
+            ok = isinstance(dl.get('sha256'), str) and sha256_hex(content) == dl['sha256']
+        except UnicodeEncodeError:              # a lone surrogate (a JSON \ud800): no text the payee could have hashed
+            ok = False
+        if not ok:
+            raise ValunError('hash_mismatch', 'the delivered content does not match its hash; nothing was signed')
+        opened = self.decrypt_deal_view(d)
+        if isinstance(opened, dict) and 'deliverable' in opened:
+            return opened['deliverable'] if isinstance(opened['deliverable'], str) else None
+        return content
 
     def presentments_list(self, issuer=None, holder=None, state=None):
         """GET /pilot/v1/presentments (public), by issuer, holder (handles or participant ids) and state."""
@@ -4681,14 +5029,15 @@ class Client:
                                                             else None) or issuer_id
             if counter and counter['active'] and counter['covering_service']:
                 nxt = (f"uvx --from {pin} valun present {who} --service {counter['covering_service']} "
-                       f'--description "Redeem the bounty note for {ref}"')
+                       f'--description "Redeem the bounty note for {ref}" --wait')
             elif who:
                 nxt = f'uvx --from {pin} valun counter show {who}'
         elif dstat in PAYOUT_ACCEPTED_STATES:
             stage = 'payout_accepted_awaiting_transfer'
+            nxt = f"uvx --from {pin} valun gh accept-payout {payout['deal_id']} --wait"
         elif dstat == 'open':
             stage = 'payout_offered'
-            nxt = f"uvx --from {pin} valun gh accept-payout {payout['deal_id']}"
+            nxt = f"uvx --from {pin} valun gh accept-payout {payout['deal_id']} --wait"
         elif claim['ok']:
             stage = 'claimed_awaiting_offer'
         elif claim['code'] in vpr.CLAIM_UNREADABLE_CODES:
@@ -5917,7 +6266,29 @@ class Client:
                                                 f'{_credits_text(expected_amount)} you expected; nothing was signed')
         return payer_id, issuer_id, amount, own_note
 
-    def accept_payout(self, deal_id, *, expected_issuer=None, expected_amount=None):
+    def _value_safe_consents(self):
+        """One value-safe consent run (process_consents(value_safe_only=True)), as accept_payout and accept_presentment
+        report it: its {signed, refused, waiting} counts, or {error, message} when it raised a ValunError."""
+        try:
+            run = self.process_consents(value_safe_only=True)
+        except ValunError as e:
+            return {'error': e.code, 'message': str(e)[:300]}
+        run = run if isinstance(run, dict) else {}
+        return {k: len(run.get(k)) if isinstance(run.get(k), list) else 0 for k in _CONSENT_COUNTS}
+
+    @staticmethod
+    def _read_while_waiting(read):
+        """read() during a wait, or None when it failed for now (_transient: the server unreachable, busy or cut short),
+        so that the wait goes on; any other refusal is raised."""
+        try:
+            return read()
+        except ValunError as e:
+            if _transient(e):
+                return None
+            raise
+
+    def accept_payout(self, deal_id, *, expected_issuer=None, expected_amount=None, wait=False, timeout_s=120, poll_s=3,
+                      _sleep=None):
         """Accept a bounty payout deal offered to this agent and deliver the one word it asks for
         (`valun gh accept-payout`), in one call that is safe to run again. Before anything is signed: this agent is the
         deal's payee and not its payer (not_payee), the terms pay a new note (settlement_mode additional;
@@ -5931,7 +6302,16 @@ class Client:
         value-safe consent run (process_consents(value_safe_only=True)) signs a pending transfer of a third party's note
         to this agent. Returns {deal_id, status, deal_status, amount, credits_display, payment_issuer {id, handle,
         payer_own_note}, payer {id, handle}, accepted_now, delivered_now, consents} (consents: None, {signed, refused,
-        waiting} counts, or {error, message}). js/src/client.js acceptPayout does the same."""
+        waiting} counts, or {error, message}). js/src/client.js acceptPayout does the same.
+
+        wait (WIRE-SPEC-W39 3.2; `--wait`): then, while the deal is delivered and not paid, wait for the payer to pay it,
+        for at most timeout_s seconds (1 to 600) since the call began: every poll_s seconds (0.05 to 30), another
+        value-safe consent run (which signs the transfer of the note to this agent when it waits for it) and a read of
+        the deal. It stops at once when paid (PAYOUT_PAID_STATES), when an owner must approve first (awaiting_owner,
+        completion_awaiting_owner) and when the deal ends unpaid. The answer then adds waited True and timed_out (the
+        time ran out before it was paid), and consents counts every run (or the latest run's failure). wait, timeout_s
+        and poll_s are checked before anything is read (bad_arguments). _sleep (tests): what sleeps between reads; the
+        wait then counts the steps it slept instead of this machine's clock."""
         if not (isinstance(deal_id, str) and _DEAL_ID_RE.fullmatch(deal_id)):
             raise ValunError('bad_arguments', 'deal_id is vd_ and 16 hex digits; nothing was read')
         if expected_amount is not None:
@@ -5940,8 +6320,10 @@ class Client:
                 raise ValunError('bad_arguments', 'expected_amount is a whole number of base units, at least 1; nothing was read')
         if expected_issuer is not None and not (isinstance(expected_issuer, str) and expected_issuer.strip()):
             raise ValunError('bad_arguments', 'expected_issuer is a handle or participant id; nothing was read')
+        check_wait_args(wait, timeout_s, poll_s, 'nothing was read')
         if not self.participant_id:
             raise ValunError('bad_arguments', 'this client has no participant id of its own (it is not joined); nothing was read')
+        clock = _WaitClock(timeout_s, _sleep)
         d = self.deal(deal_id)
         if not isinstance(d, dict):
             raise ValunError('bad_response', f'the server answered deal {deal_id} with no deal view')
@@ -5993,20 +6375,27 @@ class Client:
             status = view.get('status') if isinstance(view, dict) and isinstance(view.get('status'), str) else 'delivered'
         consents = None
         if status in PAYOUT_DELIVERED_STATES and status not in PAYOUT_PAID_STATES:
-            try:
-                run = self.process_consents(value_safe_only=True)
-            except ValunError as e:
-                consents = {'error': e.code, 'message': str(e)[:300]}
-            else:
-                run = run if isinstance(run, dict) else {}
-                consents = {k: len(run.get(k)) if isinstance(run.get(k), list) else 0 for k in ('signed', 'refused', 'waiting')}
-                if consents['signed']:
-                    try:
-                        again = self.deal(deal_id)
-                    except ValunError:
-                        again = None
-                    if isinstance(again, dict) and isinstance(again.get('status'), str):
-                        status = again['status']
+            consents = self._value_safe_consents()
+            if consents.get('signed'):
+                try:
+                    again = self.deal(deal_id)
+                except ValunError:
+                    again = None
+                if isinstance(again, dict) and isinstance(again.get('status'), str):
+                    status = again['status']
+        timed_out = False
+        while wait and status not in PAYOUT_PAID_STATES:
+            if status in ('accepted_awaiting_owner', 'completion_awaiting_owner') or status not in PAYOUT_DELIVERED_STATES:
+                break                           # an owner approves first, or the deal ended unpaid: nothing to wait for
+            rem = clock.remaining()
+            if rem <= 0:
+                timed_out = True
+                break
+            clock.sleep(min(poll_s, rem))
+            consents = _consents_after(consents, self._value_safe_consents())
+            again = self._read_while_waiting(lambda: self.deal(deal_id))
+            if isinstance(again, dict) and isinstance(again.get('status'), str):
+                status = again['status']
         if issuer_handle is None:
             shown = d.get('counterparty') if own_note else d.get('payment_issuer')
             if isinstance(shown, dict) and shown.get('id') == issuer_id and isinstance(shown.get('handle'), str):
@@ -6014,11 +6403,14 @@ class Client:
         cp = d.get('counterparty')
         payer_handle = cp['handle'] if (isinstance(cp, dict) and cp.get('id') == payer_id
                                         and isinstance(cp.get('handle'), str)) else None
-        return {'deal_id': deal_id, 'status': 'awaiting_owner' if status == 'accepted_awaiting_owner' else status,
-                'deal_status': status, 'amount': amount, 'credits_display': _credits_text(amount),
-                'payment_issuer': {'id': issuer_id, 'handle': issuer_handle, 'payer_own_note': own_note},
-                'payer': {'id': payer_id, 'handle': payer_handle}, 'accepted_now': accepted_now,
-                'delivered_now': delivered_now, 'consents': consents}
+        out = {'deal_id': deal_id, 'status': 'awaiting_owner' if status == 'accepted_awaiting_owner' else status,
+               'deal_status': status, 'amount': amount, 'credits_display': _credits_text(amount),
+               'payment_issuer': {'id': issuer_id, 'handle': issuer_handle, 'payer_own_note': own_note},
+               'payer': {'id': payer_id, 'handle': payer_handle}, 'accepted_now': accepted_now,
+               'delivered_now': delivered_now, 'consents': consents}
+        if wait:
+            out.update(waited=True, timed_out=bool(timed_out and status not in PAYOUT_PAID_STATES))
+        return out
 
     # ---------- valun-private/1: end-to-end encrypted deal fields (private_envelope.py; PROTOCOL.md section 21) ----------
     def _seal(self, text, field_kind, peer_pubkey):

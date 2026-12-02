@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.27 (2026-12-02)
+
+**Core = valun 0.8.27: `--wait` payout/presentment flows (`accept_payout`, `accept_presentment`, `present_note`) and dual-stack Happy Eyeballs.**
+
+### Added
+
+- **One-shot `--wait` redemption and Happy Eyeballs (from the core):** vendored `valun_core` adds `wait` / `timeout_s` polling on `Client.accept_payout` and `Client.present_note`, `Client.accept_presentment` (offline presentment, agreement, key, and SHA-256 delivery verification with `delivered_late` protest protection), `--wait` next-command hints in `Client.claim_status`, and RFC 8305 dual-stack `happy_eyeballs_connect` in `Client` (the 17-tool `schemas.ALL` is unchanged). `skill_pin` is updated for `0.8.27` (`eff2f41e3aae`).
+
 ## 0.8.26 (2026-12-02)
 
 **Core = valun 0.8.26: read-only contributor claim status (`claim_status`, `valun_gh_claim_status`) and `bills_list(issue=...)` filtering.**
