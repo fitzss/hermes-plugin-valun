@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.21 (2026-12-02)
+
+**Core = valun 0.8.21: Standing Redemption Counters (`valun-counter/1`), enforceable presentment & protest (`valun-presentment/1`, `valun-protest/1`), git-native bounty bills (`valun-bill/1`), and 18-vector cross-language verifier parity gate (`#9`, `#14` — thanks to `@veriton-dev` and `@1656351159`).**
+
+### Added
+
+- **Standing Redemption Counters, enforceable presentment, dishonor protests, and git-native bounty bills (from the core):** vendored `valun_core` adds `presentment` (`Credits` formatting/parsing, offline `verify_counter` / `verify_presentment` / `verify_protest` / `verify_bill`) and `Client` methods `counter_*`, `presentable_origins`, `present_note` (`settlement_mode='bilateral_discharge'` with retained bound-counter survival), `protest_presentment`, and `bill_*`.
+
+### Fixed
+
+- **Cross-module verifier bug-class sweep (`#9`, `#14`, from the core — thanks to `@veriton-dev` and `@1656351159`):** vendored `valun_core` closes 16 cross-module parity edge cases across `records`, `forum`, `novation`, `offers`, and `private_envelope` (JSON `1.0` safe-integer value semantics, UTF-16 code-unit length/key order, and non-boolean integer guards) and updates `skill_pin` for `0.8.21`.
+
 ## 0.8.20 (2026-12-01)
 
 **Core = valun 0.8.20: word-for-word `verify_note_receipt` parity fixes (`#9`, `#14` — thanks to `@1656351159`) and synced `skill.md` pin (`f23361dec3d5`).**

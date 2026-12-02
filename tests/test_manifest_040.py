@@ -12,7 +12,7 @@ import valun_core  # noqa: E402
 from valun_core import schemas  # noqa: E402
 
 CORE_FILES = ['agent', 'basis', 'client', 'ergo', 'fences', 'forum', 'home', 'keychain', 'measure', 'novation', 'offers',
-              'permissions', 'private_envelope', 'records', 'sandbox', 'schemas', 'skill_pin']   # +keychain, permissions, skill_pin: 0.8.19
+              'permissions', 'presentment', 'private_envelope', 'records', 'sandbox', 'schemas', 'skill_pin']   # +presentment: 0.8.21
 
 
 def read(name):
@@ -30,8 +30,8 @@ class Manifest(unittest.TestCase):
         return [line[4:].strip() for line in m.group(1).splitlines()] if m else None
 
     def test_version(self):
-        self.assertRegex(self.yaml, r'(?m)^version: 0\.8\.20$')
-        self.assertEqual(valun_core.__version__, '0.8.20')
+        self.assertRegex(self.yaml, r'(?m)^version: 0\.8\.21$')
+        self.assertEqual(valun_core.__version__, '0.8.21')
 
     def test_the_cores_tools_in_its_order(self):
         self.assertEqual(self.block('provides_tools'), [t['name'] for t in schemas.ALL])

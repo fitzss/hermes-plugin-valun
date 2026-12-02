@@ -45,8 +45,15 @@ MANDATE_PROTOCOL = 'valun-mandate/1'
 MANDATE_ID_RE = re.compile(r'vm_[0-9a-f]{64}\Z')
 
 
+def _json_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
 def _json_eq(a, b):
-    """Strict RFC 8259 JSON value equality without Python bool == int coercion."""
+    """Strict RFC 8259 JSON value equality without Python bool == int coercion. Numbers compare by value, int or float
+    alike (1.0 is 1: JSON.parse cannot tell them apart; Wave 33 parity sweep), never with a bool."""
+    if _json_num(a) and _json_num(b):
+        return a == b
     if type(a) is not type(b):
         return False
     if isinstance(a, list):
@@ -1076,17 +1083,16 @@ class _Receipt:
             problems.append('covered_units exceeds the slice or the cap')
         if due is None or expires is None or not due < expires:
             problems.append('due_at and expires_at must be ISO 8601 UTC times, due before expiry')
-        mismatch = False
         if agreement:
             if any(not _json_eq(terms.get(k), agreement['terms'].get(k)) for k in ('tracker_nft_id', 'denomination')):
                 problems.append("another tracker or unit than the honored guarantee's" if self.is_honor
                                 else "another tracker or unit than the deal's")
-                mismatch = True
         elif self.note_net:
             if any(not _json_eq(terms.get(k), v) for k, v in self.note_net.items()):
                 problems.append("another tracker or unit than the note's")
-                mismatch = True
-        if not mismatch and not self.network_terms(terms, self.network):
+        # Unconditional (Wave 33, Bounty #3 follow-through): a guarantee that names another tracker than the deal's AND
+        # one that is not this network's reports both, in both clients; neither problem masks the other.
+        if not self.network_terms(terms, self.network):
             problems.append("the tracker or denomination is not this network's")
         self.check('backing.parties_and_units', not problems, '; '.join(problems) or 'its scope, deal, issuer, cap and unit')
         if protocol == 'valun-guarantee/3':

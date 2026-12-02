@@ -261,7 +261,9 @@ def parse(envelope):
     Checks neither the keys' points nor the tag (decrypt does)."""
     if not is_private_envelope(envelope):
         raise PrivateEnvelopeError('bad_envelope', 'not a valun-private/1 envelope')
-    if len(envelope) > MAX_ENVELOPE_CHARS:
+    # Counted in UTF-16 code units, as the JavaScript client's envelope.length (Wave 33 parity sweep): both give the same
+    # message for an envelope with characters above U+FFFF.
+    if len(envelope.encode('utf-16-le', 'surrogatepass')) // 2 > MAX_ENVELOPE_CHARS:
         raise PrivateEnvelopeError('bad_envelope', 'the envelope is longer than any valun-private/1 envelope')
     parts = envelope.split(':')
     if len(parts) != 8:

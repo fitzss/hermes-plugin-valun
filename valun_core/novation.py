@@ -358,6 +358,21 @@ class WriteAheadConflict(ValueError):
 
 
 # ---------- small helpers ----------
+def _by_value(v, _depth=0):
+    """A server's JSON value as JSON.parse reads it (Wave 33 parity sweep): every integral float within 2^53 - 1 (5.0,
+    -0.0) is that int, so the JavaScript client, which cannot tell 5.0 from 5, and this one judge the same numbers, and a
+    statement is never built from '5.0'. Copied; anything else as it is (a bool stays a bool)."""
+    if _depth > 64:
+        return v
+    if isinstance(v, float) and v == v and v not in (float('inf'), float('-inf')) and v.is_integer()             and -MAX_SAFE_INTEGER <= v <= MAX_SAFE_INTEGER:
+        return int(v)
+    if isinstance(v, dict):
+        return {k: _by_value(x, _depth + 1) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_by_value(x, _depth + 1) for x in v]
+    return v
+
+
 def _nat(v):
     return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= MAX_SAFE_INTEGER
 
@@ -556,13 +571,13 @@ def slot_messages(to_sign, tracker_nft_id, denomination):
 
 def contract_problem(novation_info):
     """None when `novation_info` (GET /info novation, the server's report of its tracker's contract) holds exactly the
-    tracker v3.2 contract CONTRACT (the same values of the same JSON types: 4, never '4', 4.0 or true); else one
+    tracker v3.2 contract CONTRACT (the same values of the same JSON types: 4 or 4.0, which JSON.parse reads as one number, never '4' or true); else one
     sentence naming the first field that differs. Only then are prior acknowledgments PA(...) signed."""
     if not isinstance(novation_info, dict):
         return ('this Valun server does not report the tracker contract this client signs for (GET /info has no '
                 'novation object): tracker v3.2, prior acknowledgments basis/prior-ack/1')
     for k, want in CONTRACT.items():
-        got = novation_info.get(k)
+        got = _by_value(novation_info.get(k))       # 4.0 is 4, as JSON.parse reads it (Wave 33 parity sweep)
         if type(got) is not type(want) or got != want:
             return (f"this Valun server's tracker contract is not tracker v3.2 (GET /info novation.{k} is not "
                     f'{want!r}); this client signs prior acknowledgments basis/prior-ack/1 only')
@@ -1385,7 +1400,7 @@ def evaluate_bound_template(tpl, ctx):
     """Check a bound credit-note template (GET credit-note-template?prior=1&bound=1; PROTOCOL.md 18.5) for paying deal
     ctx['deal'] with this client's own note. ctx: me_pk, now_ms, verify, pins, deal, payee_current_pk, records, signed,
     transfer_attempts, novated_edges, features, edges. On ok, to_sign is the prior acknowledgment and the note."""
-    return _Run(ctx, 'bad_template', INITIATE_WINDOW_MS).execute(_bound, tpl)
+    return _Run(ctx, 'bad_template', INITIATE_WINDOW_MS).execute(_bound, _by_value(tpl))
 
 
 def _bound(run, tpl):
@@ -1457,7 +1472,7 @@ def evaluate_payer_template(tpl, ctx):
     ctx['deal'] with a note this client holds. ctx: me_pk, now_ms, verify, pins, deal (with deliverable_sha256),
     payee_current_pk, approved_quote_digest (optional), mandate (optional), records, signed, transfer_attempts, edges.
     On ok, summary.quote_digest is the digest to sign in the pay statement (pay_statement)."""
-    return _Run(ctx, 'bad_template', INITIATE_WINDOW_MS).execute(_payer_template, tpl)
+    return _Run(ctx, 'bad_template', INITIATE_WINDOW_MS).execute(_payer_template, _by_value(tpl))
 
 
 def _payer_template(run, tpl):
@@ -1566,7 +1581,7 @@ def evaluate_consent(item, ctx):
     transfer), issuer, payee or member (a set-off). ctx: me_pk, now_ms, verify, pins, records, signed, consent_policy,
     mandate; payer and payee also deal (and me_id); payer also payee_current_pk, approved_quote_digest,
     transfer_attempts, edges. A refused consent is refused at the server with the code as its reason."""
-    return _Run(ctx, 'bad_consent', CONSENT_WINDOW_MS).execute(_consent, item)
+    return _Run(ctx, 'bad_consent', CONSENT_WINDOW_MS).execute(_consent, _by_value(item))
 
 
 def _consent(run, item):

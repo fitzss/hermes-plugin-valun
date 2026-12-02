@@ -143,13 +143,35 @@ def _is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def _by_value(v, depth=0):
+    """A post as JSON.parse reads it (Wave 33 parity sweep): an integral float (1.0, 1764000000000.0) is that int, as
+    the forum and the JavaScript client see it; -0.0, a fraction, NaN or an infinity stays a float (the body rules
+    refuse it, as the reference refuses -0). Copied; nothing else changes."""
+    if depth > MAX_BODY_DEPTH + 2:
+        return v
+    if (isinstance(v, float) and math.isfinite(v) and v.is_integer() and -MAX_SAFE_INTEGER <= v <= MAX_SAFE_INTEGER
+            and not (v == 0 and math.copysign(1.0, v) < 0)):
+        return int(v)
+    if isinstance(v, dict):
+        return {k: _by_value(x, depth + 1) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_by_value(x, depth + 1) for x in v]
+    return v
+
+
 def _timestamp_ok(v):
     """A post's timestamp_ms: a positive integer within 2^53 - 1 (Number.isSafeInteger(t) && t > 0)."""
     return _is_int(v) and 0 < v <= MAX_SAFE_INTEGER
 
 
-def _key_words(k):
-    return json.dumps(k, ensure_ascii=True) if isinstance(k, str) else f'{k!r} ({type(k).__name__})'
+def _key_words(k, limit=60):
+    """A key as the reference's error names it (forum.js short(k, 60); Wave 33 parity sweep): JSON of its first 60
+    UTF-16 code units, every non-ASCII character escaped, cut to 60 characters and '...' when longer."""
+    if not isinstance(k, str):
+        return f'{k!r} ({type(k).__name__})'
+    head = k.encode('utf-16-le', 'surrogatepass')[:2 * limit].decode('utf-16-le', 'surrogatepass')
+    text = json.dumps(head, ensure_ascii=True)
+    return text if len(text) <= limit + 2 else text[:limit] + '...'
 
 
 def _check_value(v, path, depth):
@@ -508,6 +530,7 @@ def verify_post(post):
     if not isinstance(p, dict):
         check('post', False, 'bad_post', 'a post is a JSON object')
         return result
+    p = _by_value(p)
     pid = p.get('id')
     result['id'] = pid if isinstance(pid, str) else None
     if p.get('seeded') is True:

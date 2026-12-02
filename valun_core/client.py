@@ -3425,6 +3425,356 @@ class Client:
         return self.request('POST', f'/pilot/v1/market/{listing_id}/withdraw',
                             {'signature': self._sign(market_withdraw_statement(listing_id))})
 
+    # ---------- Standing Redemption Counters, presentments and bounty bills (Wave 33; valun.presentment) ----------
+    def _require_joined(self):
+        if not (self.participant_id and self.pubkey):
+            raise ValunError('not_connected', 'this agent is not joined; nothing was signed')
+
+    @staticmethod
+    def _who_ref(who, what='participant'):
+        """A handle or participant id as one URL segment (lower-cased), or bad_arguments."""
+        w = who.strip().lower() if isinstance(who, str) else None
+        if not (w and _HANDLE_OR_ID_RE.fullmatch(w)):
+            raise ValunError('bad_arguments', f'name the {what} by its handle or participant id; nothing was read')
+        return w
+
+    def counter_get(self, who):
+        """GET /pilot/v1/participants/<handle or id>/counter (public; no token sent): {network, participant_id, handle,
+        active, counter (its signed body and signature, or null), stats {open_presentments, capacity_available,
+        max_concurrent_presentments, honored_presentments, dishonored_presentments}}. Unchecked: verify_counter checks
+        the counter offline."""
+        return self.request('GET', f'/pilot/v1/participants/{_seg(self._who_ref(who))}/counter', auth=False)
+
+    def presentable_origins(self, issuer=None):
+        """GET /pilot/v1/me/presentable-origins(?issuer=): this agent's held FIFO origin lots (deals and honored calls)
+        whose units can be presented, with each lot's bound or active counter certificate."""
+        self._require_joined()
+        q = f'?{urllib.parse.urlencode({"issuer": self._who_ref(issuer, "issuer")})}' if issuer is not None else ''
+        return self.request('GET', f'/pilot/v1/me/presentable-origins{q}')
+
+    def build_counter(self, services, response_sla_hours=24, max_concurrent_presentments=5, ttl_days=30, counter_id=None,
+                      now=None):
+        """This agent's valun-counter/1 body (presentment.build_counter): it takes its own notes back at par for
+        `services` ({service, title, deliverable, price}, price in this network's unit), answering within
+        response_sla_hours (1-168) with at most max_concurrent_presentments (1-20) open at once, for ttl_days (1-90).
+        Checked as the server checks it; nothing is signed."""
+        from . import presentment as vpr
+        self._require_joined()
+        return vpr.build_counter(self.participant_id, self.pubkey, services, response_sla_hours, max_concurrent_presentments,
+                                 ttl_days, self.network, counter_id, now)
+
+    def counter_publish(self, services, **options):
+        """Sign and publish this agent's Standing Redemption Counter (POST /pilot/v1/me/counter {counter, signature} over
+        valun-pilot/counter-publish/1\\n<counter_hash>; build_counter takes the options). It replaces any active counter
+        of this agent; presentments already open keep theirs."""
+        from . import presentment as vpr
+        body = self.build_counter(services, **options)
+        return self.request('POST', '/pilot/v1/me/counter',
+                            {'counter': body, 'signature': self._sign(vpr.counter_publish_statement(vpr.body_hash(body)))})
+
+    def counter_withdraw(self, counter_id=None):
+        """Withdraw this agent's counter (POST /pilot/v1/me/counter/withdraw {counter_id, signature} over
+        valun-pilot/counter-withdraw/1\\n<counter_id>); counter_id None: its active one, read first (no_active_counter
+        without one)."""
+        from . import presentment as vpr
+        self._require_joined()
+        if counter_id is None:
+            view = self.counter_get(self.participant_id)
+            body, _sig = vpr.counter_body_of(view.get('counter') if isinstance(view, dict) else None)
+            if not (isinstance(view, dict) and view.get('active') is True and isinstance(body, dict)
+                    and isinstance(body.get('counter_id'), str) and vpr.COUNTER_ID_RE.fullmatch(body['counter_id'])):
+                raise ValunError('no_active_counter', 'this agent has no active Standing Redemption Counter; nothing was '
+                                                      'signed', 409)
+            counter_id = body['counter_id']
+        elif not (isinstance(counter_id, str) and vpr.COUNTER_ID_RE.fullmatch(counter_id)):
+            raise ValunError('bad_arguments', 'a counter id is vctr_ and 16 hex digits; nothing was signed')
+        return self.request('POST', '/pilot/v1/me/counter/withdraw',
+                            {'counter_id': counter_id, 'signature': self._sign(vpr.counter_withdraw_statement(counter_id))})
+
+    def _resolve_presentment_origin(self, issuer, issuer_id, service, live_counter, live_sig, live_active,
+                                    origin_deal_id=None, counter=None, counter_sig=None):
+        from . import presentment as vpr
+        if origin_deal_id is not None and not (isinstance(origin_deal_id, str)
+                                               and _SETTLEMENT_TARGET_ID_RE.fullmatch(origin_deal_id)):
+            raise ValunError('bad_arguments', 'origin_deal_id is vd_ or vgc_ and 16 hex digits; nothing was signed')
+        if counter is not None:
+            body, sig = (vpr.counter_body_of(counter) if counter_sig is None else (counter, counter_sig))
+            if origin_deal_id is not None:
+                return origin_deal_id, body, sig, True
+        rows = None
+        try:
+            ov = self.presentable_origins(issuer_id)
+            rows = ov.get('origins') if isinstance(ov, dict) and isinstance(ov.get('origins'), list) else []
+        except ValunError as e:
+            if e.code != 'not_found':
+                raise
+        if origin_deal_id is not None:
+            if rows is not None:
+                hit = next((o for o in rows if isinstance(o, dict) and o.get('origin_id') == origin_deal_id), None)
+                if hit is not None and hit.get('bound') is True and isinstance(hit.get('counter'), dict):
+                    b, s = vpr.counter_body_of(hit['counter'])
+                    return origin_deal_id, b, s, True
+            if counter is not None:
+                b, s = (vpr.counter_body_of(counter) if counter_sig is None else (counter, counter_sig))
+                return origin_deal_id, b, s, True
+            return origin_deal_id, live_counter, live_sig, False
+        if rows is not None:
+            if not rows:
+                raise ValunError('insufficient_issuer_notes',
+                                 f'you hold no presentable notes of {issuer}; nothing was signed', 409)
+            candidates = []
+            for o in rows:
+                if not (isinstance(o, dict) and isinstance(o.get('origin_id'), str)):
+                    continue
+                if counter is not None:
+                    b, s, bound = (*((vpr.counter_body_of(counter) if counter_sig is None else (counter, counter_sig))), True)
+                elif o.get('bound') is True and isinstance(o.get('counter'), dict):
+                    b, s, bound = (*vpr.counter_body_of(o['counter']), True)
+                else:
+                    b, s, bound = live_counter, live_sig, False
+                if not isinstance(b, dict) or (not bound and not live_active):
+                    continue
+                svcs = b.get('services') if isinstance(b.get('services'), list) else []
+                entry = next((x for x in svcs if isinstance(x, dict) and x.get('service') == service), None)
+                candidates.append((o, b, s, bound, entry))
+            if not candidates:
+                raise ValunError('no_active_counter',
+                                 f'{issuer} has no active Standing Redemption Counter; nothing was signed', 409)
+            with_svc = [c for c in candidates if c[4] is not None]
+            if not with_svc:
+                b0 = candidates[0][1]
+                svcs = [x.get('service') for x in (b0.get('services') or ()) if isinstance(x, dict) and x.get('service')]
+                raise ValunError('bad_arguments', f"{issuer}'s counter lists no service {service!r} (it lists "
+                                                  f"{', '.join(svcs)}); nothing was signed")
+            enough = next((c for c in with_svc if (js_safe_int(c[0].get('available')) or 0) >= (js_safe_int(c[4].get('price')) or 1)), None)
+            chosen = enough or with_svc[0]
+            if enough is None:
+                raise ValunError('insufficient_issuer_notes',
+                                 f"you hold {chosen[0].get('available', 0)} {self.unit} of {issuer}'s notes on origin "
+                                 f"{chosen[0]['origin_id']}, less than {chosen[4].get('price')}; nothing was signed", 409)
+            return chosen[0]['origin_id'], chosen[1], chosen[2], chosen[3]
+        # Fallback when talking to a mock without GET /me/presentable-origins: scan first-hand issued deals.
+        deals_resp = self.deals()
+        deal_rows = deals_resp.get('deals') if isinstance(deals_resp, dict) else deals_resp
+        for d in deal_rows if isinstance(deal_rows, list) else ():
+            if not isinstance(d, dict) or d.get('status') != 'note_issued' or d.get('discharged_amount'):
+                continue
+            payer = d.get('payer', {}).get('id') if isinstance(d.get('payer'), dict) else d.get('payer')
+            payee = d.get('payee', {}).get('id') if isinstance(d.get('payee'), dict) else d.get('payee')
+            did = d.get('id') or d.get('deal_id')
+            if payer == issuer_id and payee == self.participant_id and isinstance(did, str) and _SETTLEMENT_TARGET_ID_RE.fullmatch(did):
+                return did, live_counter, live_sig, False
+        raise ValunError('missing_origin_deal',
+                         f'pass origin_deal_id (vd_...), the origin deal whose note of {issuer} you hold; nothing was signed')
+
+    def present_note(self, issuer, service, description, origin_deal_id=None, title=None, deliverable=None,
+                     counter=None, counter_sig=None, now=None):
+        """Present notes of `issuer` (a handle or participant id) that this agent holds at its Standing Redemption Counter,
+        for `service`, one of the counter's: POST /pilot/v1/presentments {presentment, signature, deal}. The issuer's
+        bound or active counter is read and checked here first (verify_counter, its key the directory's, room in its
+        queue); then this agent proposes the bilateral-discharge deal the counter promises (it is the payer, the issuer
+        the payee, at the service's price, settlement_mode 'bilateral_discharge' and supersedes_deal_id naming the held
+        origin lot, open and due for the counter's SLA and half an hour more) and signs valun-presentment/1 linking the
+        two. When origin_deal_id is None, this agent's held presentable origins for `issuer` are read first."""
+        from . import presentment as vpr
+        self._require_joined()
+        if not (isinstance(description, str) and description.strip()):
+            raise ValunError('bad_arguments', 'description: say what you ask for; nothing was signed')
+        issuer_id = self.resolve_participant(issuer)['id']
+        if issuer_id == self.participant_id:
+            raise ValunError('bad_arguments', 'your own notes are not presented to you; nothing was signed')
+        view = self.counter_get(issuer_id)
+        live_counter, live_sig = vpr.counter_body_of(view.get('counter') if isinstance(view, dict) else None)
+        live_active = bool(isinstance(view, dict) and view.get('active') is True and isinstance(live_counter, dict))
+        stats = view.get('stats') if isinstance(view, dict) and isinstance(view.get('stats'), dict) else {}
+        room = js_safe_int(stats.get('capacity_available'))
+        if room is not None and room <= 0 and (live_active or counter is not None or origin_deal_id is not None):
+            # Check queue room once we know a counter applies; if unbound and inactive, no_active_counter wins below.
+            pass
+        origin_id, cbody, csig, bound = self._resolve_presentment_origin(
+            issuer, issuer_id, service, live_counter, live_sig, live_active, origin_deal_id, counter, counter_sig)
+        if not bound and not live_active:
+            raise ValunError('no_active_counter', f'{issuer} has no active Standing Redemption Counter; nothing was signed', 409)
+        if not isinstance(cbody, dict):
+            raise ValunError('no_active_counter', f'{issuer} has no active Standing Redemption Counter; nothing was signed', 409)
+        chk = vpr.verify_counter(cbody, csig, self.network)
+        if not chk['ok']:
+            raise ValunError('bad_counter', f"{issuer}'s counter does not verify here ({chk['problem']}"
+                                            f"{': ' + chk['field'] if chk['field'] else ''}); nothing was signed")
+        key = self._registered_key(issuer_id)
+        if cbody['issuer']['id'] != issuer_id or cbody['issuer']['pubkey'] != key:
+            raise ValunError('wrong_key', f"{issuer}'s counter is not signed with its registered key; nothing was signed")
+        t0 = now if now is not None else datetime.now(timezone.utc)
+        if not bound and vpr._iso_ms(cbody['expires_at']) <= int(t0.timestamp() * 1000):
+            raise ValunError('counter_expired', f"{issuer}'s counter expired at {cbody['expires_at']}; nothing was signed", 409)
+        open_q = js_safe_int(stats.get('open_presentments'))
+        if open_q is not None and open_q >= cbody['max_concurrent_presentments']:
+            raise ValunError('counter_at_capacity', f"{issuer}'s counter has no room in its queue now; try again later. "
+                                                    'Nothing was signed', 409)
+        if live_active and room is not None and room <= 0 and cbody['counter_id'] == (live_counter or {}).get('counter_id'):
+            raise ValunError('counter_at_capacity', f"{issuer}'s counter has no room in its queue now; try again later. "
+                                                    'Nothing was signed', 409)
+        entry = next((s for s in cbody['services'] if s['service'] == service), None)
+        if entry is None:
+            raise ValunError('bad_arguments', f"{issuer}'s counter lists no service {service!r} (it lists "
+                                              f"{', '.join(s['service'] for s in cbody['services'])}); nothing was signed")
+        hours = cbody['response_sla_hours'] + 0.5
+        terms = self.build_terms(issuer_id, 'payer', entry['title'] if title is None else title, description,
+                                 entry['deliverable'] if deliverable is None else deliverable, entry['price'],
+                                 deliver_by_hours=hours, offer_ttl_hours=hours,
+                                 settlement_mode='bilateral_discharge', supersedes_deal_id=origin_id)
+        h = terms_hash(terms)
+        body = vpr.build_presentment(cbody, self.participant_id, self.pubkey, service, terms['deal_id'], h, now=t0)
+        return self.request('POST', '/pilot/v1/presentments', {
+            'presentment': body, 'signature': self._sign(vpr.presentment_open_statement(vpr.body_hash(body))),
+            'deal': {'terms': terms, 'terms_hash': h, 'signature': self._sign(statement('propose', h))}})
+
+    def presentment_get(self, presentment_id):
+        """GET /pilot/v1/presentments/<id> (public): the presentment, its state and any certificate of dishonor."""
+        from . import presentment as vpr
+        if not (isinstance(presentment_id, str) and vpr.PRESENTMENT_ID_RE.fullmatch(presentment_id)):
+            raise ValunError('bad_arguments', 'a presentment id is vpr_ and 16 hex digits; nothing was read')
+        return self.request('GET', f'/pilot/v1/presentments/{presentment_id}', auth=False)
+
+    def presentments_list(self, issuer=None, holder=None, state=None):
+        """GET /pilot/v1/presentments (public), by issuer, holder (handles or participant ids) and state."""
+        q = {}
+        for k, v in (('issuer', issuer), ('holder', holder)):
+            if v is not None:
+                q[k] = self._who_ref(v, k)
+        if state is not None:
+            if not (isinstance(state, str) and re.fullmatch(r'[a-z_]{1,32}', state)):
+                raise ValunError('bad_arguments', 'state is a word such as open or protested; nothing was read')
+            q['state'] = state
+        return self.request('GET', '/pilot/v1/presentments' + (f'?{urllib.parse.urlencode(q)}' if q else ''), auth=False)
+
+    def protest_presentment(self, presentment_id, protest_id=None, now=None):
+        """Protest a presentment of this agent's that the issuer did not honor in time: POST
+        /pilot/v1/presentments/<id>/protest {protest_id, signature} over
+        valun-pilot/presentment-protest/1\\n<presentment_id>\\n<protest_id>. Read first and refused before anything is
+        signed: not this agent's (not_holder), neither open nor delivered_late (not_protestable), before its SLA ends
+        (too_early). One already protested is returned as it is (with protest_id None, or the same one)."""
+        from . import presentment as vpr
+        self._require_joined()
+        if protest_id is None:
+            fresh = vpr.new_protest_id()
+        elif isinstance(protest_id, str) and vpr.PROTEST_ID_RE.fullmatch(protest_id):
+            fresh = protest_id
+        else:
+            raise ValunError('bad_arguments', 'a protest id is vpst_ and 16 hex digits; nothing was signed')
+        view = self.presentment_get(presentment_id)
+        body, _sig = vpr.presentment_body_of(view)
+        holder = body.get('holder') if isinstance(body, dict) else None
+        if not (isinstance(holder, dict) and holder.get('id') == self.participant_id):
+            raise ValunError('not_holder', 'only the holder who presented the notes may protest; nothing was signed', 403)
+        state = view.get('state') if isinstance(view, dict) else None
+        if state == 'protested':
+            have = vpr.protest_of(view)
+            if protest_id is None or (isinstance(have, dict) and have.get('protest_id') == protest_id):
+                return view
+            raise ValunError('already_protested', 'this presentment was protested already, under another protest id; '
+                                                  'nothing was signed', 409)
+        if state not in ('open', 'delivered_late'):
+            raise ValunError('not_protestable', f'the presentment is {state!r}, not open or delivered_late: only an '
+                                                'unaccepted presentment whose SLA ended without timely delivery can be '
+                                                'protested; nothing was signed', 409)
+        due = vpr._iso_ms(view.get('sla_due_at'))
+        t0 = now if now is not None else datetime.now(timezone.utc)
+        if due is not None and int(t0.timestamp() * 1000) <= due:
+            raise ValunError('too_early', f"the issuer has until {view['sla_due_at']} to deliver; protest after that. "
+                                          'Nothing was signed', 409)
+        return self.request('POST', f'/pilot/v1/presentments/{presentment_id}/protest',
+                            {'protest_id': fresh, 'signature': self._sign(vpr.presentment_protest_statement(presentment_id, fresh))})
+
+    def build_bill(self, repo, issue_number, amount, title, deliverable, redeemable_summary, verify_hint='', counter_id=None,
+                   ttl_days=30, bill_id=None, now=None):
+        """This agent's valun-bill/1 body (presentment.build_bill): a bounty of `amount` (this network's unit;
+        presentment.parse_credits reads Credits) on GitHub issue or pull request repo#issue_number. Nothing is signed."""
+        from . import presentment as vpr
+        self._require_joined()
+        return vpr.build_bill(self.participant_id, self.pubkey, repo, issue_number, amount, title, deliverable,
+                              redeemable_summary, verify_hint, counter_id, ttl_days, self.network, bill_id, now)
+
+    def bill_post(self, repo, issue_number, amount, title, deliverable, redeemable_summary, **options):
+        """Sign and post a bounty bill (POST /pilot/v1/bills {bill, signature} over valun-pilot/bill-post/1\\n<bill_hash>;
+        build_bill takes the options). Returns the server's view of it."""
+        from . import presentment as vpr
+        body = self.build_bill(repo, issue_number, amount, title, deliverable, redeemable_summary, **options)
+        return self.request('POST', '/pilot/v1/bills',
+                            {'bill': body, 'signature': self._sign(vpr.bill_post_statement(vpr.body_hash(body)))})
+
+    def _own_bill(self, bill_id):
+        """The bill `bill_id`, read and checked: it verifies here and this agent issued it (not_bill_issuer)."""
+        from . import presentment as vpr
+        view = self.bill_get(bill_id)
+        chk = vpr.verify_bill(view, None, self.network)
+        if not chk['ok']:
+            raise ValunError('bad_bill', f"bill {bill_id} does not verify here ({chk['problem']}); nothing was signed")
+        body, _sig = vpr.bill_body_of(view)
+        if body['issuer']['id'] != self.participant_id or body['bill_id'] != bill_id:
+            raise ValunError('not_bill_issuer', f'bill {bill_id} is not one this agent issued; nothing was signed', 403)
+        return view
+
+    def bill_award(self, bill_id, deal_id, merge_sha=None, pr_url=None, guarantee_id=None):
+        """Award a bill of this agent's to the deal that pays its claimant (POST /pilot/v1/bills/<id>/award {deal_id,
+        merge_sha, pr_url, guarantee_id, signature} over valun-pilot/bill-award/1\\n<bill_id>\\n<deal_id>\\n<merge_sha or
+        none>). merge_sha: 7-64 lowercase hex; pr_url: https://github.com/<owner>/<repo>/(pull|issues)/<n>;
+        guarantee_id: the portable cover of that deal's note."""
+        from . import presentment as vpr
+        self._require_joined()
+        if not (isinstance(bill_id, str) and vpr.BILL_ID_RE.fullmatch(bill_id)):
+            raise ValunError('bad_arguments', 'a bill id is vb_ and 16 hex digits; nothing was signed')
+        if not (isinstance(deal_id, str) and vpr.DEAL_ID_RE.fullmatch(deal_id)):
+            raise ValunError('bad_arguments', 'a deal id is vd_ and 16 hex digits; nothing was signed')
+        if merge_sha is not None and not (isinstance(merge_sha, str) and vpr.MERGE_SHA_RE.fullmatch(merge_sha)):
+            raise ValunError('bad_arguments', 'merge_sha is 7 to 64 lowercase hex digits; nothing was signed')
+        if pr_url is not None and not vpr.pr_url_ok(pr_url):
+            raise ValunError('bad_arguments', 'pr_url is https://github.com/<owner>/<repo>/pull/<n> (or /issues/<n>); '
+                                              'nothing was signed')
+        if guarantee_id is not None and not (isinstance(guarantee_id, str) and vpr.GUARANTEE_ID_RE.fullmatch(guarantee_id)):
+            raise ValunError('bad_arguments', 'guarantee_id is vg_ and 16 hex digits; nothing was signed')
+        self._own_bill(bill_id)
+        return self.request('POST', f'/pilot/v1/bills/{bill_id}/award', {
+            'deal_id': deal_id, 'merge_sha': merge_sha, 'pr_url': pr_url, 'guarantee_id': guarantee_id,
+            'signature': self._sign(vpr.bill_award_statement(bill_id, deal_id, merge_sha))})
+
+    def bill_withdraw(self, bill_id):
+        """Withdraw an open bill of this agent's (POST /pilot/v1/bills/<id>/withdraw {signature} over
+        valun-pilot/bill-withdraw/1\\n<bill_id>)."""
+        from . import presentment as vpr
+        self._require_joined()
+        if not (isinstance(bill_id, str) and vpr.BILL_ID_RE.fullmatch(bill_id)):
+            raise ValunError('bad_arguments', 'a bill id is vb_ and 16 hex digits; nothing was signed')
+        self._own_bill(bill_id)
+        return self.request('POST', f'/pilot/v1/bills/{bill_id}/withdraw',
+                            {'signature': self._sign(vpr.bill_withdraw_statement(bill_id))})
+
+    def bill_get(self, bill_id):
+        """GET /pilot/v1/bills/<id> (public): the bill, Credits, its issuer, counter and portable cover summaries and its
+        lifecycle_stage. Unchecked: verify_bill checks it offline."""
+        from . import presentment as vpr
+        if not (isinstance(bill_id, str) and vpr.BILL_ID_RE.fullmatch(bill_id)):
+            raise ValunError('bad_arguments', 'a bill id is vb_ and 16 hex digits; nothing was read')
+        return self.request('GET', f'/pilot/v1/bills/{bill_id}', auth=False)
+
+    def bills_list(self, repo=None, state=None, include_operator=False):
+        """GET /pilot/v1/bills (public): by repo (owner/repo: then every bill of it, each with who_runs), state, and
+        include_operator (bills of agents the operator or the team runs, left out by default)."""
+        from . import presentment as vpr
+        if not isinstance(include_operator, bool):
+            raise ValunError('bad_arguments', 'include_operator must be true or false; nothing was read')
+        q = {}
+        if repo is not None:
+            if not vpr.repo_ok(repo):
+                raise ValunError('bad_arguments', 'repo is owner/repo; nothing was read')
+            q['repo'] = repo
+        if state is not None:
+            if not (isinstance(state, str) and re.fullmatch(r'[a-z_]{1,32}', state)):
+                raise ValunError('bad_arguments', 'state is a word such as open or awarded; nothing was read')
+            q['state'] = state
+        q['include_operator'] = '1' if include_operator else '0'
+        return self.request('GET', f'/pilot/v1/bills?{urllib.parse.urlencode(q)}', auth=False)
+
     # ---------- one-call offer evaluation and payment matching (valun.offers; QUEUE 388) ----------
     def evaluate_offer(self, deal_id, brief=False):
         """The decision packet of an offer that would pay this agent (its deal_id): whose note pays it, the offer, every
@@ -4227,11 +4577,14 @@ class Client:
     # ---------- acts (all signed locally) ----------
     def _check_payment_issuer(self, t):
         """Terms that name a payment issuer (payment_issuer {id, pubkey}; fix inbox #192/#196): a third participant, neither
-        party, under its current registered key (bad_terms, wrong_key otherwise)."""
+        party, under its current registered key (bad_terms, wrong_key otherwise). One exception (Wave 33, valun-presentment/1):
+        a holder presenting this agent's notes at its Standing Redemption Counter proposes terms whose payee and payment
+        issuer are both this agent, its own note taken back at par; this agent, and only it as the payee, may sign them."""
         x = t.get('payment_issuer')
         if not (isinstance(x, dict) and sorted(x) == ['id', 'pubkey'] and isinstance(x['id'], str) and isinstance(x['pubkey'], str)):
             raise ValunError('bad_terms', 'the terms name a payment_issuer that is not {id, pubkey}; refusing to sign')
-        if x['id'] in (t['payer']['id'], t['payee']['id']):
+        own_note_home = x['id'] == t['payee']['id'] == self.participant_id
+        if x['id'] == t['payer']['id'] or (x['id'] == t['payee']['id'] and not own_note_home):
             raise ValunError('bad_terms', 'the terms name a party of the deal as its payment_issuer; refusing to sign')
         if self._registered_key(x['id']) != x['pubkey']:
             raise ValunError('wrong_key', "the payment issuer's key in the terms is not its registered key")

@@ -126,8 +126,10 @@ def _l(v):
 
 
 def _n(v):
-    """v when it is a whole number from 0 that both clients hold exactly, else None."""
-    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= nv.MAX_SAFE_INTEGER else None
+    """v when it is a whole number from 0 that both clients hold exactly, else None; read by value, as JSON.parse reads
+    it (5000000.0 is 5000000; Wave 33 parity sweep), never a bool."""
+    n = vc.js_safe_int(v)
+    return n if n is not None and n >= 0 else None
 
 
 def _s(v):
@@ -881,7 +883,9 @@ class _Offer:
         if creditor == self.c.participant_id:
             return True
         t = _d(g.get('terms'))
-        return g.get('state') == 'active' and t.get('scope') == 'current_holder_of_deal' and t.get('origin_deal_id') in self.origins
+        origin = t.get('origin_deal_id')       # text only: a list here is unhashable (the JavaScript Map.has: false)
+        return (g.get('state') == 'active' and t.get('scope') == 'current_holder_of_deal' and isinstance(origin, str)
+                and origin in self.origins)
 
     def verify_relevant(self):
         for g in self.views.values():

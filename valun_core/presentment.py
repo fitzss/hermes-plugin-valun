@@ -1,0 +1,716 @@
+"""Wave 33 (valun 0.8.21; WIRE-SPEC sections 0-3): Credits, Standing Redemption Counters, presentments, certificates of
+dishonor and git-native bounty bills. Standard library only (the Hermes plugin's valun_core vendors it as it is); the
+JavaScript client's js/src/presentment.js is the same module, verdict for verdict and word for word, and
+spec/vectors/wave33.json (spec/vectors/generate_wave33.py) pins the two.
+
+Credits (section 0). A Credit is a display unit only: 1 Credit = CREDIT_SCALE (1,000,000) of the network's base unit
+(nanoERG on valun-testnet-1). Every signed body keeps exact whole base units; format_credits and parse_credits convert
+with integer arithmetic only, never a float.
+
+The signed bodies (each one exact set of keys, hashed as sha256 of its canonical JSON, signed with basis-schnorr over the
+UTF-8 bytes of a Valun statement):
+  valun-counter/1      an issuer's standing promise to take its own notes back at par for listed services, within an SLA
+                       and a queue size: valun-pilot/counter-publish/1\\n<counter_hash>; withdrawn with
+                       valun-pilot/counter-withdraw/1\\n<counter_id>.
+  valun-presentment/1  a holder presenting the issuer's notes at that counter, linked to the deal it proposes at the same
+                       time: valun-pilot/presentment-open/1\\n<presentment_hash> (the holder's key).
+  valun-protest/1      the server's certificate of a presentment the issuer did not honor in time, carrying the holder's
+                       signature over valun-pilot/presentment-protest/1\\n<presentment_id>\\n<protest_id>.
+  valun-bill/1         a bounty on a GitHub issue or pull request: valun-pilot/bill-post/1\\n<bill_hash>; awarded with
+                       valun-pilot/bill-award/1\\n<bill_id>\\n<deal_id>\\n<merge_sha or none>, withdrawn with
+                       valun-pilot/bill-withdraw/1\\n<bill_id>.
+
+The verifiers (verify_counter, verify_presentment, verify_protest, verify_bill) read no clock and send nothing: they say
+whether a body is of its protocol's form, which network it is signed for, and whether its signature is the named key
+over its statement. A signature shows what a key signed. It does not show that a counter is still active, that a holder
+held the notes it presented, that an issuer did not deliver, or that a bill was paid: those are the server's word.
+
+Numbers are read by value, as JSON.parse reads them (client.canonical_strict, the wave-31 decision): 5 and 5.0 are one
+JSON number, so both clients take an integral float as that integer, and never a bool (True is not 1 here). Text is
+refused when it holds a control, format (bidi, zero-width), surrogate, private-use or unassigned character, a line or
+paragraph separator, a noncharacter, or another Default_Ignorable_Code_Point (single line). Unassigned code points are
+not refused: which ones are unassigned depends on each runtime's Unicode version (Python 3.14 has 16.0, Node 24 has 17.0),
+so refusing them would make the two clients' verdicts differ (Wave 33 parity sweep). Identifiers are ASCII patterns, so
+no confusable letter can stand in one."""
+import re
+import secrets
+import unicodedata
+from datetime import datetime, timedelta, timezone
+
+from . import client as vc
+
+CREDIT_SCALE = 1_000_000
+# The server's per-deal cap (lib/pilot/core.mjs PRICE_CAP: pc(1000), 1000 PC-sized units of the network's scale), in base
+# units on valun-testnet-1: 1000 Credits.
+PRICE_CAP = 1_000 * CREDIT_SCALE
+MAX_SAFE_INTEGER = vc.MAX_SAFE_INTEGER
+CREDITS_TEXT_MAX = 32               # characters of a Credits amount parse_credits reads at most
+
+# The one honesty line of every public bill comment (gh.py's footer; the server's /bill/:id page says the same).
+HONESTY_FOOTNOTE = ('Signed locally with secp256k1; issued notes commit to a public cryptographic state tree (no wallet, '
+                    'seed phrase, or gas needed to sign or verify). On valun-testnet-1, credits and test reserves carry no '
+                    'real-money value.')
+
+COUNTER_PROTOCOL = 'valun-counter/1'
+PRESENTMENT_PROTOCOL = 'valun-presentment/1'
+PROTEST_PROTOCOL = 'valun-protest/1'
+BILL_PROTOCOL = 'valun-bill/1'
+
+COUNTER_FIELDS = ('protocol', 'network', 'counter_id', 'issuer', 'services', 'accepts_own_notes_at_par',
+                  'response_sla_hours', 'max_concurrent_presentments', 'created_at', 'expires_at')
+COUNTER_SERVICE_FIELDS = ('deliverable', 'price', 'service', 'title', 'unit')
+PRESENTMENT_FIELDS = ('protocol', 'network', 'presentment_id', 'counter_id', 'counter_hash', 'issuer', 'holder', 'service',
+                      'amount', 'unit', 'deal_id', 'deal_terms_hash', 'created_at')
+PROTEST_FIELDS = ('protocol', 'network', 'protest_id', 'presentment_id', 'counter_id', 'deal_id', 'issuer', 'holder',
+                  'amount', 'unit', 'sla_due_at', 'protested_at', 'holder_signature')
+BILL_FIELDS = ('protocol', 'network', 'bill_id', 'issuer', 'repo', 'issue_number', 'title', 'deliverable', 'verify_hint',
+               'amount', 'unit', 'counter_id', 'redeemable_summary', 'created_at', 'expires_at')
+
+COUNTER_SERVICES_MAX = 10
+COUNTER_SLA_HOURS_MAX = 168
+COUNTER_CONCURRENT_MAX = 20
+MAX_TTL_DAYS = 90
+MAX_TTL_MS = MAX_TTL_DAYS * 86_400_000
+ISSUE_NUMBER_MAX = 10_000_000
+# Text fields: (least, most) characters (code points); every one is a single line of safe text.
+COUNTER_TEXT = {'title': (1, 120), 'deliverable': (1, 300)}
+BILL_TEXT = {'title': (1, 140), 'deliverable': (1, 500), 'verify_hint': (0, 300), 'redeemable_summary': (1, 280)}
+
+COUNTER_ID_RE = re.compile(r'vctr_[0-9a-f]{16}')
+PRESENTMENT_ID_RE = re.compile(r'vpr_[0-9a-f]{16}')
+PROTEST_ID_RE = re.compile(r'vpst_[0-9a-f]{16}')
+BILL_ID_RE = re.compile(r'vb_[0-9a-f]{16}')
+DEAL_ID_RE = re.compile(r'vd_[0-9a-f]{16}')
+GUARANTEE_ID_RE = re.compile(r'vg_[0-9a-f]{16}')
+PARTICIPANT_ID_RE = re.compile(r'vp_[0-9a-f]{12}')
+HANDLE_RE = re.compile(r'[a-z][a-z0-9_-]{2,23}')
+SERVICE_SLUG_RE = re.compile(r'[a-z0-9][a-z0-9_-]{1,39}')
+HEX64_RE = re.compile(r'[0-9a-f]{64}')
+MERGE_SHA_RE = re.compile(r'[0-9a-f]{7,64}')
+REPO_RE = re.compile(r'([A-Za-z0-9_.-]{1,39})/([A-Za-z0-9_.-]{1,100})')
+PR_URL_RE = re.compile(r'https://github\.com/([A-Za-z0-9_.-]{1,39})/([A-Za-z0-9_.-]{1,100})/(pull|issues)/([1-9][0-9]{0,9})')
+_CREDITS_RE = re.compile(r'(0|[1-9][0-9]*)(?:\.([0-9]+))?')
+_LINE_BREAKS = (0x2028, 0x2029)
+# The general categories refused in signed text: control, format, surrogate, private use. Never Cn (unassigned): the
+# runtimes' Unicode versions differ, so it would split the verdicts (module docstring).
+_UNSAFE_CATEGORIES = ('Cc', 'Cf', 'Cs', 'Co')
+
+# The verdicts' codes, each with its problem (js/src/presentment.js PROBLEMS gives the same words).
+PROBLEMS = {'missing_field': 'a signed field is missing',
+            'unknown_field': 'it has a field its protocol does not sign',
+            'wrong_protocol': 'it is not of the protocol expected',
+            'wrong_network': 'it is signed for another network than the one expected, or for no network this client knows',
+            'bad_field': 'a signed field is not of its form',
+            'bad_time': 'its times are not of their form or order',
+            'unhashable': 'it cannot be hashed',
+            'counter_mismatch': 'it does not match the counter it names',
+            'presentment_mismatch': 'it does not match the presentment it names',
+            'bad_signature': 'its signature is not the named key over its statement'}
+
+
+class CreditsError(ValueError):
+    """A Credits amount parse_credits refuses: code bad_type, bad_number, bad_format, too_many_decimals, negative, zero or
+    too_large."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+# ---------- Credits (section 0) ----------
+def format_credits(n):
+    """A whole number of base units as people read it in Credits: 1_000_000 -> '1 Credit', 5_000_000 -> '5 Credits',
+    900_000 -> '0.9 Credits', 2_750_000 -> '2.75 Credits', 0 -> '0 Credits'. Integer arithmetic only. TypeError for a
+    bool or anything but a whole number from 0 to 2^53 - 1 (read by value: 5.0 is 5)."""
+    v = vc.js_safe_int(n)
+    if v is None or v < 0:
+        raise TypeError('format_credits takes a whole number of base units from 0 to 2^53 - 1')
+    whole, frac = divmod(v, CREDIT_SCALE)
+    text = str(whole) if frac == 0 else f'{whole}.{frac:06d}'.rstrip('0')
+    return f"{text} {'Credit' if v == CREDIT_SCALE else 'Credits'}"
+
+
+def parse_credits(value):
+    """A Credits amount as base units, exactly: an int (5 is 5 Credits) or a decimal string ('5', '0.9', '2.50') with at most
+    6 decimals, from 1 base unit to PRICE_CAP. Refused (CreditsError, its code): a bool or anything but a number or text
+    (bad_type); a number that is not a safe whole number, NaN or an infinity (bad_number); text that is not plain decimal
+    digits (scientific notation, signs, spaces, NaN, Infinity, '.5', '5.', '05': bad_format); more than 6 decimals
+    (too_many_decimals); a negative amount (negative); zero (zero); more than PRICE_CAP (too_large)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise CreditsError('bad_type', 'a Credits amount is a whole number or decimal text such as "5" or "0.9"')
+    if not isinstance(value, str):
+        n = vc.js_safe_int(value)
+        if n is None:
+            raise CreditsError('bad_number', 'a Credits amount given as a number must be a whole number; write decimals as '
+                                             'text ("0.9")')
+        units = n * CREDIT_SCALE
+    else:
+        if len(value) > CREDITS_TEXT_MAX:
+            raise CreditsError('bad_format', f'a Credits amount is at most {CREDITS_TEXT_MAX} characters')
+        negative = value.startswith('-')
+        m = _CREDITS_RE.fullmatch(value[1:] if negative else value)
+        if m is None:
+            raise CreditsError('bad_format', 'a Credits amount is plain decimal digits, such as 5, 0.9 or 2.50')
+        if m.group(2) is not None and len(m.group(2)) > 6:
+            raise CreditsError('too_many_decimals', 'a Credits amount has at most 6 decimals (1 base unit is 0.000001 '
+                                                    'Credits)')
+        units = int(m.group(1)) * CREDIT_SCALE + int((m.group(2) or '').ljust(6, '0'))
+        if negative:
+            units = -units
+    if units < 0:
+        raise CreditsError('negative', 'a Credits amount is positive')
+    if units == 0:
+        raise CreditsError('zero', 'a Credits amount is at least 0.000001 Credits (1 base unit)')
+    if units > PRICE_CAP:
+        raise CreditsError('too_large', f'a Credits amount is at most {format_credits(PRICE_CAP)} (the network\'s per-deal '
+                                        'cap)')
+    return units
+
+
+# ---------- statements ----------
+def counter_publish_statement(counter_hash):
+    return vc.statement('counter-publish', counter_hash)
+
+
+def counter_withdraw_statement(counter_id):
+    return vc.statement('counter-withdraw', counter_id)
+
+
+def presentment_open_statement(presentment_hash):
+    return vc.statement('presentment-open', presentment_hash)
+
+
+def presentment_protest_statement(presentment_id, protest_id):
+    return vc.statement('presentment-protest', presentment_id, protest_id)
+
+
+def bill_post_statement(bill_hash):
+    return vc.statement('bill-post', bill_hash)
+
+
+def bill_award_statement(bill_id, deal_id, merge_sha=None):
+    """merge_sha: 7 to 64 lowercase hex, or None (written 'none')."""
+    return vc.statement('bill-award', bill_id, deal_id, 'none' if merge_sha is None else merge_sha)
+
+
+def bill_withdraw_statement(bill_id):
+    return vc.statement('bill-withdraw', bill_id)
+
+
+def body_hash(body):
+    """sha256 of a body's canonical JSON (client.canonical_strict: the one domain both clients hash alike; the server's
+    canonical() writes the same bytes for every body of these protocols). ValunError bad_terms when it cannot be hashed."""
+    return vc.sha256_hex(vc.canonical_strict(body))
+
+
+counter_hash = body_hash
+presentment_hash = body_hash
+bill_hash = body_hash
+
+
+# ---------- the shape of each field ----------
+def _int_in(v, lo, hi):
+    n = vc.js_safe_int(v)
+    return n is not None and lo <= n <= hi
+
+
+def _matches(rx, v):
+    return isinstance(v, str) and rx.fullmatch(v) is not None
+
+
+def _ignorable(cp):
+    return any(lo <= cp <= hi for lo, hi in vc._IGNORABLE)
+
+
+def noncharacter(cp):
+    """Is code point `cp` one of Unicode's 66 noncharacters (U+FDD0..U+FDEF, and U+xFFFE and U+xFFFF of every plane)?
+    A fixed set, the same in every Unicode version."""
+    return 0xFDD0 <= cp <= 0xFDEF or (cp & 0xFFFE) == 0xFFFE
+
+
+def unsafe_char(ch):
+    """Is `ch` refused in signed text: a control, format, surrogate or private-use character, a line or paragraph
+    separator, a noncharacter or another Default_Ignorable_Code_Point? Version-independent (never Cn)."""
+    cp = ord(ch)
+    return (cp in _LINE_BREAKS or unicodedata.category(ch) in _UNSAFE_CATEGORIES or noncharacter(cp) or _ignorable(cp))
+
+
+def safe_line(v, lo, hi):
+    """Is `v` one line of safe text of lo to hi characters (code points), not blank unless it may be empty?"""
+    if not isinstance(v, str) or not lo <= len(v) <= hi:
+        return False
+    if v and not v.strip():
+        return False
+    return not any(unsafe_char(ch) for ch in v)
+
+
+def _party_ok(v):
+    return (isinstance(v, dict) and len(v) == 2 and 'id' in v and 'pubkey' in v
+            and _matches(PARTICIPANT_ID_RE, v['id']) and vc._is_pubkey(v['pubkey']))
+
+
+def repo_ok(v):
+    """Is `v` a GitHub owner/repo (^[A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100}$), neither part . or ..?"""
+    m = REPO_RE.fullmatch(v) if isinstance(v, str) else None
+    return m is not None and m.group(1) not in ('.', '..') and m.group(2) not in ('.', '..')
+
+
+def pr_url_ok(v):
+    """Is `v` https://github.com/<owner>/<repo>/(pull|issues)/<n>, exactly (no query, fragment or other host)?"""
+    m = PR_URL_RE.fullmatch(v) if isinstance(v, str) else None
+    return m is not None and repo_ok(f'{m.group(1)}/{m.group(2)}')
+
+
+def _iso_ms(v):
+    return vc._iso_to_ms(v) if isinstance(v, str) else None
+
+
+def _utf16_first(keys):
+    return min(keys, key=vc._utf16_order)
+
+
+def _verdict(code, field=None, hash_key=None, h=None, body=None, **extra):
+    text = lambda v: v if isinstance(v, str) else None  # noqa: E731 - the signed domain, when it is text
+    out = {'ok': code is None, 'code': code, 'field': field}
+    if hash_key:
+        out[hash_key] = h
+    out.update(extra)
+    out.update({'network': text(body.get('network')) if isinstance(body, dict) else None,
+                'protocol': text(body.get('protocol')) if isinstance(body, dict) else None,
+                'problem': PROBLEMS.get(code)})
+    return out
+
+
+class _Refused(Exception):
+    def __init__(self, code, field=None):
+        super().__init__(code)
+        self.code, self.field = code, field
+
+
+def _fields(body, fields, protocol, expected_network, exact=True):
+    """The checks every body starts with, in order: an object; the network expected (RT32-08: a valid signature over
+    another network's body is a replay, never a pass); its keys (missing ones by protocol order, unknown ones by UTF-16
+    order); its protocol; a network this client knows. Returns the unit of that network."""
+    if not isinstance(body, dict):
+        raise _Refused('missing_field')
+    net = body.get('network')
+    if expected_network and isinstance(net, str) and net != expected_network:
+        raise _Refused('wrong_network', 'network')
+    for k in fields:
+        if k not in body:
+            raise _Refused('missing_field', k)
+    if exact:
+        extra = [k for k in body if k not in fields]
+        if extra:
+            raise _Refused('unknown_field', _utf16_first(extra))
+    if body['protocol'] != protocol:
+        raise _Refused('wrong_protocol', 'protocol')
+    if not isinstance(net, str) or net not in vc.NETWORKS:
+        raise _Refused('wrong_network', 'network')
+    return vc.NETWORKS[net]['unit']
+
+
+def _check_times(body, start, end):
+    a, b = _iso_ms(body[start]), _iso_ms(body[end])
+    if a is None:
+        raise _Refused('bad_time', start)
+    if b is None:
+        raise _Refused('bad_time', end)
+    if b <= a or b - a > MAX_TTL_MS:
+        raise _Refused('bad_time', end)
+
+
+def check_counter(body, expected_network=None):
+    """Refuse (_Refused) a valun-counter/1 body that is not of its form (WIRE-SPEC 1.1)."""
+    unit = _fields(body, COUNTER_FIELDS, COUNTER_PROTOCOL, expected_network)
+    if not _matches(COUNTER_ID_RE, body['counter_id']):
+        raise _Refused('bad_field', 'counter_id')
+    if not _party_ok(body['issuer']):
+        raise _Refused('bad_field', 'issuer')
+    services = body['services']
+    if not isinstance(services, list) or not 1 <= len(services) <= COUNTER_SERVICES_MAX:
+        raise _Refused('bad_field', 'services')
+    seen = set()
+    for i, s in enumerate(services):
+        where = f'services[{i}]'
+        if not isinstance(s, dict):
+            raise _Refused('bad_field', where)
+        for k in COUNTER_SERVICE_FIELDS:
+            if k not in s:
+                raise _Refused('missing_field', f'{where}.{k}')
+        extra = [k for k in s if k not in COUNTER_SERVICE_FIELDS]
+        if extra:
+            raise _Refused('unknown_field', f'{where}.{_utf16_first(extra)}')
+        if not _matches(SERVICE_SLUG_RE, s['service']) or s['service'] in seen:
+            raise _Refused('bad_field', f'{where}.service')
+        seen.add(s['service'])
+        for k, (lo, hi) in COUNTER_TEXT.items():
+            if not safe_line(s[k], lo, hi):
+                raise _Refused('bad_field', f'{where}.{k}')
+        if not _int_in(s['price'], 1, PRICE_CAP):
+            raise _Refused('bad_field', f'{where}.price')
+        if s['unit'] != unit:
+            raise _Refused('bad_field', f'{where}.unit')
+    if body['accepts_own_notes_at_par'] is not True:
+        raise _Refused('bad_field', 'accepts_own_notes_at_par')
+    if not _int_in(body['response_sla_hours'], 1, COUNTER_SLA_HOURS_MAX):
+        raise _Refused('bad_field', 'response_sla_hours')
+    if not _int_in(body['max_concurrent_presentments'], 1, COUNTER_CONCURRENT_MAX):
+        raise _Refused('bad_field', 'max_concurrent_presentments')
+    _check_times(body, 'created_at', 'expires_at')
+
+
+def check_presentment(body, expected_network=None):
+    """Refuse (_Refused) a valun-presentment/1 body that is not of its form (WIRE-SPEC 2.1)."""
+    unit = _fields(body, PRESENTMENT_FIELDS, PRESENTMENT_PROTOCOL, expected_network)
+    for k, rx in (('presentment_id', PRESENTMENT_ID_RE), ('counter_id', COUNTER_ID_RE), ('counter_hash', HEX64_RE)):
+        if not _matches(rx, body[k]):
+            raise _Refused('bad_field', k)
+    for k in ('issuer', 'holder'):
+        if not _party_ok(body[k]):
+            raise _Refused('bad_field', k)
+    if body['holder']['id'] == body['issuer']['id']:
+        raise _Refused('bad_field', 'holder')
+    if not _matches(SERVICE_SLUG_RE, body['service']):
+        raise _Refused('bad_field', 'service')
+    if not _int_in(body['amount'], 1, PRICE_CAP):
+        raise _Refused('bad_field', 'amount')
+    if body['unit'] != unit:
+        raise _Refused('bad_field', 'unit')
+    for k, rx in (('deal_id', DEAL_ID_RE), ('deal_terms_hash', HEX64_RE)):
+        if not _matches(rx, body[k]):
+            raise _Refused('bad_field', k)
+    if _iso_ms(body['created_at']) is None:
+        raise _Refused('bad_time', 'created_at')
+
+
+def check_protest(body, expected_network=None):
+    """Refuse (_Refused) a valun-protest/1 certificate that is not of its form (WIRE-SPEC 2.3 item 3). Keys beyond the
+    certificate's are left alone: the holder's signature covers only its ids."""
+    unit = _fields(body, PROTEST_FIELDS, PROTEST_PROTOCOL, expected_network, exact=False)
+    for k, rx in (('protest_id', PROTEST_ID_RE), ('presentment_id', PRESENTMENT_ID_RE), ('counter_id', COUNTER_ID_RE),
+                  ('deal_id', DEAL_ID_RE)):
+        if not _matches(rx, body[k]):
+            raise _Refused('bad_field', k)
+    for k in ('issuer', 'holder'):
+        if not _party_ok(body[k]):
+            raise _Refused('bad_field', k)
+    if body['holder']['id'] == body['issuer']['id']:
+        raise _Refused('bad_field', 'holder')
+    if not _int_in(body['amount'], 1, PRICE_CAP):
+        raise _Refused('bad_field', 'amount')
+    if body['unit'] != unit:
+        raise _Refused('bad_field', 'unit')
+    due, at = _iso_ms(body['sla_due_at']), _iso_ms(body['protested_at'])
+    if due is None:
+        raise _Refused('bad_time', 'sla_due_at')
+    if at is None or at <= due:
+        raise _Refused('bad_time', 'protested_at')
+
+
+def check_bill(body, expected_network=None):
+    """Refuse (_Refused) a valun-bill/1 body that is not of its form (WIRE-SPEC 3.1)."""
+    unit = _fields(body, BILL_FIELDS, BILL_PROTOCOL, expected_network)
+    if not _matches(BILL_ID_RE, body['bill_id']):
+        raise _Refused('bad_field', 'bill_id')
+    if not _party_ok(body['issuer']):
+        raise _Refused('bad_field', 'issuer')
+    if not repo_ok(body['repo']):
+        raise _Refused('bad_field', 'repo')
+    if not _int_in(body['issue_number'], 1, ISSUE_NUMBER_MAX):
+        raise _Refused('bad_field', 'issue_number')
+    for k in ('title', 'deliverable', 'verify_hint'):
+        lo, hi = BILL_TEXT[k]
+        if not safe_line(body[k], lo, hi):
+            raise _Refused('bad_field', k)
+    if not _int_in(body['amount'], 1, PRICE_CAP):
+        raise _Refused('bad_field', 'amount')
+    if body['unit'] != unit:
+        raise _Refused('bad_field', 'unit')
+    if body['counter_id'] is not None and not _matches(COUNTER_ID_RE, body['counter_id']):
+        raise _Refused('bad_field', 'counter_id')
+    lo, hi = BILL_TEXT['redeemable_summary']
+    if not safe_line(body['redeemable_summary'], lo, hi):
+        raise _Refused('bad_field', 'redeemable_summary')
+    _check_times(body, 'created_at', 'expires_at')
+
+
+def _expected(expected_network):
+    if expected_network is not None and not isinstance(expected_network, str):
+        raise TypeError('expected_network is the name of the network the body must be signed for')
+    return expected_network or None
+
+
+def _hashed(body):
+    try:
+        return body_hash(body)
+    except vc.ValunError:
+        raise _Refused('unhashable') from None
+
+
+# ---------- the verifiers ----------
+def verify_counter(counter, signature, expected_network=None):
+    """Check a valun-counter/1 body and its issuer's signature offline: {ok, code, field, counter_hash, network, protocol,
+    problem}. code: missing_field, unknown_field, wrong_protocol, wrong_network, bad_field, bad_time, unhashable,
+    bad_signature (field: which one, when one is to blame). expected_network: the network it must be signed for (None or
+    '': any this client knows). TypeError for an expected_network that is not text. js/src/presentment.js verifyCounter
+    gives the same verdict, field for field."""
+    expected = _expected(expected_network)
+    try:
+        check_counter(counter, expected)
+        h = _hashed(counter)
+    except _Refused as r:
+        return _verdict(r.code, r.field, 'counter_hash', None, counter)
+    if not vc._text_signed(counter['issuer']['pubkey'], counter_publish_statement(h), signature):
+        return _verdict('bad_signature', 'signature', 'counter_hash', h, counter)
+    return _verdict(None, None, 'counter_hash', h, counter)
+
+
+def _counter_mismatch(presentment, counter):
+    """The first field in which `presentment` does not match `counter` (a valun-counter/1 body), or None."""
+    try:
+        check_counter(counter)
+        h = _hashed(counter)
+    except _Refused:
+        return 'counter'
+    if presentment['counter_hash'] != h:
+        return 'counter_hash'
+    if presentment['counter_id'] != counter['counter_id']:
+        return 'counter_id'
+    if presentment['network'] != counter['network']:
+        return 'network'
+    if presentment['issuer'] != counter['issuer']:
+        return 'issuer'
+    entry = next((s for s in counter['services'] if s['service'] == presentment['service']), None)
+    if entry is None:
+        return 'service'
+    if vc.js_safe_int(entry['price']) != vc.js_safe_int(presentment['amount']):
+        return 'amount'
+    return None
+
+
+def verify_presentment(presentment, signature, expected_network=None, counter=None):
+    """Check a valun-presentment/1 body and its holder's signature offline: {ok, code, field, presentment_hash, network,
+    protocol, problem}; the codes of verify_counter, and counter_mismatch when `counter` (the valun-counter/1 body it
+    presents at) is given and it does not name that counter, its issuer, one of its services at that service's price, or
+    its network. js/src/presentment.js verifyPresentment gives the same verdict."""
+    expected = _expected(expected_network)
+    try:
+        check_presentment(presentment, expected)
+        h = _hashed(presentment)
+    except _Refused as r:
+        return _verdict(r.code, r.field, 'presentment_hash', None, presentment)
+    if counter is not None:
+        where = _counter_mismatch(presentment, counter)
+        if where is not None:
+            return _verdict('counter_mismatch', where, 'presentment_hash', h, presentment)
+    if not vc._text_signed(presentment['holder']['pubkey'], presentment_open_statement(h), signature):
+        return _verdict('bad_signature', 'signature', 'presentment_hash', h, presentment)
+    return _verdict(None, None, 'presentment_hash', h, presentment)
+
+
+PROTEST_BINDS = ('network', 'presentment_id', 'counter_id', 'deal_id', 'issuer', 'holder', 'amount', 'unit')
+
+
+def verify_protest(protest, expected_network=None, presentment=None):
+    """Check a valun-protest/1 certificate offline: {ok, code, field, protest_id, presentment_id, network, protocol,
+    problem}: its form, protested_at after sla_due_at, and the holder's signature over
+    valun-pilot/presentment-protest/1\\n<presentment_id>\\n<protest_id> (holder_signature). With `presentment` (the
+    valun-presentment/1 body it protests), presentment_mismatch when the two name other ids, parties, amount, unit or
+    network. It proves the holder protested; that the issuer did not deliver in time is the server's word.
+    js/src/presentment.js verifyProtest gives the same verdict."""
+    expected = _expected(expected_network)
+
+    def ids(p):
+        ok = isinstance(p, dict)
+        return {'protest_id': p.get('protest_id') if ok and _matches(PROTEST_ID_RE, p.get('protest_id')) else None,
+                'presentment_id': p.get('presentment_id') if ok and _matches(PRESENTMENT_ID_RE, p.get('presentment_id')) else None}
+    try:
+        check_protest(protest, expected)
+    except _Refused as r:
+        return _verdict(r.code, r.field, body=protest, **ids(protest))
+    if presentment is not None:
+        try:
+            check_presentment(presentment)
+        except _Refused:
+            return _verdict('presentment_mismatch', 'presentment', body=protest, **ids(protest))
+        for k in PROTEST_BINDS:
+            a, b = protest[k], presentment[k]
+            same = vc.js_safe_int(a) == vc.js_safe_int(b) if k == 'amount' else a == b
+            if not same:
+                return _verdict('presentment_mismatch', k, body=protest, **ids(protest))
+    text = presentment_protest_statement(protest['presentment_id'], protest['protest_id'])
+    if not vc._text_signed(protest['holder']['pubkey'], text, protest['holder_signature']):
+        return _verdict('bad_signature', 'holder_signature', body=protest, **ids(protest))
+    return _verdict(None, body=protest, **ids(protest))
+
+
+def verify_bill(bill, signature=None, expected_network=None):
+    """Check a valun-bill/1 body and its issuer's signature offline: {ok, code, field, bill_hash, network, protocol,
+    problem}, with verify_counter's codes. `bill` is the body, or (signature None) a bill view or bundle that holds one
+    (bill_body_of: {bill, signature}, {body, signature}, or the signed fields beside its signature). It proves who signed
+    which bounty; whether it is open, awarded or paid is the server's word (lifecycle_stage). js/src/presentment.js
+    verifyBill gives the same verdict."""
+    expected = _expected(expected_network)
+    if signature is None:
+        body, signature = bill_body_of(bill)
+    else:
+        body = bill
+    try:
+        check_bill(body, expected)
+        h = _hashed(body)
+    except _Refused as r:
+        return _verdict(r.code, r.field, 'bill_hash', None, body)
+    if not vc._text_signed(body['issuer']['pubkey'], bill_post_statement(h), signature):
+        return _verdict('bad_signature', 'signature', 'bill_hash', h, body)
+    return _verdict(None, None, 'bill_hash', h, body)
+
+
+# ---------- signed bodies inside the server's views ----------
+def _body_of(view, nested, fields, id_key, sig_keys):
+    """(body, signature) of a view: view[nested] or view['body'] when it is an object, else the view's own signed fields
+    (id_key read from 'id' when the view has no id_key); the signature from the first of sig_keys the view holds as text.
+    (None, None) for anything but an object."""
+    if not isinstance(view, dict):
+        return None, None
+    sig = next((view[k] for k in sig_keys if isinstance(view.get(k), str)), None)
+    for k in (nested, 'body'):
+        if isinstance(view.get(k), dict):
+            return view[k], sig
+    body = {k: view[k] for k in fields if k in view}
+    if id_key not in body and 'id' in view:
+        body[id_key] = view['id']
+    return {k: body[k] for k in fields if k in body}, sig
+
+
+def counter_body_of(view):
+    """(valun-counter/1 body, signature) of a counter as the server shows it: GET /participants/{id}/counter's `counter`,
+    a {counter, signature} bundle, or the body's own fields beside its signature."""
+    return _body_of(view, 'counter', COUNTER_FIELDS, 'counter_id', ('signature', 'issuer_signature'))
+
+
+def presentment_body_of(view):
+    """(valun-presentment/1 body, holder signature) of a presentment view or {presentment, signature} bundle."""
+    return _body_of(view, 'presentment', PRESENTMENT_FIELDS, 'presentment_id',
+                    ('signature', 'holder_signature', 'presentment_signature'))
+
+
+def bill_body_of(view):
+    """(valun-bill/1 body, issuer signature) of a bill view (GET /bills/{id}) or {bill, signature} bundle."""
+    return _body_of(view, 'bill', BILL_FIELDS, 'bill_id', ('signature', 'issuer_signature', 'bill_signature'))
+
+
+def protest_of(view):
+    """The valun-protest/1 certificate a presentment view carries (its `protest`), or the view itself when it is one."""
+    if isinstance(view, dict) and isinstance(view.get('protest'), dict):
+        return view['protest']
+    return view if isinstance(view, dict) and view.get('protocol') == PROTEST_PROTOCOL else None
+
+
+# ---------- building bodies (nothing is signed here) ----------
+def _iso(dt):
+    return dt.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z')
+
+
+def _now(now):
+    return now if now is not None else datetime.now(timezone.utc)
+
+
+def _refuse(r, what):
+    raise vc.ValunError('bad_arguments', f"{what}: {r.field or 'the body'} is not valid ({PROBLEMS[r.code]}); nothing was "
+                                         'signed', extra={'field': r.field, 'reason': r.code})
+
+
+def _strict_int(v):
+    """A whole number as a Python caller passes one: an int, never a bool or a float."""
+    return type(v) is int
+
+
+def counter_service(service, title, deliverable, price, unit='nanoERG'):
+    """One entry of a counter's services, keys in the order the server lists them."""
+    return {'deliverable': deliverable, 'price': price, 'service': service, 'title': title, 'unit': unit}
+
+
+def build_counter(issuer_id, issuer_pubkey, services, response_sla_hours=24, max_concurrent_presentments=5, ttl_days=30,
+                  network=vc.TESTNET, counter_id=None, now=None):
+    """A valun-counter/1 body, checked as verify_counter checks it (ValunError bad_arguments, naming the field, otherwise).
+    services: entries {service, title, deliverable, price} (price in base units; unit added), or counter_service()
+    entries. ttl_days: 1 to 90. Nothing is signed."""
+    unit = vc.network_of(network)['unit']
+    entries = []
+    for s in services if isinstance(services, (list, tuple)) else ():
+        if not isinstance(s, dict):
+            raise vc.ValunError('bad_arguments', 'each service is {service, title, deliverable, price}; nothing was signed')
+        if not _strict_int(s.get('price')):
+            raise vc.ValunError('bad_arguments', 'each service price is a whole number of base units; nothing was signed')
+        entries.append(counter_service(s.get('service'), s.get('title'), s.get('deliverable'), s.get('price'),
+                                       s.get('unit', unit)))
+    for name, v in (('response_sla_hours', response_sla_hours), ('max_concurrent_presentments', max_concurrent_presentments),
+                    ('ttl_days', ttl_days)):
+        if not _strict_int(v):
+            raise vc.ValunError('bad_arguments', f'{name} is a whole number; nothing was signed')
+    if not 1 <= ttl_days <= MAX_TTL_DAYS:
+        raise vc.ValunError('bad_arguments', f'ttl_days is 1 to {MAX_TTL_DAYS}; nothing was signed')
+    t0 = _now(now)
+    body = {'protocol': COUNTER_PROTOCOL, 'network': network,
+            'counter_id': counter_id if counter_id is not None else 'vctr_' + secrets.token_hex(8),
+            'issuer': {'id': issuer_id, 'pubkey': issuer_pubkey}, 'services': entries, 'accepts_own_notes_at_par': True,
+            'response_sla_hours': response_sla_hours, 'max_concurrent_presentments': max_concurrent_presentments,
+            'created_at': _iso(t0), 'expires_at': _iso(t0 + timedelta(days=ttl_days))}
+    try:
+        check_counter(body, network)
+    except _Refused as r:
+        _refuse(r, 'the counter')
+    return body
+
+
+def build_presentment(counter, holder_id, holder_pubkey, service, deal_id, deal_terms_hash, presentment_id=None, now=None):
+    """A valun-presentment/1 body at `counter` (a valun-counter/1 body, checked), for `service` at that service's price,
+    linked to the deal the holder proposes with it. ValunError bad_arguments when it is not of its form. Nothing is
+    signed."""
+    try:
+        check_counter(counter)
+    except _Refused as r:
+        _refuse(r, 'the counter')
+    entry = next((s for s in counter['services'] if s['service'] == service), None)
+    if entry is None:
+        raise vc.ValunError('bad_arguments', f"the counter lists no service {service!r} (it lists "
+                                             f"{', '.join(s['service'] for s in counter['services'])}); nothing was signed")
+    body = {'protocol': PRESENTMENT_PROTOCOL, 'network': counter['network'],
+            'presentment_id': presentment_id if presentment_id is not None else 'vpr_' + secrets.token_hex(8),
+            'counter_id': counter['counter_id'], 'counter_hash': body_hash(counter),
+            'issuer': dict(counter['issuer']), 'holder': {'id': holder_id, 'pubkey': holder_pubkey}, 'service': service,
+            'amount': vc.js_safe_int(entry['price']), 'unit': entry['unit'], 'deal_id': deal_id,
+            'deal_terms_hash': deal_terms_hash, 'created_at': _iso(_now(now))}
+    try:
+        check_presentment(body, counter['network'])
+    except _Refused as r:
+        _refuse(r, 'the presentment')
+    return body
+
+
+def build_bill(issuer_id, issuer_pubkey, repo, issue_number, amount, title, deliverable, redeemable_summary, verify_hint='',
+               counter_id=None, ttl_days=30, network=vc.TESTNET, bill_id=None, now=None):
+    """A valun-bill/1 body (amount in base units: parse_credits reads Credits), checked as verify_bill checks it
+    (ValunError bad_arguments, naming the field). ttl_days: 1 to 90. Nothing is signed."""
+    for name, v in (('issue_number', issue_number), ('amount', amount), ('ttl_days', ttl_days)):
+        if not _strict_int(v):
+            raise vc.ValunError('bad_arguments', f'{name} is a whole number; nothing was signed')
+    if not 1 <= ttl_days <= MAX_TTL_DAYS:
+        raise vc.ValunError('bad_arguments', f'ttl_days is 1 to {MAX_TTL_DAYS}; nothing was signed')
+    t0 = _now(now)
+    body = {'protocol': BILL_PROTOCOL, 'network': network,
+            'bill_id': bill_id if bill_id is not None else 'vb_' + secrets.token_hex(8),
+            'issuer': {'id': issuer_id, 'pubkey': issuer_pubkey}, 'repo': repo, 'issue_number': issue_number,
+            'title': title, 'deliverable': deliverable, 'verify_hint': verify_hint, 'amount': amount,
+            'unit': vc.network_of(network)['unit'], 'counter_id': counter_id, 'redeemable_summary': redeemable_summary,
+            'created_at': _iso(t0), 'expires_at': _iso(t0 + timedelta(days=ttl_days))}
+    try:
+        check_bill(body, network)
+    except _Refused as r:
+        _refuse(r, 'the bill')
+    return body
+
+
+def new_protest_id():
+    return 'vpst_' + secrets.token_hex(8)
