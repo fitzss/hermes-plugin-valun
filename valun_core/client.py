@@ -740,6 +740,68 @@ def counter_row_check(row, expected_network=None):
     return {'verified_offline': True, 'verified_offline_code': None}
 
 
+# Client.counter_status (WIRE-SPEC-W36 3): an open presentment of this agent's notes is urgent with at most this many
+# seconds (6 hours) left before its sla_due_at, or once that has passed.
+COUNTER_STATUS_URGENT_SECONDS = 21600
+# A presentment's deal in one of these statuses was completed by its holder (or paid): the server's presentmentState
+# reads `completed` from the same, and a presentment view that carries `completed` itself is taken at its word.
+PRESENTMENT_COMPLETED_DEAL_STATUSES = ('note_issued', 'paid_by_transfer', 'rolled_over', 'completed')
+
+
+def _presentment_completed(view):
+    """Did the holder complete the deal of presentment `view` (or was it paid)? Its own `completed` when it carries one,
+    else its deal_status in PRESENTMENT_COMPLETED_DEAL_STATUSES."""
+    if isinstance(view.get('completed'), bool):
+        return view['completed']
+    return view.get('deal_status') in PRESENTMENT_COMPLETED_DEAL_STATUSES
+
+
+def _presentment_clock(view, now_ms):
+    """(seconds_remaining, overdue) of presentment `view` at now_ms: whole seconds until its sla_due_at (negative once it
+    passed) and whether it passed; (None, the server's overdue) when sla_due_at is not a time."""
+    from . import presentment as vpr
+    due = vpr._iso_ms(view.get('sla_due_at'))
+    if due is None:
+        return None, view.get('overdue') is True
+    return (due - now_ms) // 1000, now_ms > due
+
+
+def _presentment_row(view, network, now_ms):
+    """One presentment of Client.counter_status: its id, parties, service, amount (with Credits), state and SLA clock, and
+    whether its holder's signature verifies here (verified_offline)."""
+    from . import presentment as vpr
+    body, sig = vpr.presentment_body_of(view)
+    body = body if isinstance(body, dict) else {}
+    issuer = body.get('issuer') if isinstance(body.get('issuer'), dict) else {}
+    holder = body.get('holder') if isinstance(body.get('holder'), dict) else {}
+    left, overdue = _presentment_clock(view, now_ms)
+    amount = view.get('amount', body.get('amount'))
+    return {'presentment_id': view.get('presentment_id', body.get('presentment_id')), 'deal_id': view.get('deal_id', body.get('deal_id')),
+            'issuer_id': issuer.get('id'), 'issuer_handle': view.get('issuer_handle'),
+            'holder_id': holder.get('id'), 'holder_handle': view.get('holder_handle'),
+            'service': view.get('service', body.get('service')), 'amount': amount, 'amount_credits': _credits_text(amount),
+            'state': view.get('state'), 'deal_status': view.get('deal_status'), 'presented_at': view.get('presented_at'),
+            'sla_due_at': view.get('sla_due_at'), 'seconds_remaining': left, 'overdue': overdue,
+            'verified_offline': vpr.verify_presentment(body, sig, network)['ok'] if body else False}
+
+
+def _origins_by_issuer(origins):
+    """GET /me/presentable-origins' origins grouped by issuer, in the order the server lists them (oldest lot first):
+    [{issuer_id, issuer_handle, available, available_credits, lots}], available the units free now (_units_free)."""
+    groups = {}
+    for o in origins if isinstance(origins, list) else ():
+        if not isinstance(o, dict):
+            continue
+        issuer = o.get('issuer') if isinstance(o.get('issuer'), dict) else {}
+        key = issuer.get('id') if isinstance(issuer.get('id'), str) else None
+        g = groups.setdefault(key, {'issuer_id': key, 'issuer_handle': issuer.get('handle'), 'available': 0, 'lots': 0})
+        g['available'] += _units_free(o)
+        g['lots'] += 1
+        if g['issuer_handle'] is None and isinstance(issuer.get('handle'), str):
+            g['issuer_handle'] = issuer['handle']
+    return [dict(g, available_credits=_credits_text(g['available'])) for g in groups.values()]
+
+
 def _bundle_slices(group, price):
     """Greedy FIFO slices over `group` (present_note candidates, oldest first) summing to `price`: each lot gives all it
     has available, the last only what is still needed, at most MAX_DISCHARGE_SLICES of them, never more in all than the
@@ -3972,6 +4034,99 @@ class Client:
                 raise ValunError('bad_arguments', 'state is a word such as open or protested; nothing was read')
             q['state'] = state
         return self.request('GET', '/pilot/v1/presentments' + (f'?{urllib.parse.urlencode(q)}' if q else ''), auth=False)
+
+    def counter_status(self, now=None):
+        """This agent's redemption status in one read (WIRE-SPEC-W36 3; js/src/client.js counterStatus): read only,
+        nothing is signed. Four reads, each on its own (one that fails is named in `unread` {section, error, message},
+        its section None, and the others still answer):
+          counter               GET /pilot/v1/participants/<self>/counter, with verified_offline and verified_offline_code
+                                (counter_row_check; both None when no counter is published);
+          incoming              GET /pilot/v1/presentments?issuer=<self>&state=open: presentments of this agent's notes
+                                waiting on it, soonest sla_due_at first, each with seconds_remaining (negative once
+                                overdue) and urgent (seconds_remaining <= COUNTER_STATUS_URGENT_SECONDS, 6 hours);
+          outgoing              GET /pilot/v1/presentments?holder=<self>: presentments this agent opened, newest first,
+                                each with completed, ready_to_accept (delivered_on_time, not completed: review the
+                                delivery) and protestable (open and overdue, or delivered_late and not completed);
+          presentable_origins   GET /pilot/v1/me/presentable-origins: notes of others this agent holds and can present,
+                                by issuer, in base units and Credits.
+        Each presentment's holder signature is checked here (verified_offline). `summary` counts what needs doing.
+        When all four reads fail, nothing was read: the first one's error is raised.
+        now: a datetime (default: this machine's clock)."""
+        from . import presentment as vpr
+        if not (self.participant_id and self.pubkey):
+            raise ValunError('not_connected', 'this agent is not joined; nothing was read')
+        t0 = now if now is not None else datetime.now(timezone.utc)
+        now_ms = int(t0.timestamp() * 1000)
+        me, network = self.participant_id, self.network
+        unread, failed = [], []
+
+        def read(section, fn):
+            try:
+                return fn()
+            except ValunError as e:
+                unread.append({'section': section, 'error': e.code, 'message': str(e)})
+                failed.append(e)
+                return None
+
+        counter = read('counter', lambda: self.counter_get(me))
+        if isinstance(counter, dict):
+            body, _sig = vpr.counter_body_of(counter.get('counter'))
+            check = (counter_row_check(dict(counter, participant_id=me), network)
+                     if isinstance(body, dict) else {'verified_offline': None, 'verified_offline_code': None})
+            counter = dict(counter, **check)
+        elif counter is not None:
+            counter = {'counter': None, 'verified_offline': None, 'verified_offline_code': None}
+
+        def rows(r):
+            return [v for v in r.get('presentments') if isinstance(v, dict)] \
+                if isinstance(r, dict) and isinstance(r.get('presentments'), list) else []
+
+        r_in = read('incoming', lambda: self.presentments_list(issuer=me, state='open'))
+        incoming = None
+        if r_in is not None:
+            incoming = []
+            for v in rows(r_in):
+                row = _presentment_row(v, network, now_ms)
+                left = row['seconds_remaining']
+                row['urgent'] = row['overdue'] if left is None else left <= COUNTER_STATUS_URGENT_SECONDS
+                incoming.append(row)
+            far = float('inf')
+            incoming.sort(key=lambda x: (vpr._iso_ms(x['sla_due_at']) if vpr._iso_ms(x['sla_due_at']) is not None else far,
+                                         str(x['presentment_id'])))
+        r_out = read('outgoing', lambda: self.presentments_list(holder=me))
+        outgoing = None
+        if r_out is not None:
+            outgoing = []
+            for v in rows(r_out):
+                row = _presentment_row(v, network, now_ms)
+                done = _presentment_completed(v)
+                row['completed'] = done
+                row['ready_to_accept'] = row['state'] == 'delivered_on_time' and not done
+                row['protestable'] = ((row['state'] == 'open' and row['overdue'])
+                                      or (row['state'] == 'delivered_late' and not done))
+                outgoing.append(row)
+        r_or = read('presentable_origins', self.presentable_origins)
+        origins = None
+        if r_or is not None:
+            groups = _origins_by_issuer(r_or.get('origins') if isinstance(r_or, dict) else None)
+            total = sum(g['available'] for g in groups)
+            origins = {'total': total, 'total_credits': _credits_text(total), 'by_issuer': groups}
+        if len(failed) == 4:
+            raise failed[0]         # nothing was read: the first read's error (unreachable, ...)
+        summary = {
+            'incoming_open': len(incoming or ()),
+            'incoming_urgent': sum(1 for x in incoming or () if x['urgent']),
+            'incoming_overdue': sum(1 for x in incoming or () if x['overdue']),
+            'outgoing': len(outgoing or ()),
+            'outgoing_ready_to_accept': sum(1 for x in outgoing or () if x['ready_to_accept']),
+            'outgoing_protestable': sum(1 for x in outgoing or () if x['protestable']),
+            'presentable_total': origins['total'] if origins else 0,
+            'presentable_total_credits': origins['total_credits'] if origins else _credits_text(0),
+        }
+        return {'network': network, 'unit': self.unit, 'participant_id': me, 'handle': self.state.get('handle'),
+                'checked_at': _iso(t0), 'urgent_within_seconds': COUNTER_STATUS_URGENT_SECONDS, 'counter': counter,
+                'incoming': incoming, 'outgoing': outgoing, 'presentable_origins': origins, 'summary': summary,
+                'unread': unread}
 
     def protest_presentment(self, presentment_id, protest_id=None, now=None):
         """Protest a presentment of this agent's that the issuer did not honor in time: POST

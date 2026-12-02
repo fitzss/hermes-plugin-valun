@@ -726,9 +726,9 @@ def _award_verdict(award, bill):
     return out(None)
 
 
-def _counter_entry_verdict(entry, bill):
-    """The counter of a bundle ({counter, signature}): verify_counter's verdict on the bill's network, then
-    counter_mismatch when it is not the bill issuer's (id and key) or not the counter the bill names; with counter_id."""
+def _counter_entry_check(entry, network):
+    """A bundle's counter entry ({counter, signature}): its form, then verify_counter's verdict on `network` (None: any
+    this client knows); and its counter_id when it is of its form."""
     ok = isinstance(entry, dict)
     body = entry.get('counter') if ok else None
     cid = body.get('counter_id') if isinstance(body, dict) and _matches(COUNTER_ID_RE, body.get('counter_id')) else None
@@ -740,12 +740,19 @@ def _counter_entry_verdict(entry, bill):
         v = _verdict('unknown_field', _utf16_first([k for k in entry if k not in BUNDLE_COUNTER_FIELDS]), 'counter_hash',
                      None, None)
     else:
-        v = verify_counter(body, entry['signature'], bill['network'])
-        if v['ok']:
-            if body['issuer']['id'] != bill['issuer']['id'] or body['issuer']['pubkey'] != bill['issuer']['pubkey']:
-                v = _verdict('counter_mismatch', 'issuer', 'counter_hash', v['counter_hash'], body)
-            elif bill['counter_id'] is not None and body['counter_id'] != bill['counter_id']:
-                v = _verdict('counter_mismatch', 'counter_id', 'counter_hash', v['counter_hash'], body)
+        v = verify_counter(body, entry['signature'], network)
+    return v, body, cid
+
+
+def _counter_entry_verdict(entry, bill):
+    """The counter of a bundle ({counter, signature}): verify_counter's verdict on the bill's network, then
+    counter_mismatch when it is not the bill issuer's (id and key) or not the counter the bill names; with counter_id."""
+    v, body, cid = _counter_entry_check(entry, bill['network'])
+    if v['ok']:
+        if body['issuer']['id'] != bill['issuer']['id'] or body['issuer']['pubkey'] != bill['issuer']['pubkey']:
+            v = _verdict('counter_mismatch', 'issuer', 'counter_hash', v['counter_hash'], body)
+        elif bill['counter_id'] is not None and body['counter_id'] != bill['counter_id']:
+            v = _verdict('counter_mismatch', 'counter_id', 'counter_hash', v['counter_hash'], body)
     return {**v, 'counter_id': cid}
 
 
@@ -853,6 +860,240 @@ def verify_bill_bundle(bundle, expected_network=None, now_ms=None):
                     'receipt': v['code']}[part]
             f = v['field']
             return done(code, f if f and (f == part or f.startswith(f'{part}.')) else f'{part}.{f}' if f else part)
+    return done(None)
+
+
+# ---------- portable offline counter bundles (Wave 36, WIRE-SPEC-W36 4: valun-counter-bundle/1) ----------
+# One JSON file that carries a Standing Redemption Counter and its issuer's public record, checked with no network: the
+# issuer's signed valun-counter/1 ({counter, signature}); its public budget card with its proof (GET
+# /participants/{id}/card?proof=1), or null; the valun-protest/1 certificates of dishonor against the issuer (GET
+# /presentments?issuer=<id>&state=protested), or null; and the server's unsigned words about the counter
+# (server_statement). js/src/presentment.js verifyCounterBundle gives the same verdict.
+COUNTER_BUNDLE_PROTOCOL = 'valun-counter-bundle/1'
+COUNTER_BUNDLE_FIELDS = ('protocol', 'counter', 'card', 'protests', 'server_statement')
+COUNTER_BUNDLE_SERVER_FIELDS = ('handle', 'state', 'open_presentments', 'honored_presentments', 'dishonored_presentments')
+COUNTER_BUNDLE_PROTESTS_MAX = 1000      # certificates a bundle (or its card's dishonor record) carries at most
+_COUNTS = ('open_presentments', 'honored_presentments', 'dishonored_presentments')
+
+# The counter bundle verdict's codes, each with its problem (js/src/presentment.js COUNTER_BUNDLE_PROBLEMS: same words).
+COUNTER_BUNDLE_PROBLEMS = {'not_a_bundle': 'it is not a JSON object',
+                           'wrong_protocol': 'it is not a valun-counter-bundle/1',
+                           'missing_field': 'a field of the bundle is missing',
+                           'unknown_field': 'it has a field the bundle does not define',
+                           'bad_field': 'a field of the bundle is not of its form',
+                           'bad_counter': 'its counter does not verify',
+                           'bad_card': 'its card packet does not verify',
+                           'card_mismatch': "its card is not the counter issuer's (participant, network or key)",
+                           'bad_protest': 'a certificate of dishonor does not verify',
+                           'protest_mismatch': "a certificate of dishonor is not against the counter's issuer, or of "
+                                               'another network',
+                           'dishonor_mismatch': "its certificates of dishonor are not those its card's dishonor record "
+                                                'counts'}
+# What no counter bundle proves, whatever it holds.
+COUNTER_BUNDLE_LIMITS = (
+    'Checked offline: nothing was read from a server. A signature shows which key signed what, not that the key is the '
+    "issuer's now (Directory key match: not checked offline; compare the issuer's key with one you trust).",
+    "That the counter is still active, its queue and its honored and dishonored counts, are the server's word "
+    '(server_statement is unsigned).',
+    "A protest's holder signature shows the holder protested, not that the issuer failed to deliver: that is the "
+    "server's word.",
+    "The card's dishonor record is the server's statement, bound to the card's hash: an offline bundle cannot show that "
+    "no certificate was left out of it unless the issuer signed that card (the card's agent_signed).",
+)
+
+
+def _count_word(v):
+    n = vc.js_safe_int(v)
+    return n if n is not None and n >= 0 else None
+
+
+def build_counter_bundle(counter_read, *, card=None, protests=None):
+    """A valun-counter-bundle/1 of a counter as the server shows it (GET /participants/{id}/counter, a {counter,
+    signature} entry, or a bundle): the issuer's signed counter and its signature; `card`, the issuer's public budget
+    card with its proof (GET /participants/{id}/card?proof=1), or None; `protests`, the certificates of dishonor against
+    the issuer (valun-protest/1 certificates, or presentment views that carry one), or None; and the server's unsigned
+    words (its handle, the counter's state and its presentment counts). Nothing is checked here (verify_counter_bundle
+    does that) and nothing is read from a network. ValunError bad_arguments when counter_read holds no counter, card is
+    not an object, or protests is not a list of certificates. js/src/presentment.js buildCounterBundle builds the same
+    object."""
+    view = counter_read
+    if isinstance(view, dict) and view.get('protocol') == COUNTER_BUNDLE_PROTOCOL:
+        view = view.get('counter')          # a bundle: its {counter, signature} entry
+    entry = _bundle_counter_of(view)
+    if entry is None:
+        raise vc.ValunError('bad_arguments', 'the participant shows no counter: a counter bundle needs one; nothing was built')
+    if card is not None and not isinstance(card, dict):
+        raise vc.ValunError('bad_arguments', 'card is the budget card packet as the server shows it; nothing was built')
+    certs = None
+    if protests is not None:
+        if not isinstance(protests, (list, tuple)):
+            raise vc.ValunError('bad_arguments', 'protests is a list of valun-protest/1 certificates; nothing was built')
+        certs = []
+        for p in protests:
+            cert = protest_of(p)
+            if cert is None:
+                raise vc.ValunError('bad_arguments', 'each protest is a valun-protest/1 certificate, or a presentment '
+                                                     'view that carries one; nothing was built')
+            certs.append(copy.deepcopy(cert))
+    said = counter_read.get('server_statement')
+    if not isinstance(said, dict):
+        nested = counter_read.get('counter') if isinstance(counter_read.get('counter'), dict) else {}
+        stats = counter_read.get('stats') if isinstance(counter_read.get('stats'), dict) else {}
+        state = nested.get('state') if 'state' in nested else counter_read.get('state')
+        if state is None and isinstance(counter_read.get('active'), bool):
+            state = 'active' if counter_read['active'] else None
+        said = {'handle': counter_read.get('handle', nested.get('issuer_handle')), 'state': state,
+                **{k: stats.get(k) for k in _COUNTS}}
+    said = {'handle': _word(said.get('handle'), HANDLE_RE), 'state': _word(said.get('state'), _STAGE_RE),
+            **{k: _count_word(said.get(k)) for k in _COUNTS}}
+    return {'protocol': COUNTER_BUNDLE_PROTOCOL, 'counter': entry, 'card': copy.deepcopy(card) if card is not None else None,
+            'protests': certs, 'server_statement': said}
+
+
+def _protest_entry_verdict(protest, counter):
+    """One certificate of dishonor checked against a (verified) counter: verify_protest on the counter's network (its
+    wrong_network is a protest_mismatch, _protest_codes), then protest_mismatch when it is against another issuer (id:
+    a key the issuer used before signed it, so its key is not compared)."""
+    v = verify_protest(protest, counter['network'])
+    if v['ok'] and protest['issuer']['id'] != counter['issuer']['id']:
+        v = _verdict('protest_mismatch', 'issuer', body=protest, protest_id=v['protest_id'],
+                     presentment_id=v['presentment_id'])
+        v['problem'] = COUNTER_BUNDLE_PROBLEMS['protest_mismatch']
+    return v
+
+
+def _protest_codes(v):
+    return 'protest_mismatch' if v['code'] in ('protest_mismatch', 'wrong_network') else 'bad_protest'
+
+
+def _card_verdict(card, counter, mandate_record_pubkey, now_ms):
+    """The card of a bundle checked against its (verified) counter: card_verify.verify_card_packet (code: its code when
+    the packet does not verify), then card_mismatch when it is not the issuer's (agent id, network, the issuer's key
+    among its agent_pubkeys, its agent's key when it names one), then each certificate of its dishonor record
+    (bad_protest or protest_mismatch, field dishonored_own_note.protests[i].<field>)."""
+    from . import card_verify
+    issuer = counter['issuer']
+    out = {'ok': False, 'code': None, 'field': None, 'card_hash': None, 'agent_id': None, 'issuer_key_listed': None,
+           'mandate_verified': None, 'mandate_agent_pubkey': None, 'issuer_key_bound': None, 'agent_signed': None,
+           'dishonored_count': None, 'dishonor_verified': None, 'problem': None}
+    c = card if isinstance(card, dict) else {}
+    agent = c.get('agent') if isinstance(c.get('agent'), dict) else {}
+    out['agent_id'] = agent.get('id') if _matches(PARTICIPANT_ID_RE, agent.get('id')) else None
+
+    def done(code, field=None):
+        out.update(ok=code is None, code=code, field=field,
+                   problem=COUNTER_BUNDLE_PROBLEMS.get(code) or ('its card packet does not verify' if code else None))
+        return out
+    if not isinstance(card, dict):
+        return done('invalid_card', 'card')
+    r = card_verify.verify_card_packet(card, mandate_record_pubkey=mandate_record_pubkey, now=now_ms)
+    if not r['valid']:
+        return done(r['code'], 'card')
+    anchor = card['anchor_proof']
+    out.update(card_hash=r['card_hash'], mandate_verified=r['mandate_verified'], mandate_agent_pubkey=r['mandate_agent_pubkey'],
+               agent_signed=r['agent_signed'], issuer_key_listed=issuer['pubkey'] in anchor['agent_pubkeys'],
+               issuer_key_bound=r['mandate_agent_pubkey'] == issuer['pubkey'])
+    record = card_verify.dishonor_record_of(card)
+    certs = record['protests'] if record else []
+    out['dishonored_count'] = len(certs)
+    if agent['id'] != issuer['id']:
+        return done('card_mismatch', 'agent.id')
+    if card['network'] != counter['network']:
+        return done('card_mismatch', 'network')
+    if 'pubkey' in agent and agent['pubkey'] != issuer['pubkey']:
+        return done('card_mismatch', 'agent.pubkey')
+    if not out['issuer_key_listed']:
+        return done('card_mismatch', 'anchor_proof.agent_pubkeys')
+    if len(certs) > COUNTER_BUNDLE_PROTESTS_MAX:
+        return done('bad_protest', 'dishonored_own_note.protests')
+    for i, p in enumerate(certs):
+        v = _protest_entry_verdict(p, counter)
+        if not v['ok']:
+            return done(_protest_codes(v), f'dishonored_own_note.protests[{i}]' + (f".{v['field']}" if v['field'] else ''))
+    out['dishonor_verified'] = len(certs)
+    return done(None)
+
+
+def verify_counter_bundle(bundle, expected_network=None, now_ms=None, *, mandate_record_pubkey=None):
+    """Check a valun-counter-bundle/1 offline, reading no network: {ok, code, field, protocol, counter_id, counter_hash,
+    issuer_id, network, counter, card, protests, dishonored_count, protests_verified, offline, problem, limitations}. In
+    order: its form (exactly COUNTER_BUNDLE_FIELDS, protocol valun-counter-bundle/1, protests a list of at most
+    COUNTER_BUNDLE_PROTESTS_MAX certificates, none of one presentment twice); the counter and its issuer's signature
+    (verify_counter, counter: its verdict; expected_network: the network it must be signed for); the card, when there is
+    one (card_verify.verify_card_packet with mandate_record_pubkey and now_ms, the clock its signed mandate's dates are
+    judged at; then the issuer's: its agent id, network and key among its agent_pubkeys; then every certificate of its
+    dishonor record verified as below); each certificate of dishonor, when there are some (verify_protest on the
+    counter's network: the holder's signature; against the counter's issuer); and with both, that the certificates are
+    those the card's dishonor record counts (dishonored_own_note: the same count and the same protest ids). code: the
+    first that fails (COUNTER_BUNDLE_PROBLEMS), None when all pass; field: where (counter.<field>, card,
+    card.<field>, protests[i].<field>). dishonored_count: the card's dishonor record count when the card verifies, else
+    the number of certificates the bundle carries, None without either; protests_verified: how many certificates
+    verified (None without protests). Parts after a counter that does not verify are not checked (None). TypeError for
+    an expected_network that is not text; it does not raise for a malformed bundle. js/src/presentment.js
+    verifyCounterBundle gives the same verdict."""
+    expected = _expected(expected_network)
+    out = {'ok': False, 'code': None, 'field': None,
+           'protocol': bundle.get('protocol') if isinstance(bundle, dict) and isinstance(bundle.get('protocol'), str) else None,
+           'counter_id': None, 'counter_hash': None, 'issuer_id': None, 'network': None, 'counter': None, 'card': None,
+           'protests': None, 'dishonored_count': None, 'protests_verified': None, 'offline': True, 'problem': None,
+           'limitations': list(COUNTER_BUNDLE_LIMITS)}
+
+    def done(code, field=None):
+        out.update(ok=code is None, code=code, field=field, problem=COUNTER_BUNDLE_PROBLEMS.get(code))
+        return out
+    if not isinstance(bundle, dict):
+        return done('not_a_bundle')
+    if 'protocol' in bundle and bundle['protocol'] != COUNTER_BUNDLE_PROTOCOL:
+        return done('wrong_protocol', 'protocol')
+    for k in COUNTER_BUNDLE_FIELDS:
+        if k not in bundle:
+            return done('missing_field', k)
+    extra = [k for k in bundle if k not in COUNTER_BUNDLE_FIELDS]
+    if extra:
+        return done('unknown_field', _utf16_first(extra))
+    if bundle['server_statement'] is not None and not isinstance(bundle['server_statement'], dict):
+        return done('bad_field', 'server_statement')
+    protests = bundle['protests']
+    if protests is not None:
+        if not isinstance(protests, list) or len(protests) > COUNTER_BUNDLE_PROTESTS_MAX:
+            return done('bad_field', 'protests')
+        seen = {'protest_id': set(), 'presentment_id': set()}
+        for i, p in enumerate(protests):
+            for k, ids in seen.items():
+                pid = p.get(k) if isinstance(p, dict) and isinstance(p.get(k), str) else None
+                if pid is not None and pid in ids:
+                    return done('bad_field', f'protests[{i}].{k}')
+                ids.add(pid)
+    v, body, cid = _counter_entry_check(bundle['counter'], expected)
+    v = out['counter'] = {**v, 'counter_id': cid}
+    out.update(counter_id=cid, counter_hash=v['counter_hash'], network=v['network'],
+               issuer_id=body['issuer']['id'] if v['ok'] else None)
+    if not v['ok']:
+        f = v['field']
+        return done('bad_counter', f if f and (f == 'counter' or f.startswith('counter.')) else f'counter.{f}' if f else 'counter')
+    if bundle['card'] is not None:
+        out['card'] = _card_verdict(bundle['card'], body, mandate_record_pubkey, now_ms)
+    if protests is not None:
+        out['protests'] = [_protest_entry_verdict(p, body) for p in protests]
+        out['protests_verified'] = sum(1 for p in out['protests'] if p['ok'])
+    card = out['card']
+    out['dishonored_count'] = (card['dishonored_count'] if card is not None and card['ok']
+                               else len(protests) if protests is not None else None)
+    if card is not None and not card['ok']:
+        code = card['code'] if card['code'] in COUNTER_BUNDLE_PROBLEMS else 'bad_card'
+        return done(code, 'card' if card['field'] == 'card' else f"card.{card['field']}")
+    for i, p in enumerate(out['protests'] or ()):
+        if not p['ok']:
+            return done(_protest_codes(p), f'protests[{i}]' + (f".{p['field']}" if p['field'] else ''))
+    if card is not None and protests is not None:
+        pair = lambda p: f"{p['protest_id']} {p['presentment_id']}"  # noqa: E731 - both ids, as their holder signed them
+        mine = sorted(pair(p) for p in protests)
+        record = bundle['card'].get('dishonored_own_note')
+        theirs = sorted(pair(p) for p in record['protests']) if isinstance(record, dict) else []
+        if len(mine) != len(theirs):
+            return done('dishonor_mismatch', 'card.dishonored_own_note.count')
+        if mine != theirs:
+            return done('dishonor_mismatch', 'protests')
     return done(None)
 
 

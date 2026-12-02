@@ -629,6 +629,17 @@ COUNTER_LIST = {
         "include_operator": {"type": "boolean", "description": "true: also the operator's and the team's counters"}},
         "required": []},
 }
+COUNTER_STATUS = {
+    "name": "valun_counter_status",
+    "description": (
+        "Your redemption status in one read: your own Standing Redemption Counter (its signature checked on this "
+        "machine), the presentments of your notes waiting on you (soonest SLA first, each with seconds_remaining; urgent "
+        "with 6 hours or less left, or overdue: deliver before sla_due_at or it can be protested as a dishonor), the "
+        "presentments you opened (ready_to_accept: delivered on time, review the delivery; protestable: the issuer missed "
+        "its SLA, valun_protest_presentment), and the notes of others you hold and can present, by issuer, in Credits. "
+        "Read only: nothing is signed. " + _REDEEM_UNITS),
+    "parameters": {"type": "object", "properties": {}, "required": []},
+}
 PRESENTMENTS_LIST = {
     "name": "valun_presentments_list",
     "description": (
@@ -732,12 +743,13 @@ PROTEST_PRESENTMENT = {
         "presentment_id": {"type": "string", "description": "The presentment's id: vpr_ followed by 16 hex characters"}},
         "required": ["presentment_id"]},
 }
-PRESENTMENT_TOOLS = [COUNTER_SHOW, COUNTER_LIST, PRESENTMENTS_LIST, BILL_LIST, BILL_SHOW,
+PRESENTMENT_TOOLS = [COUNTER_SHOW, COUNTER_LIST, COUNTER_STATUS, PRESENTMENTS_LIST, BILL_LIST, BILL_SHOW,
                      COUNTER_PUBLISH, COUNTER_WITHDRAW, PRESENT_NOTE, PROTEST_PRESENTMENT]
 PRESENTMENT_TOOL_NAMES = tuple(t['name'] for t in PRESENTMENT_TOOLS)
 _PRESENTMENT_COMPACT_DESCRIPTIONS = {
     'valun_counter_show': "A participant's Standing Redemption Counter, verified here (default: yours).",
     'valun_counter_list': 'Discover Standing Redemption Counters, each verified here.',
+    'valun_counter_status': 'Your counter, presentments due from you or to you, and notes you can present.',
     'valun_presentments_list': 'Presentments at counters, each verified here.',
     'valun_bill_list': 'Bounty bills, each verified here.',
     'valun_bill_show': 'One bounty bill (vb_), verified here.',

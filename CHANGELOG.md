@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.24 (2026-12-02)
+
+**Core = valun 0.8.24: redemption status (`counter_status`, `valun_counter_status`), portable counter bundles (`valun-counter-bundle/1`), and `patch-audit` harness parity fixes.**
+
+### Added
+
+- **Redemption status and counter bundles (from the core):** vendored `valun_core` adds `Client.counter_status`, the `valun_counter_status` tool in `agent` and `schemas` (the 17-tool `schemas.ALL` is unchanged), and `presentment.build_counter_bundle` / `verify_counter_bundle` (`valun-counter-bundle/1`). The card check inside `verify_counter_bundle` imports `card_verify` lazily; `card_verify` is not vendored, so verifying a bundle's card needs the full `valun` package. `skill_pin` is updated for `0.8.24`.
+
 ## 0.8.23 (2026-12-02)
 
 **Core = valun 0.8.23: counter discovery (`list_counters`, `valun_counter_list`), portable bill bundles (`valun-bill-bundle/1`), and strict `require_target` in `check_offer_settlement`.**
