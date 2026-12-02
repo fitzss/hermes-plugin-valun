@@ -1244,3 +1244,275 @@ def build_bill(issuer_id, issuer_pubkey, repo, issue_number, amount, title, deli
 
 def new_protest_id():
     return 'vpst_' + secrets.token_hex(8)
+
+
+# ---------- GitHub claim markers (Wave 33 gh.py; here since Wave 38 so Client.claim_status needs no gh module) ----------
+# valun_core (the Hermes plugin) vendors this module and client.py, never gh.py: the marker scanner and the author-claim
+# rules live here, and gh.py re-exports them under their old names. js/src/gh.js is the same, byte for byte.
+MARKER_SCAN_MAX = 65_536
+_CLAIM_KEYS = (('valun-claim:', 'claim'),)
+_BOND_KEYS = (('valun-bond:', 'deal'), ('valun-presentment:', 'presentment'))
+LOGIN_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?')
+ITEM_URL_RE = re.compile(r'https://github\.com/[A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100}/(?:issues|pull)/[1-9][0-9]{0,9}'
+                         r'(?:#issuecomment-[1-9][0-9]{0,19})?')
+CLAIM_PAGE_SIZE = 100                  # comments read per page by an author-claim read
+CLAIM_PAGES_MAX = 3                    # pages read at most: 300 comments
+
+
+def _ascii_lower(s):
+    return ''.join(chr(ord(c) + 32) if 'A' <= c <= 'Z' else c for c in s)
+
+
+def _fence_open(line):
+    """(char, length) of the code fence `line` opens (up to 3 spaces, then 3 or more ` or ~), or None."""
+    i = 0
+    while i < len(line) and i < 3 and line[i] == ' ':
+        i += 1
+    if i >= len(line) or line[i] not in '`~':
+        return None
+    ch, j = line[i], i
+    while j < len(line) and line[j] == ch:
+        j += 1
+    if j - i < 3 or (ch == '`' and '`' in line[j:]):
+        return None
+    return ch, j - i
+
+
+def _fence_closes(line, fence):
+    i = 0
+    while i < len(line) and i < 3 and line[i] == ' ':
+        i += 1
+    ch, need = fence
+    j = i
+    while j < len(line) and line[j] == ch:
+        j += 1
+    return j - i >= need and line[j:].strip(' \t') == ''
+
+
+def _uncommented(line, in_comment):
+    """The part of `line` outside HTML comments, and whether a comment is still open at its end."""
+    out, i = [], 0
+    while True:
+        if in_comment:
+            k = line.find('-->', i)
+            if k < 0:
+                return ''.join(out), True
+            i, in_comment = k + 3, False
+        else:
+            k = line.find('<!--', i)
+            if k < 0:
+                out.append(line[i:])
+                return ''.join(out), False
+            out.append(line[i:k])
+            i, in_comment = k + 4, True
+
+
+def _scan(text, keys):
+    """[(line number, kind, value)] of every marker line in the first MARKER_SCAN_MAX characters of `text`, outside fenced
+    code and HTML comments, and whether the text was longer."""
+    head, truncated = text[:MARKER_SCAN_MAX], len(text) > MARKER_SCAN_MAX
+    found, fence, in_comment = [], None, False
+    for n, raw in enumerate(head.split('\n'), 1):
+        line = raw[:-1] if raw.endswith('\r') else raw
+        if fence is not None:
+            if _fence_closes(line, fence):
+                fence = None
+            continue
+        if not in_comment:
+            opened = _fence_open(line)
+            if opened is not None:
+                fence = opened
+                continue
+        visible, in_comment = _uncommented(line, in_comment)
+        s = visible.strip(' \t')
+        for key, kind in keys:
+            if len(s) >= len(key) and _ascii_lower(s[:len(key)]) == key:
+                found.append((n, kind, _ascii_lower(s[len(key):].strip(' \t'))))
+                break
+    return found, truncated
+
+
+def _parse(text, keys, valid):
+    """The one marker of `keys` in `text`: (code, (kind, value) or None, line, truncated)."""
+    if text is None:
+        text = ''
+    if not isinstance(text, str):
+        return 'not_text', None, None, False
+    found, truncated = _scan(text, keys)
+    good, bad_line = {}, None
+    for n, kind, value in found:
+        if valid(kind, value):
+            good.setdefault((kind, value), n)
+        elif bad_line is None:
+            bad_line = n
+    if len(good) > 1:
+        return 'ambiguous', None, None, truncated
+    if good:
+        (pair, n), = good.items()
+        return None, pair, n, truncated
+    return ('malformed', None, bad_line, truncated) if bad_line is not None else ('not_found', None, None, truncated)
+
+
+def parse_claim_marker(text):
+    """The bounty claim of a pull request's description: {ok, code, claim, kind, line, truncated}. claim: a Valun handle
+    or participant id (lower-cased), kind 'handle' or 'participant_id'. code: None, not_found, malformed (a Valun-Claim
+    line whose value is no handle or id), ambiguous (two different claims), not_text. None reads as empty text."""
+    def valid(_kind, v):
+        return PARTICIPANT_ID_RE.fullmatch(v) is not None or HANDLE_RE.fullmatch(v) is not None
+    code, pair, line, truncated = _parse(text, _CLAIM_KEYS, valid)
+    claim = pair[1] if pair else None
+    kind = None if claim is None else 'participant_id' if PARTICIPANT_ID_RE.fullmatch(claim) else 'handle'
+    return {'ok': code is None, 'code': code, 'claim': claim, 'kind': kind, 'line': line, 'truncated': truncated}
+
+
+def parse_bond_marker(text):
+    """The bond line of a pull request's description: {ok, code, kind, id, line, truncated}. kind 'deal' (Valun-Bond:
+    vd_ and 16 hex) or 'presentment' (Valun-Presentment: vpr_ and 16 hex). code: None, not_found, malformed, ambiguous
+    (two different bonds), not_text."""
+    def valid(kind, v):
+        return (DEAL_ID_RE if kind == 'deal' else PRESENTMENT_ID_RE).fullmatch(v) is not None
+    code, pair, line, truncated = _parse(text, _BOND_KEYS, valid)
+    return {'ok': code is None, 'code': code, 'kind': pair[0] if pair else None, 'id': pair[1] if pair else None,
+            'line': line, 'truncated': truncated}
+
+
+def login_ok(v):
+    """Is `v` a GitHub login (letters, digits and -, up to 39; a bot's ends [bot])?"""
+    return isinstance(v, str) and LOGIN_RE.fullmatch(v) is not None
+
+
+def _obj(v):
+    return v if isinstance(v, dict) else {}
+
+
+def _written_by(item, author_lower, bots_ok):
+    """Whether GitHub shows `item` (the issue or pull request itself, or a comment) as written by the login whose ASCII
+    lower case is `author_lower`: the item's user, never a name or a mention in its text. An account GitHub types 'Bot'
+    counts only when the login asked for is a bot's (ends [bot])."""
+    user = _obj(_obj(item).get('user'))
+    login = user.get('login')
+    if not login_ok(login) or _ascii_lower(login) != author_lower:
+        return False
+    return bots_ok or user.get('type') != 'Bot'
+
+
+def _github_user_id(item):
+    """The numeric GitHub user id of the item's user (user.id, a whole number from 1), or None. A login can be given up
+    and taken by another account; the id stays with the account."""
+    uid = vc.js_safe_int(_obj(_obj(item).get('user')).get('id'))
+    return uid if uid is not None and uid >= 1 else None
+
+
+def _item_url(v):
+    return v if isinstance(v, str) and ITEM_URL_RE.fullmatch(v) else None
+
+
+def _edited(source, item):
+    """Whether GitHub shows the comment `item` changed after it was made. Never for the description (source 'body'): an
+    issue's updated_at moves with every new comment, label or state change, so it says nothing about an edit there."""
+    if source != 'comment':
+        return False
+    made, changed = item.get('created_at'), item.get('updated_at')
+    a = _iso_ms(made) if isinstance(made, str) else None
+    b = _iso_ms(changed) if isinstance(changed, str) else None
+    return a is not None and b is not None and b > a
+
+
+def author_claim(items, github_author, truncated=False):
+    """The `Valun-Claim:` line that the GitHub user `github_author` wrote among `items`: [(source, item)], source 'body'
+    (the issue or pull request itself, first) or 'comment' (oldest first), as GitHub's REST API shows them. The rules of
+    gh.find_verified_author_claim, which reads the items and calls this: only what GitHub shows as written by
+    `github_author` (user.login, ASCII case aside; not an account of type 'Bot' unless the login ends [bot]) is read, and
+    of those items the newest that holds one valid claim wins. truncated: the last page read was full (code
+    too_many_comments). Returns {ok, code, claim, kind, github_author, github_user_id, source, source_url, comment_url,
+    edited, items_read, truncated}. ValueError for a github_author that is not a GitHub login."""
+    if not login_ok(github_author):
+        raise ValueError('github_author is a GitHub login (letters, digits and -, up to 39)')
+    author_lower = _ascii_lower(github_author)
+    bots_ok = author_lower.endswith('[bot]')
+    out = {'ok': False, 'code': 'not_found', 'claim': None, 'kind': None, 'github_author': github_author,
+           'github_user_id': None, 'source': None, 'source_url': None, 'comment_url': None, 'edited': False,
+           'items_read': len(items), 'truncated': truncated}
+    seen = set()
+    for source, item in reversed(items):
+        if not _written_by(item, author_lower, bots_ok):
+            continue
+        p = parse_claim_marker(item.get('body') if isinstance(item.get('body'), str) else None)
+        if p['ok']:
+            url = _item_url(item.get('html_url'))
+            out.update(ok=not truncated, code='too_many_comments' if truncated else None, claim=p['claim'], kind=p['kind'],
+                       github_author=item['user']['login'], github_user_id=_github_user_id(item), source=source,
+                       source_url=url, comment_url=url if source == 'comment' else None, edited=_edited(source, item))
+            return out
+        seen.add(p['code'])
+    out['code'] = ('too_many_comments' if truncated else 'ambiguous' if 'ambiguous' in seen
+                   else 'malformed' if 'malformed' in seen else 'not_found')
+    return out
+
+
+# ---------- the claim of an issue or pull request, for a contributor (Wave 38; WIRE-SPEC-W38 3.2, 4.2) ----------
+CLAIM_UNREADABLE_CODES = ('edited', 'malformed', 'ambiguous', 'too_many_comments', 'ambiguous_issue_claims')
+
+
+def _claim_out(r=None, code=None):
+    """The claim summary of a claim-status report: {ok, claim, github_author, github_user_id, edited, source_url, code}
+    of an author_claim result `r` (an edited claim is not ok: code edited), or of no claim (code)."""
+    if r is None:
+        return {'ok': False, 'claim': None, 'github_author': None, 'github_user_id': None, 'edited': False,
+                'source_url': None, 'code': code}
+    ok, c = r['ok'], r['code']
+    if ok and r['edited'] is True:
+        ok, c = False, 'edited'
+    found = r['claim'] is not None
+    return {'ok': ok, 'claim': r['claim'], 'github_author': r['github_author'] if found else None,
+            'github_user_id': r['github_user_id'], 'edited': r['edited'] is True, 'source_url': r['source_url'], 'code': c}
+
+
+def evaluate_item_claim(item, comments, *, github_author=None, claimant_names=(), truncated=False):
+    """Whose `Valun-Claim:` counts on an issue or pull request, from what GitHub's REST API shows: `item` (GET
+    /repos/{repo}/issues/{n}) and `comments` (its comments, oldest first). No third party can front-run the claim:
+      - github_author given: only that login's own description or comments count (author_claim);
+      - else a pull request ('pull_request' in item): only its author's (item.user.login);
+      - else an issue, whose opener is not who fixes it: each commenter's newest claim comment (author_claim over the
+        comments alone; no Bot account), kept when it names one of claimant_names (a participant's id and handle, lower
+        case) or, with none given, any; two or more GitHub users left is ambiguous_issue_claims (their logins in
+        ambiguous_authors), never a guess. With claimant_names, an unreadable line of someone's is not_found: whose
+        it was is not known.
+    An edited claim comment (updated_at after created_at: a repository collaborator can edit anyone's) is never ok
+    (code edited). Returns (claim summary {ok, claim, github_author, github_user_id, edited, source_url, code},
+    ambiguous_authors, expected_author: the login whose claim alone counts, or None for an issue scanned)."""
+    item = _obj(item)
+    rows = [('comment', c) for c in (comments if isinstance(comments, list) else ()) if isinstance(c, dict)]
+    expected = github_author
+    if expected is None and 'pull_request' in item:
+        login = _obj(item.get('user')).get('login')
+        if not login_ok(login):
+            return _claim_out(code='not_found'), [], None
+        expected = login
+    if expected is not None:
+        return _claim_out(author_claim([('body', item)] + rows, expected, truncated)), [], expected
+    names = tuple(n for n in claimant_names if isinstance(n, str) and n)
+    logins, seen = [], set()
+    for _source, c in reversed(rows):                       # newest commenter first
+        user = _obj(c.get('user'))
+        login = user.get('login')
+        if not login_ok(login) or user.get('type') == 'Bot' or _ascii_lower(login) in seen:
+            continue
+        seen.add(_ascii_lower(login))
+        logins.append(login)
+    found, codes = [], set()
+    for login in logins:
+        r = author_claim(rows, login, truncated)
+        if r['claim'] is None:
+            codes.add(r['code'])
+        elif not names or r['claim'] in names:
+            found.append(r)
+    if len(found) > 1:
+        return _claim_out(code='ambiguous_issue_claims'), sorted((r['github_author'] for r in found), key=_ascii_lower), None
+    if found:
+        return _claim_out(found[0]), [], None
+    if names:                                               # whose unreadable line it was is not known: never blamed
+        codes = set()
+    code = ('too_many_comments' if truncated else 'ambiguous' if 'ambiguous' in codes
+            else 'malformed' if 'malformed' in codes else 'not_found')
+    return _claim_out(code=code), [], None

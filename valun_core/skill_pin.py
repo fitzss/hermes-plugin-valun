@@ -20,7 +20,7 @@ import hashlib
 import re
 
 PINNED_CLIENT_VERSION = '0.8.25'
-PINNED_SKILL_SHA256 = '89e3cb54de161aca5fab161426802b19e987dde26740e12aa01018f333e31f03'
+PINNED_SKILL_SHA256 = 'bfcbaef7b7d414f70b171c7a24ae79044e6cbd3815f6038a008a9a6de96b9348'
 PINNED_SKILL_SOURCE = 'valun-app public/skill-testnet.md (served as /skill.md)'
 RELEASE_PATH = '/.well-known/valun-release.json'
 SKILL_PATH = '/skill.md'

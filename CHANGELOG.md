@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.26 (2026-12-02)
+
+**Core = valun 0.8.26: read-only contributor claim status (`claim_status`, `valun_gh_claim_status`) and `bills_list(issue=...)` filtering.**
+
+### Added
+
+- **Contributor claim status and issue bill filtering (from the core):** vendored `valun_core` adds `Client.claim_status` (`valun-gh-claim-status/1`, verifying matching bills, unedited `Valun-Claim:` comments, payout deals and Standing Counters offline with zero `gh` module dependency), the read-only `valun_gh_claim_status` tool in `agent` and `schemas`, and optional `issue` (`1..10000000`) filtering on `Client.bills_list` and `valun_bill_list` (the 17-tool `schemas.ALL` is unchanged). `skill_pin` is updated for `0.8.26`.
+
 ## 0.8.25 (2026-12-02)
 
 **Core = valun 0.8.25: one-line payout acceptance (`accept_payout`) and one offline check for any portable file (`verify_bundle`, `valun_verify_bundle`).**

@@ -747,6 +747,220 @@ def counter_row_check(row, expected_network=None):
     return {'verified_offline': True, 'verified_offline_code': None}
 
 
+# Client.claim_status (WIRE-SPEC-W38 3.2, 4.2): a contributor's bounty claim on GitHub, from bill to redemption. Standard
+# library only, and no gh module: valun_core (the Hermes plugin) vendors this file and presentment.py, never gh.py.
+CLAIM_STATUS_PROTOCOL = 'valun-gh-claim-status/1'
+CLAIM_STATUS_STAGES = ('redeemed_at_counter', 'paid_ready_to_present', 'payout_accepted_awaiting_transfer', 'payout_offered',
+                       'claimed_awaiting_offer', 'claim_unreadable', 'bill_open_unclaimed', 'no_bill_or_claim')
+CLAIM_ISSUE_MAX = 10_000_000           # presentment.ISSUE_NUMBER_MAX: the server's limit on a bill's issue_number
+GITHUB_API_BASE = 'https://api.github.com'
+# A payout deal accepted and not paid yet: the payer (`valun gh payout-watch`) passes the note on next. Wave 38 adds to
+# the spec's list the acceptance its owner still holds (accepted_awaiting_owner) and a note being issued again (note_failed).
+PAYOUT_ACCEPTED_STATES = ('agreed', 'overdue', 'delivered', 'payment_due', 'issuing_note', 'paying_by_transfer',
+                          'completion_awaiting_owner', 'accepted_awaiting_owner', 'note_failed')
+_GH_LOCAL_HOSTS = ('127.0.0.1', 'localhost')
+_GH_ANSWER_MAX = 4_000_000             # bytes of a GitHub answer read at most (gh.GITHUB_ANSWER_MAX)
+_GH_TOKEN_RE = re.compile(r'[!-~]{1,512}')
+_GH_BASE_RE = re.compile(r'[!-~]{1,2048}')
+_HANDLE_RE_FULL = re.compile(r'[a-z][a-z0-9_-]{2,23}')
+_COUNTER_ID_RE = re.compile(r'vctr_[0-9a-f]{16}')
+_GH_STATUS_CODES = {401: 'unauthorized', 403: 'forbidden', 404: 'not_found', 422: 'unprocessable', 429: 'rate_limited'}
+
+
+def _claim_issue(v):
+    """`v` when it is an issue number a bill can name (an int, not a bool, 1 to CLAIM_ISSUE_MAX), else None."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= CLAIM_ISSUE_MAX else None
+
+
+def github_api_base(base):
+    """The GitHub REST API base claim_status reads, without a trailing /: https with a host (and no user, password,
+    query or fragment), or plain http on 127.0.0.1 or localhost only (a local mock). ValunError bad_arguments
+    otherwise, nothing read."""
+    bad = ValunError('bad_arguments', 'gh_api_base is an https URL (or http://127.0.0.1 or http://localhost, for a local '
+                                      'mock); nothing was read')
+    if not (isinstance(base, str) and _GH_BASE_RE.fullmatch(base)):
+        raise bad
+    try:
+        parts = urllib.parse.urlsplit(base)
+        parts.port                          # noqa: B018 - a port that is no number raises here
+    except ValueError:
+        raise bad from None
+    if (not parts.hostname or parts.username is not None or parts.password is not None or parts.query or parts.fragment
+            or '?' in base or '#' in base or any(seg in ('.', '..') for seg in parts.path.split('/'))):
+        raise bad
+    if parts.scheme == 'https' or (parts.scheme == 'http' and parts.hostname in _GH_LOCAL_HOSTS):
+        return base.rstrip('/')
+    raise bad
+
+
+def github_token(token, base):
+    """The GitHub token claim_status sends: `token` (to any base it is given for), else GITHUB_TOKEN, else GH_TOKEN (to
+    https://api.github.com only, so an environment's token never goes to another host), blank ones skipped; or None
+    (unauthenticated: public issues read the same). bad_arguments for one with a character no token holds."""
+    env = (os.environ.get('GITHUB_TOKEN'), os.environ.get('GH_TOKEN')) if base == GITHUB_API_BASE else ()
+    for v in (token,) + env:
+        if isinstance(v, str) and v.strip():
+            t = v.strip()
+            if not _GH_TOKEN_RE.fullmatch(t):
+                raise ValunError('bad_arguments', 'the GitHub token holds a character no token holds; nothing was sent')
+            return t
+    return None
+
+
+_GH_OPENER = None
+
+
+def _github_get(base, path, token, timeout=30):
+    """GET {base}{path} from the GitHub REST API: its JSON answer. No redirect is followed (a moved repository is
+    ValunError redirected: the token goes nowhere else), at most _GH_ANSWER_MAX bytes are read. ValunError
+    unauthorized, forbidden, not_found, unprocessable, rate_limited, http_error, redirected, unreachable, too_large or
+    bad_response, with the HTTP status; never the token."""
+    global _GH_OPENER
+    from . import __version__
+    if _GH_OPENER is None:
+        _GH_OPENER = urllib.request.build_opener(_RefuseRedirects())
+    url = base + path
+    req = urllib.request.Request(url, method='GET', headers={
+        'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': f'valun-claim-status/{__version__}'})
+    if token:
+        req.add_unredirected_header('Authorization', f'Bearer {token}')
+    try:
+        with _GH_OPENER.open(req, timeout=timeout) as r:
+            raw = r.read(_GH_ANSWER_MAX + 1)
+            final = r.geturl()
+    except urllib.error.HTTPError as e:
+        status = e.code
+        e.close()
+        if 300 <= status < 400:
+            raise ValunError('redirected', f'GitHub answered {status}, a redirect (a moved or renamed repository?); it was '
+                                           'not followed', status) from None
+        raise ValunError(_GH_STATUS_CODES.get(status, 'http_error'), f'GitHub answered {status}', status) from None
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as e:
+        raise ValunError('unreachable', f'GitHub could not be reached ({type(e).__name__})') from None
+    if urllib.parse.urlsplit(final).hostname != urllib.parse.urlsplit(url).hostname:
+        raise ValunError('redirected', 'the answer came from another host than the GitHub API asked; it was not used')
+    if len(raw) > _GH_ANSWER_MAX:
+        raise ValunError('too_large', f'GitHub answered with more than {_GH_ANSWER_MAX} bytes')
+    try:
+        return json.loads(raw.decode('utf-8'))
+    except ValueError:
+        raise ValunError('bad_response', 'GitHub answered with something that is not JSON') from None
+
+
+def _claim_github_read(fetch, base, token, repo, issue):
+    """(item, comments oldest first, truncated) of repo#issue on GitHub: GET /repos/{repo}/issues/{issue} and at most
+    CLAIM_PAGES_MAX pages of its comments (per_page CLAIM_PAGE_SIZE; truncated when the last one read was full). fetch:
+    None (the GitHub API at `base`), a callable path -> JSON, or an (item, comments) pair. ValunError for a read that
+    failed or an answer of the wrong shape (bad_response)."""
+    from . import presentment as vpr
+    if isinstance(fetch, (tuple, list)):
+        item, comments, truncated = fetch[0], fetch[1], False
+    else:
+        get = fetch if fetch is not None else (lambda path: _github_get(base, path, token))
+        path = f'/repos/{repo}/issues/{issue}'
+        item = get(path)
+        comments, truncated = [], False
+        for page in range(1, vpr.CLAIM_PAGES_MAX + 1):
+            rows = get(f'{path}/comments?per_page={vpr.CLAIM_PAGE_SIZE}&page={page}')
+            if not isinstance(rows, list):
+                raise ValunError('bad_response', "GitHub answered an issue's comments with something that is not a list")
+            comments += rows
+            if len(rows) < vpr.CLAIM_PAGE_SIZE:
+                break
+            truncated = page == vpr.CLAIM_PAGES_MAX
+    if not isinstance(item, dict):
+        raise ValunError('bad_response', 'GitHub answered the issue with something that is not an object')
+    if not isinstance(comments, list):
+        raise ValunError('bad_response', "GitHub answered an issue's comments with something that is not a list")
+    return item, [c for c in comments if isinstance(c, dict)], truncated
+
+
+def claim_title_names(title, repo, issue):
+    """Does a deal title name repo#issue as a whole (owner/repo compared without case; repo#1 is not in repo#12 or
+    other-repo#1)? `valun gh payout-claim` titles a payout deal 'Bounty payout: <repo>#<issue> (<escrow deal>)'."""
+    if not isinstance(title, str):
+        return False
+    t, want = title.lower(), f'{repo.lower()}#{issue}'
+    i = t.find(want)
+    while i >= 0:
+        before, after = t[i - 1:i], t[i + len(want):i + len(want) + 1]
+        if not (before and (before.isalnum() or before in '_.-/')) and not (after and after in '0123456789'):
+            return True
+        i = t.find(want, i + 1)
+    return False
+
+
+def claim_payout_check(view, payee_id, network):
+    """A payout deal view (GET /pilot/v1/deals) as claim_status reports it: {deal_id, status, amount, credits_display,
+    payer_id, payment_issuer_id, verified_offline}, or None when its terms are not a deal paying `payee_id`.
+    verified_offline: on this machine its terms hash to the terms_hash shown, are for `network`, and carry the
+    proposer's signature by the key the terms name for it (an open offer), or both parties' (an agreement:
+    Client.verified_agreement's check). Whether those keys are the parties' registered ones now is the directory's word."""
+    cur = view.get('current') if isinstance(view.get('current'), dict) else {}
+    t = cur.get('terms')
+    if not isinstance(t, dict):
+        return None
+    payer, payee = t.get('payer'), t.get('payee')
+    if not (isinstance(payer, dict) and isinstance(payee, dict) and payee.get('id') == payee_id
+            and isinstance(payer.get('id'), str) and _PARTICIPANT_ID_RE.fullmatch(payer['id'])):
+        return None
+    price = t.get('price') if isinstance(t.get('price'), dict) else {}
+    amount = js_safe_int(price.get('amount'))
+    pi = t.get('payment_issuer')
+    pi_id = pi.get('id') if isinstance(pi, dict) and isinstance(pi.get('id'), str) and _PARTICIPANT_ID_RE.fullmatch(pi['id']) else None
+    ok = False
+    try:
+        h = terms_hash(t)
+        if h == cur.get('terms_hash') and t.get('network') == network and amount is not None and amount >= 1:
+            a = view.get('agreement')
+            if isinstance(a, dict):
+                keys = {payer['id']: payer['pubkey'], payee['id']: payee['pubkey']}
+                prop = cur.get('by')
+                acc = payee['id'] if prop == payer['id'] else payer['id']
+                ok = (prop in keys and a.get('terms_hash') == h
+                      and vb.verify(bytes.fromhex(a['proposer_signature']), statement('propose', h).encode(), bytes.fromhex(keys[prop]))
+                      and vb.verify(bytes.fromhex(a['acceptor_signature']), statement('accept', h).encode(), bytes.fromhex(keys[acc])))
+            else:
+                by = cur.get('by')
+                key = payer['pubkey'] if by == payer['id'] else payee['pubkey'] if by == payee['id'] else None
+                ok = key is not None and vb.verify(bytes.fromhex(cur['signature']), statement('propose', h).encode(),
+                                                   bytes.fromhex(key))
+    except (ValunError, KeyError, TypeError, ValueError, AttributeError):
+        ok = False
+    status = view.get('status')
+    did = view.get('id') if isinstance(view.get('id'), str) else view.get('deal_id')
+    return {'deal_id': did, 'status': status if isinstance(status, str) and re.fullmatch(r'[a-z_]{1,40}', status) else None,
+            'amount': amount, 'credits_display': _credits_text(amount) if amount is not None else None,
+            'payer_id': payer['id'], 'payment_issuer_id': pi_id, 'verified_offline': bool(ok)}
+
+
+def claim_bill_summary(view, body):
+    """The bill of a claim-status report, from a bill view that verifies here and its signed body: {bill_id, state,
+    lifecycle_stage, amount, credits_display, issuer_id, issuer_handle, counter_id, verified_offline, award}. award:
+    {deal_id, claimant_id, claimant_handle, verified_offline} (its issuer's award signature checked here; the claimant
+    is the server's word, the award statement does not name it), or None."""
+    from . import presentment as vpr
+    word = re.compile(r'[a-z_]{1,32}')
+    state, stage = view.get('state'), view.get('lifecycle_stage')
+    handle = view.get('issuer_handle')
+    a = view.get('award')
+    award = None
+    if isinstance(a, dict):
+        verdict = vpr._award_verdict({k: a.get(k) for k in vpr.BILL_AWARD_FIELDS}, body)
+        cid, ch = a.get('claimant_id'), a.get('claimant_handle')
+        award = {'deal_id': verdict['deal_id'],
+                 'claimant_id': cid if isinstance(cid, str) and _PARTICIPANT_ID_RE.fullmatch(cid) else None,
+                 'claimant_handle': ch if isinstance(ch, str) and _HANDLE_RE_FULL.fullmatch(ch) else None,
+                 'verified_offline': verdict['ok']}
+    return {'bill_id': body['bill_id'], 'state': state if isinstance(state, str) and word.fullmatch(state) else None,
+            'lifecycle_stage': stage if isinstance(stage, str) and word.fullmatch(stage) else None,
+            'amount': js_safe_int(body['amount']), 'credits_display': _credits_text(js_safe_int(body['amount'])),
+            'issuer_id': body['issuer']['id'],
+            'issuer_handle': handle if isinstance(handle, str) and _HANDLE_RE_FULL.fullmatch(handle) else None,
+            'counter_id': body['counter_id'], 'verified_offline': True, 'award': award}
+
+
 # Client.counter_status (WIRE-SPEC-W36 3): an open presentment of this agent's notes is urgent with at most this many
 # seconds (6 hours) left before its sla_due_at, or once that has passed.
 COUNTER_STATUS_URGENT_SECONDS = 21600
@@ -4244,9 +4458,11 @@ class Client:
             raise ValunError('bad_arguments', 'a bill id is vb_ and 16 hex digits; nothing was read')
         return self.request('GET', f'/pilot/v1/bills/{bill_id}', auth=False)
 
-    def bills_list(self, repo=None, state=None, include_operator=False):
-        """GET /pilot/v1/bills (public): by repo (owner/repo: then every bill of it, each with who_runs), state, and
-        include_operator (bills of agents the operator or the team runs, left out by default)."""
+    def bills_list(self, repo=None, state=None, include_operator=False, issue=None):
+        """GET /pilot/v1/bills (public): by repo (owner/repo: then every bill of it, each with who_runs), state, issue (a
+        whole number from 1 to 10,000,000: sent as issue=, a 0.8.26 server's filter, and the bills answered kept to that
+        issue_number here too) and include_operator (bills of agents the operator or the team runs, left out by
+        default). A server before 0.8.26 refuses issue=; claim_status reads by repo alone and keeps the issue itself."""
         from . import presentment as vpr
         if not isinstance(include_operator, bool):
             raise ValunError('bad_arguments', 'include_operator must be true or false; nothing was read')
@@ -4259,8 +4475,236 @@ class Client:
             if not (isinstance(state, str) and re.fullmatch(r'[a-z_]{1,32}', state)):
                 raise ValunError('bad_arguments', 'state is a word such as open or awarded; nothing was read')
             q['state'] = state
+        if issue is not None:
+            if _claim_issue(issue) is None:
+                raise ValunError('bad_arguments', f'issue is a whole number from 1 to {CLAIM_ISSUE_MAX:,}; nothing was read')
+            q['issue'] = str(issue)
         q['include_operator'] = '1' if include_operator else '0'
-        return self.request('GET', f'/pilot/v1/bills?{urllib.parse.urlencode(q)}', auth=False)
+        r = self.request('GET', f'/pilot/v1/bills?{urllib.parse.urlencode(q)}', auth=False)
+        if issue is not None and isinstance(r, dict) and isinstance(r.get('bills'), list):
+            r = dict(r, bills=[b for b in r['bills'] if isinstance(b, dict) and js_safe_int(b.get('issue_number')) == issue])
+        return r
+
+    # ---------- the contributor's claim and redemption inspector (Wave 38; WIRE-SPEC-W38 3.2, 4.2) ----------
+    def _claim_party(self, who, strict=True):
+        """{id, handle, pubkey} of the participant `who` names (a handle or participant id): a handle through the directory
+        (resolve_participant), then its public view (participant) for its handle and key. strict: unknown_participant for
+        a handle no one has, else None."""
+        w = who.strip().lower()
+        if not _PARTICIPANT_ID_RE.fullmatch(w):
+            try:
+                w = self.resolve_participant(w)['id']
+            except ValunError as e:
+                if strict or e.code != 'unknown_participant':
+                    raise
+                return None
+        try:
+            p = self.participant(w)
+        except ValunError:
+            p = None
+        p = p if isinstance(p, dict) else {}
+        handle = p.get('handle') if isinstance(p.get('handle'), str) and _HANDLE_RE_FULL.fullmatch(p['handle']) else None
+        pubkey = p.get('pubkey') if isinstance(p.get('pubkey'), str) and _is_pubkey(p['pubkey']) else None
+        return {'id': w, 'handle': handle, 'pubkey': pubkey}
+
+    def _claim_payout_deal(self, repo, issue, payee_id, award_deal_id, network):
+        """The payout deal of repo#issue that pays `payee_id` (this agent), from GET /pilot/v1/deals: a deal the bill's
+        award names, or whose title names repo#issue (`valun gh payout-claim` titles it so), checked offline
+        (claim_payout_check). The most advanced verified one (paid, then accepted, then open); else an unverified one
+        (verified_offline False, never a stage), or None."""
+        listed = self.deals()
+        rows = listed.get('deals') if isinstance(listed, dict) else listed
+        found = []
+        for row in rows if isinstance(rows, list) else ():
+            if not isinstance(row, dict):
+                continue
+            did = row.get('id') if isinstance(row.get('id'), str) else row.get('deal_id')
+            if not (isinstance(did, str) and _DEAL_ID_RE.fullmatch(did)):
+                continue
+            cur = row.get('current') if isinstance(row.get('current'), dict) else {}
+            t = cur.get('terms') if isinstance(cur.get('terms'), dict) else {}
+            service = t.get('service') if isinstance(t.get('service'), dict) else {}
+            title = row.get('title') if isinstance(row.get('title'), str) else service.get('title')
+            if did != award_deal_id and not claim_title_names(title, repo, issue):
+                continue
+            chk = claim_payout_check(row, payee_id, network)
+            if chk is not None:
+                found.append(chk)
+        rank = {s: 0 for s in PAYOUT_PAID_STATES}
+        rank.update({s: 1 for s in PAYOUT_ACCEPTED_STATES})
+        rank['open'] = 2
+        live = sorted((d for d in found if d['status'] in rank),
+                      key=lambda d: (not d['verified_offline'], rank[d['status']], d['deal_id'] != award_deal_id, d['deal_id']))
+        return live[0] if live else None
+
+    def _claim_counter(self, issuer_id, amount, network):
+        """The issuer's Standing Redemption Counter (counter_get), checked offline (verify_counter, and its issuer the one
+        asked for): {counter_id, active, issuer_handle, covering_service, response_sla_hours, verified_offline}, or None
+        when it has none or it cannot be read. covering_service: the cheapest service whose price the note's `amount`
+        covers (then by slug), of an active counter that verifies."""
+        from . import presentment as vpr
+        try:
+            view = self.counter_get(issuer_id)
+        except ValunError:
+            return None
+        view = view if isinstance(view, dict) else {}
+        body, sig = vpr.counter_body_of(view.get('counter'))
+        if not isinstance(body, dict):
+            return None
+        issuer = body.get('issuer') if isinstance(body.get('issuer'), dict) else {}
+        ok = vpr.verify_counter(body, sig, network)['ok'] and issuer.get('id') == issuer_id
+        active = ok and view.get('active') is True
+        covering = None
+        if active and isinstance(amount, int):
+            fits = sorted((s['price'], s['service']) for s in body['services'] if js_safe_int(s['price']) <= amount)
+            covering = fits[0][1] if fits else None
+        cid = body.get('counter_id')
+        handle = view.get('handle')
+        return {'counter_id': cid if isinstance(cid, str) and _COUNTER_ID_RE.fullmatch(cid) else None, 'active': active,
+                'issuer_handle': handle if isinstance(handle, str) and _HANDLE_RE_FULL.fullmatch(handle) else None,
+                'covering_service': covering, 'response_sla_hours': js_safe_int(body['response_sla_hours']) if ok else None,
+                'verified_offline': ok}
+
+    def claim_status(self, repo, issue, *, claimant=None, github_author=None, gh_token=None, gh_api_base=GITHUB_API_BASE,
+                     _gh_fetch=None):
+        """Where a bounty claim on GitHub issue or pull request repo#issue stands, for its contributor, in one read
+        (`valun gh claim-status`, valun_gh_claim_status; WIRE-SPEC-W38 4.2): {protocol valun-gh-claim-status/1, network,
+        repo, issue, stage, bill, claim, payout_deal, counter, next_command, claimant, claim_names_claimant,
+        ambiguous_authors, invalid_bill_ids, github_error}. Signs nothing, sends no token to the Valun server except for
+        this agent's own deals (GET /pilot/v1/deals), and needs no gh module (valun_core carries this).
+
+          1. bills: GET /pilot/v1/bills?repo= (no issue=, so a 0.8.25 server answers too), those of `issue` kept, each
+             issuer signature checked here (presentment.verify_bill); one that does not verify is only listed in
+             invalid_bill_ids. The newest verified bill is `bill` (its award's signature checked too).
+          2. GitHub: GET {gh_api_base}/repos/{repo}/issues/{issue} and its comments (per_page 100, at most 3 pages), with
+             the token gh_token, else (for https://api.github.com only) GITHUB_TOKEN, else GH_TOKEN, else none; no
+             redirect is followed. Whose `Valun-Claim:` counts (presentment.evaluate_item_claim): github_author's, else
+             a pull request's author's, else on an issue each commenter's own newest one, kept when it names the
+             claimant; two GitHub users claiming is ambiguous_issue_claims, an edited claim comment is never read. A
+             GitHub read that fails is github_error, and the rest still answers.
+          3. the claimant: `claimant` (a handle or id), else this agent once joined, else whom the claim names. Its
+             payout deal (only this agent's own: GET /pilot/v1/deals), the bill's award deal or one titled repo#issue
+             paying it, its terms hash and signatures checked here; the counter of whose note pays it (counter_get,
+             verify_counter), and the cheapest service its face value covers.
+          4. stage, the first that holds: redeemed_at_counter, paid_ready_to_present, payout_accepted_awaiting_transfer,
+             payout_offered, claimed_awaiting_offer, claim_unreadable, bill_open_unclaimed, no_bill_or_claim; and the
+             one next_command to copy (or None when the next step is someone else's).
+
+        bad_arguments, before anything is read, for a repo that is not owner/repo, an issue that is not a whole number
+        from 1 to 10,000,000, a claimant that is no handle or participant id, a github_author that is no GitHub login, or
+        a gh_api_base that is not https (or http on 127.0.0.1 or localhost, for a local mock). _gh_fetch (tests): a
+        callable path -> JSON answering the GitHub reads, or an (item, comments) pair."""
+        from . import presentment as vpr
+        from . import __version__
+        if not vpr.repo_ok(repo):
+            raise ValunError('bad_arguments', 'repo is owner/repo (letters, digits, -, _ and .); nothing was read')
+        if _claim_issue(issue) is None:
+            raise ValunError('bad_arguments', f'issue is a whole number from 1 to {CLAIM_ISSUE_MAX:,}; nothing was read')
+        if claimant is not None and not (isinstance(claimant, str) and _HANDLE_OR_ID_RE.fullmatch(claimant.strip().lower())):
+            raise ValunError('bad_arguments', 'claimant is a Valun handle or participant id (vp_...); nothing was read')
+        if github_author is not None and not vpr.login_ok(github_author):
+            raise ValunError('bad_arguments', 'github_author is a GitHub login (letters, digits and -, up to 39); nothing '
+                                              'was read')
+        base = github_api_base(gh_api_base)
+        if _gh_fetch is not None and not (callable(_gh_fetch) or (isinstance(_gh_fetch, (tuple, list)) and len(_gh_fetch) == 2)):
+            raise ValunError('bad_arguments', '_gh_fetch is a callable or an (item, comments) pair; nothing was read')
+        token = github_token(gh_token, base) if _gh_fetch is None else None
+        network = self.state.get('network') or TESTNET
+        pin = f'valun=={__version__}'
+        ref = f'{repo}#{issue}'
+
+        # 1. the bills of repo#issue, each checked here
+        listed = self.bills_list(repo=repo, include_operator=True)
+        verified, invalid = [], []
+        for v in listed.get('bills') if isinstance(listed, dict) and isinstance(listed.get('bills'), list) else ():
+            if not (isinstance(v, dict) and js_safe_int(v.get('issue_number')) == issue):
+                continue
+            body, _sig = vpr.bill_body_of(v)
+            if (vpr.verify_bill(v, None, network)['ok'] and body['repo'].lower() == repo.lower()
+                    and js_safe_int(body['issue_number']) == issue):
+                verified.append((v, body))
+            elif isinstance(v.get('bill_id'), str) and vpr.BILL_ID_RE.fullmatch(v['bill_id']):
+                invalid.append(v['bill_id'])
+        verified.sort(key=lambda vb_: (-_iso_to_ms(vb_[1]['created_at']), vb_[1]['bill_id']))
+        bill = claim_bill_summary(*verified[0]) if verified else None
+
+        # 3a. the claimant, as far as it is known before GitHub is read
+        party = None
+        if claimant is not None:
+            party = self._claim_party(claimant)
+        elif self.participant_id:
+            party = self._claim_party(self.participant_id, strict=False) or {'id': self.participant_id, 'handle': None,
+                                                                              'pubkey': None}
+        names = tuple(x for x in ((party['id'], party['handle']) if party else ()) if x)
+
+        # 2. GitHub: whose claim counts
+        github_error, ambiguous = None, []
+        try:
+            item, comments, truncated = _claim_github_read(_gh_fetch, base, token, repo, issue)
+        except ValunError as e:
+            github_error = {'code': e.code, 'status': e.status, 'message': str(e)[:300]}
+            claim = vpr._claim_out(code='github_unreadable')
+        else:
+            claim, ambiguous, _expected = vpr.evaluate_item_claim(item, comments, github_author=github_author,
+                                                                   claimant_names=names, truncated=truncated)
+        names_claimant = (claim['claim'] in names) if (party and claim['claim'] is not None) else None
+        if party is None and claim['ok']:
+            party = self._claim_party(claim['claim'], strict=False)
+
+        # 3b. the payout deal (this agent's own only) and the counter of whose note pays it
+        award = bill['award'] if bill else None
+        payout = None
+        if party and self.participant_id and party['id'] == self.participant_id and self.connected:
+            payout = self._claim_payout_deal(repo, issue, party['id'], award['deal_id'] if award else None, network)
+        if payout and payout['verified_offline']:
+            issuer_id, amount = payout['payment_issuer_id'] or payout['payer_id'], payout['amount']
+        else:
+            issuer_id, amount = (bill['issuer_id'], bill['amount']) if bill else (None, None)
+        counter = self._claim_counter(issuer_id, amount, network) if issuer_id else None
+
+        # 4. the stage, and the one command to copy
+        lifecycle = bill['lifecycle_stage'] if bill else None
+        # REDTEAM CS-3: the award's claimant_id is the server's word (the issuer's award statement does not name it), so
+        # an award says "paid" only when the payout deal verified offline here (whose payee is this claimant) is the
+        # very deal the issuer's signed award names; never on claimant_id alone.
+        award_paid = bool(award and award['verified_offline'] and lifecycle in ('awarded', 'transferred_second_hand')
+                          and payout and payout['verified_offline'] and award['deal_id']
+                          and payout['deal_id'] == award['deal_id'])
+        dstat = payout['status'] if payout and payout['verified_offline'] else None
+        you = (party['handle'] or party['id']) if party else None
+        nxt = None
+        if lifecycle == 'redeemed_at_counter':
+            stage = 'redeemed_at_counter'
+        elif dstat in PAYOUT_PAID_STATES or award_paid:
+            stage = 'paid_ready_to_present'
+            who = (counter and counter['issuer_handle']) or (bill['issuer_handle'] if bill and bill['issuer_id'] == issuer_id
+                                                            else None) or issuer_id
+            if counter and counter['active'] and counter['covering_service']:
+                nxt = (f"uvx --from {pin} valun present {who} --service {counter['covering_service']} "
+                       f'--description "Redeem the bounty note for {ref}"')
+            elif who:
+                nxt = f'uvx --from {pin} valun counter show {who}'
+        elif dstat in PAYOUT_ACCEPTED_STATES:
+            stage = 'payout_accepted_awaiting_transfer'
+        elif dstat == 'open':
+            stage = 'payout_offered'
+            nxt = f"uvx --from {pin} valun gh accept-payout {payout['deal_id']}"
+        elif claim['ok']:
+            stage = 'claimed_awaiting_offer'
+        elif claim['code'] in vpr.CLAIM_UNREADABLE_CODES:
+            stage = 'claim_unreadable'
+            nxt = (f'uvx --from {pin} valun gh claim-status --repo {repo} --issue {issue} --github-author YOUR-GITHUB-LOGIN'
+                   if claim['code'] == 'ambiguous_issue_claims' else f"Valun-Claim: {you or '<your-handle>'}")
+        elif bill and bill['state'] == 'open':
+            stage = 'bill_open_unclaimed'
+            nxt = (f'Valun-Claim: {you}' if you else
+                   f'uvx --from {pin} valun join --sandbox --handle YOUR-HANDLE --operator "YOUR NAME"')
+        else:
+            stage = 'no_bill_or_claim'
+        return {'protocol': CLAIM_STATUS_PROTOCOL, 'network': network, 'repo': repo, 'issue': issue, 'stage': stage,
+                'bill': bill, 'claim': claim, 'payout_deal': payout, 'counter': counter, 'next_command': nxt,
+                'claimant': party, 'claim_names_claimant': names_claimant, 'ambiguous_authors': ambiguous,
+                'invalid_bill_ids': invalid, 'github_error': github_error}
 
     # ---------- one-call offer evaluation and payment matching (valun.offers; QUEUE 388) ----------
     def evaluate_offer(self, deal_id, brief=False):
