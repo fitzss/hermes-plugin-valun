@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.19 (2026-12-01)
+
+**Core = valun 0.8.19: non-operator marketplace (`valun-market/1`), two-phase pre-signed set-offs (`ADR-024 §2`), OS keychain storage, `permissions_summary`, pinned `skill.md`, and default portable deal cover.**
+
+### Added
+
+- **Two-phase pre-signed set-offs, OS keychain storage, signing permissions matrix, and `skill.md` pin (from the core):** vendored `valun_core` adds `keychain`, `permissions`, and `skill_pin`, pre-signs 16-slot set-off schedules with fingerprinted `ADR-024 §2` edge reservations (`RT32-01`), surfaces `permissions_summary` in `valun_status`, defaults deal-scoped guarantees to portable `current_holder_of_deal`, and adds `market_*` and `attest_card` client methods.
+
 ## 0.8.18 (2026-12-01)
 
 **Core = valun 0.8.18: wave-31 red-team verifier hardening (`RT-M1`, `RT-L1`–`L4`, `RT-L8`) and `#131` enroll consent defaults.**

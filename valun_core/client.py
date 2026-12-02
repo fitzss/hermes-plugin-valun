@@ -117,7 +117,7 @@ def retired_pilot(state, server_network):
 CORE_STATE_KEYS = ('issued', 'records', 'signed', 'novated_edges', 'transfer_attempts', 'approved_payments', 'consent_policy',
                    'consent_loop', 'consents_last_run_ms', 'consent_log', 'pins', 'journal_seq', 'consents_last_safe_run_ms',
                    'consent_roles_declared', 'guarantee_honors', 'sandbox_tour_done', 'subrogations', 'anchor_consents',
-                   'mandate_record_pubkey', 'mandate_honors')
+                   'mandate_record_pubkey', 'mandate_honors', 'setoff_reservations')
 # Timestamp residues (ts mod 1000) the v3 tracker keeps for other operations: an ordinary note never uses them.
 RESERVED_MS_FROM = 995
 
@@ -181,6 +181,27 @@ LOCAL_CHOICES = ('no_server_id', 'server_unknown', 'server_ended')
 # so the server's word never lets this client sign a payment sooner.
 NEVER_APPLIED_TRANSFER = ('void_rejected', 'void_stale', 'void_expired', 'expired', 'cancelled', 'refused',
                           'void_key_revoked')
+# Wave 32 red team, RT32-13: the server checks at most 128 slot signatures in one set-off consent
+# (SETOFF_SLOT_SIGNATURES_MAX), while a valid hub of 14 edges with 15 later slots signs 210. A two-phase set-off's later
+# slots go in whole-slot batches of at most this many signatures, one request each (slot_signature_batches).
+SLOT_SIGNATURES_PER_POST = 120
+
+
+def slot_signature_batches(slot_signatures, limit=SLOT_SIGNATURES_PER_POST):
+    """[{slot_timestamp, signatures}] in order, cut into batches of whole slots holding at most `limit` signatures each:
+    a slot is never split (the server takes each slot's signatures over every edge of mine at once), and a slot alone
+    above `limit` goes in a batch of its own. [] for none."""
+    batches, cur, n = [], [], 0
+    for g in slot_signatures or []:
+        k = len(g['signatures'])
+        if cur and n + k > limit:
+            batches.append(cur)
+            cur, n = [], 0
+        cur.append(g)
+        n += k
+    if cur:
+        batches.append(cur)
+    return batches
 # A payment this client signed that the server held for the payer's owner (console approvals: review_deliveries holds
 # the IOU, or the payment by transfer, signed when the agent accepts a delivery) and that ended without being released:
 # its owner rejected it in the owner console, or the server voided it (stale when the owner approved it, a key revoked,
@@ -434,6 +455,29 @@ def surety_fields(backing_level, collateral_ref, surety_fee, issuer_id, cap, net
     return fields
 
 
+def default_guarantee_scope(scope, origin_deal_id, deals=None, covers=None):
+    """Wave 32 (Boardy #8): portable deal cover is the default. An offer that names the deal whose note it backs
+    (origin_deal_id) and no scope is current_holder_of_deal: valun-guarantee/2 (or /3 with a backing level), covers
+    issuer_payment_for_deal, allocation fifo, following that note to whoever holds it. covers='issuer_debt_to_creditor'
+    keeps valun-guarantee/1 (the named creditor's cover, which takes no origin deal: refused with one), and an offer
+    without an origin deal is as before. Returns the scope to use (check_guarantee_scope then checks the whole)."""
+    if covers is not None:
+        if covers not in (GUARANTEE_COVERS, GUARANTEE_COVERS_DEAL, GUARANTEE_COVERS_DEALS):
+            raise ValunError('bad_arguments', "covers must be 'issuer_debt_to_creditor', 'issuer_payment_for_deal' or "
+                                              "'issuer_payment_for_deals'; nothing was signed")
+        if covers == GUARANTEE_COVERS:
+            if origin_deal_id is not None or scope == 'current_holder_of_deal':
+                raise ValunError('bad_arguments', "covers='issuer_debt_to_creditor' covers the named creditor only: it "
+                                                  'takes no origin_deal_id; nothing was signed')
+            return scope
+        if covers == GUARANTEE_COVERS_DEALS:
+            return scope
+        return 'current_holder_of_deal' if scope is None else scope
+    if scope is None and origin_deal_id is not None and deals is None:
+        return 'current_holder_of_deal'
+    return scope
+
+
 def check_guarantee_scope(scope, origin_deal_id, deals=None):
     """Validate optional scope / origin_deal_id / deals combinations (fix inbox #195b) before reading or signing."""
     if scope is not None and (not isinstance(scope, str) or scope not in GUARANTEE_SCOPES):
@@ -466,6 +510,107 @@ def _call_holder_id(c):
 
 def statement(kind, *parts) -> str:
     return '\n'.join([f'valun-pilot/{kind}/1', *parts])
+
+
+# The open market (Wave 32, valun-market/1; WIRE-SPEC section 1): a listing is a JSON body its author's agent key signs,
+# over valun-pilot/market-post/1\n<listing_hash> (listing_hash: sha256 of the canonical body); a withdrawal over
+# valun-pilot/market-withdraw/1\n<listing_id>. kind offer: the author sells (the payee of the deal a taker proposes);
+# kind bounty: the author buys (the payer). Nothing in a listing moves value: a taker proposes an ordinary deal, which
+# names the listing (market_listing_id) so that the server counts its claims.
+MARKET_PROTOCOL = 'valun-market/1'
+MARKET_KINDS = ('offer', 'bounty')
+MARKET_ACCEPT_NOTES = ('any', 'portable_cover', 'own_only')
+MARKET_PAYMENT_MODES = ('own_note', 'held_note', 'any')
+MARKET_FIELDS = ('protocol', 'network', 'listing_id', 'author', 'kind', 'service', 'title', 'description', 'deliverable',
+                 'price', 'unit', 'accept_notes_from', 'min_cover_pct', 'payment_mode', 'guarantee_id', 'max_claims',
+                 'created_at', 'expires_at')
+MARKET_MAX_CLAIMS = 50
+MARKET_MAX_TTL_HOURS = 720                     # 30 days
+MARKET_TEXT_MAX = {'title': 120, 'description': 2000, 'deliverable': 500}
+LISTING_ID_RE = re.compile(r'vm_[0-9a-f]{16}')
+SERVICE_SLUG_RE = re.compile(r'[a-z0-9][a-z0-9_-]{1,39}')
+_HANDLE_OR_ID_RE = re.compile(r'vp_[0-9a-f]{12}|[a-z][a-z0-9_-]{2,23}')
+_GUARANTEE_ID_RE = re.compile(r'vg_[0-9a-f]{16}')
+
+
+def market_post_statement(listing_hash_hex):
+    """What an author's agent key signs to post a listing whose hash is `listing_hash_hex`."""
+    return statement('market-post', listing_hash_hex)
+
+
+def market_withdraw_statement(listing_id):
+    """What an author's agent key signs to withdraw its listing `listing_id`."""
+    return statement('market-withdraw', listing_id)
+
+
+def listing_hash(body):
+    """The hash a listing's signature covers: sha256 of its canonical body (the server's listingHash)."""
+    return sha256_hex(canonical(body))
+
+
+def listing_body_of(view):
+    """The signed body of a listing as GET /market shows it (its signed fields, listing_id from its id, author {id,
+    pubkey}; protocol valun-market/1 when the view names none, or null), or None when the view lacks one of them."""
+    if not isinstance(view, dict) or not isinstance(view.get('author'), dict):
+        return None
+    protocol = view.get('protocol')
+    body = {'protocol': MARKET_PROTOCOL if protocol is None else protocol, 'network': view.get('network'),
+            'listing_id': view.get('id'), 'author': {'id': view['author'].get('id'), 'pubkey': view['author'].get('pubkey')}}
+    for k in MARKET_FIELDS[4:]:
+        if k not in view:
+            return None
+        body[k] = view[k]
+    return body
+
+
+# verify_listing's codes, each with its problem (js/src/client.js verifyListing gives the same ones).
+LISTING_PROBLEMS = {'missing_field': 'the listing lacks a signed field',
+                    'wrong_network': 'the listing is signed for another network than the one expected',
+                    'bad_price': 'its price is not a whole number',
+                    'unhashable': 'the listing cannot be hashed',
+                    'hash_mismatch': 'its listing_hash is not the hash of its signed fields',
+                    'bad_signature': "its signature is not its author's key over its hash"}
+
+
+def _listing_verdict(code, h=None, body=None):
+    text = lambda v: v if isinstance(v, str) else None  # noqa: E731 - the signed domain, when it is text
+    return {'ok': code is None, 'code': code, 'listing_hash': h,
+            'network': text(body.get('network')) if body else None, 'protocol': text(body.get('protocol')) if body else None,
+            'problem': LISTING_PROBLEMS.get(code)}
+
+
+def verify_listing(view, network=None):
+    """Check a listing offline: {ok, code, listing_hash, network, protocol, problem}. `network`: the network the
+    listing must be signed for (None or '': none expected). A view that names a network other than that one is refused
+    at once, wrong_network (Wave 32 red team, RT32-08: a valid signature over another network's listing is a replay,
+    never a pass); a view that names none is hashed for `network`, else the testnet. Then its price must be a whole
+    number (bad_price), and its body (listing_body_of) must be one canonical_strict writes, the one domain both clients
+    hash alike (unhashable: a fraction, a number beyond 2^53 - 1, a lone surrogate), must hash to its listing_hash
+    (hash_mismatch), and its signature must be its author's key over valun-pilot/market-post/1\n<listing_hash>
+    (bad_signature). network and protocol: the signed domain, the view's own on wrong_network. The key is the server's
+    word that it is the author's (GET /participants shows the current one). TypeError for a `network` that is not text.
+    js/src/client.js verifyListing gives the same verdict, field for field."""
+    if network is not None and not isinstance(network, str):
+        raise TypeError('network is the name of the network the listing must be signed for')
+    expected = network or None
+    body = listing_body_of(view)
+    if body is None:
+        return _listing_verdict('missing_field')
+    if expected is not None and body['network'] is not None and body['network'] != expected:
+        return _listing_verdict('wrong_network', None, body)
+    if body['network'] is None:
+        body['network'] = expected or TESTNET
+    if js_safe_int(body['price']) is None:
+        return _listing_verdict('bad_price', None, body)
+    try:
+        h = sha256_hex(canonical_strict(body))
+    except ValunError:
+        return _listing_verdict('unhashable', None, body)
+    if view.get('listing_hash') != h:
+        return _listing_verdict('hash_mismatch', h, body)
+    if not _text_signed(body['author']['pubkey'], market_post_statement(h), view.get('signature')):
+        return _listing_verdict('bad_signature', h, body)
+    return _listing_verdict(None, h, body)
 
 
 def _iso(dt) -> str:
@@ -1427,7 +1572,17 @@ def transport_cut(e):
 ENROLL_TRIES = 3                    # the request, and up to two more, the same, while no answer is read
 ENROLL_RETRY_S = (1.0, 3.0)         # the waits before the second and the third
 PENDING_ENROLLMENT_KEY = 'pending_enrollment'
-KEPT_AT_ENROLL = (PENDING_ENROLLMENT_KEY, 'server', 'network')     # what Client.enroll writes before it sends
+# Wave 32 red team, RT32-04: `valun key rotate` keeps the new agent key and a nonce of its own in the profile before it
+# revokes the old key: {participant_id, pubkey, secret, rotation_nonce, since} (rotation_intent_of). Its secret and nonce
+# are sealed in the OS keychain where the profile keeps its secrets (keychain.SLOTS).
+ROTATION_INTENT_KEY = 'rotation_intent'
+KEPT_AT_ENROLL = (PENDING_ENROLLMENT_KEY, 'server', 'network',     # what Client.enroll writes before it sends
+                  # Wave 32: and where it keeps the secrets (Client.secret_storage, keychain.adopt), taken back with them
+                  'secret_storage', 'signing_key_ref', 'agent_token_ref')
+# Bookkeeping a save adds that no state given to it holds (keychain.stage: the generation's revision, the names it
+# retired, and the names of the top-level secrets, which each new generation renames): never a difference between two
+# profiles
+_SAVE_BOOKKEEPING = ('keychain_rev', 'keychain_retired', 'signing_key_ref', 'agent_token_ref')
 _PID_RE = re.compile(r'vp_[0-9a-f]{12}')
 
 
@@ -1532,6 +1687,25 @@ def pending_enrollment_of(state):
     except Exception:  # noqa: BLE001 - a secret that is no key: not a pending enrollment
         return None
     return p
+
+
+def rotation_intent_of(state, participant_id=None):
+    """The key rotation a profile holds that has not reached its enrollment yet (RT32-04; `valun key rotate` wrote it
+    before revoking the old key): {participant_id, pubkey, secret, rotation_nonce (32 lowercase hex), since}, of
+    `participant_id` when one is given. None when there is none, or when it is not of that shape (its secret not the
+    key of its pubkey, say): it is then ignored, and the next rotation replaces it."""
+    r = state.get(ROTATION_INTENT_KEY) if isinstance(state, dict) else None
+    if not (isinstance(r, dict) and isinstance(r.get('participant_id'), str) and _PID_RE.fullmatch(r['participant_id'])
+            and (participant_id is None or r['participant_id'] == participant_id) and _is_pubkey(r.get('pubkey'))
+            and _is_secret_hex(r.get('secret')) and isinstance(r.get('rotation_nonce'), str)
+            and re.fullmatch(r'[0-9a-f]{32}', r['rotation_nonce']) and isinstance(r.get('since'), str)):
+        return None
+    try:
+        if vb.public_key(bytes.fromhex(r['secret'])).hex() != r['pubkey']:
+            return None
+    except Exception:  # noqa: BLE001 - a secret that is no key: no rotation intent
+        return None
+    return r
 
 
 def _is_secret_hex(v):
@@ -1740,6 +1914,16 @@ def _owner_note(note):
     return t
 
 
+def _forget_kept_secrets(store, view):
+    """An enrollment taken out of a profile file it made (Client._unkeep): the secrets it put in the OS keychain go too,
+    every name `view` (keychain.disk_view of that file, read before it was removed) gives (best effort; a store without
+    the keychain module kept none)."""
+    kc = getattr(store, '_keychain', lambda: None)()
+    if kc is None or not view:
+        return
+    kc.forget(store.path, kc.view_refs(view))
+
+
 def _attempt_edges(state):
     """The edges of this client's payment attempts: those of its attempt records, and those of its pending payment
     entries."""
@@ -1816,14 +2000,23 @@ class FileStore:
     lock costs one stat more; a '.wait' nobody wrote for LOCK_WAITER_S is removed by the next one that takes the lock."""
     LOCK_WAIT_S = 15.0
     LOCK_STALE_S = 30.0
+    # Wave 32 (Boardy #5): a profile marked "secret_storage": "os_keychain" keeps its secrets (the agent's key and token,
+    # and the key of an enrollment or join whose answer is awaited) in the OS keychain (keychain.py), never in its file:
+    # they are read back into self.state when the file is read (keychain.hydrate; keychain_problem says why one could
+    # not be), and put in the keychain when the file is written (keychain.stage, which leaves them out of it; a write
+    # whose secrets the keychain did not take writes nothing). RT32-05: new secrets go under names of a new generation,
+    # read back before the file that names them replaces the old one; the old generation is deleted by a save under
+    # the lock (keychain.commit). Any other profile is read and written as before.
     LOCK_WAITER_S = 0.05            # a '.wait' touched this recently: a waiter looks for the lock right now
     LOCK_HANDOFF_S = 0.03           # how long one about to take the lock lets such a waiter go first
 
     def __init__(self, path):
         self.path = path
         self.state = {}
+        self.keychain_problem = None
+        self._lock_depth = 0                # > 0 while this store holds the profile lock (_locked)
         if os.path.exists(path):
-            self.state = self._load()
+            self.state = self._load_hydrated()
         self.profile_server = self._server_of(self.state)
 
     @staticmethod
@@ -1880,12 +2073,69 @@ class FileStore:
 
     def _read(self):
         try:
-            data = self._load()
+            data = self._load_hydrated()
         except (OSError, ValueError):
             raise ValunError('records_unreadable', f'cannot read the profile {self.path}; nothing was changed or signed') from None
         if not isinstance(data, dict):
             raise ValunError('records_unreadable', f'the profile {self.path} is not a JSON object; nothing was changed or signed')
         return data
+
+    def _load_hydrated(self):
+        """The file's JSON with a keychain profile's secrets read back (_hydrated). A secret that is not in the keychain
+        while the file now names another generation (another process saved it, and its locked save deleted the one read
+        here: RT32-05) is read again from the new file, up to three times in all."""
+        for attempt in range(3):
+            data = self._load()
+            kc = self._keychain() if isinstance(data, dict) and data.get('secret_storage') == 'os_keychain' else None
+            view = kc.disk_view(data) if kc is not None else None
+            data = self._hydrated(data)
+            if kc is None or not self.keychain_problem or attempt == 2 or self.keychain_view(kc) == view:
+                return data
+        return data
+
+    def keychain_view(self, kc=None):
+        """keychain.disk_view() of the profile file as it is now (its JSON read again), or None (no file, not a keychain
+        profile's, unreadable, or a build without the keychain module)."""
+        kc = kc or self._keychain()
+        if kc is None:
+            return None
+        try:
+            with open(self.path, encoding='utf-8') as f:
+                return kc.disk_view(json.load(f))
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _keychain():
+        """The package's keychain module, or None where this module runs without it (the Hermes plugin's vendored
+        core, which keeps its secrets in Hermes's secret store)."""
+        try:
+            from . import keychain
+        except ImportError:
+            return None
+        return keychain
+
+    def _hydrated(self, data):
+        """`data` as read from the file, with a keychain profile's secrets read back into it (keychain.hydrate)."""
+        if isinstance(data, dict) and data.get('secret_storage') == 'os_keychain':
+            kc = self._keychain()
+            self.keychain_problem = (kc.hydrate(data, self.path) if kc is not None else
+                                     'this build of valun cannot reach the OS keychain')
+        return data
+
+    def _staged(self, state):
+        """(what the file holds of `state`, the keychain module, its generation): a keychain profile's secrets go to the
+        keychain first, under names no committed file names (keychain.stage, RT32-05), and are left out; any other
+        profile as it is ((state, None, None)). A keychain profile this build cannot reach is not written at all
+        (profile_unwritable)."""
+        if not (isinstance(state, dict) and state.get('secret_storage') == 'os_keychain'):
+            return state, None, None
+        kc = self._keychain()
+        if kc is None:
+            raise ValunError('profile_unwritable', f'the profile {self.path} keeps its secrets in the OS keychain, which '
+                                                   'this build of valun cannot reach; nothing was written')
+        disk, gen = kc.stage(state, self.path, self.keychain_view(kc), locked=self._lock_depth > 0)
+        return disk, kc, gen
 
     @staticmethod
     def _home():
@@ -1910,12 +2160,15 @@ class FileStore:
         # this user's SID, so that what an elevated run saves still opens from a normal shell: the RC's review,
         # windows-acl missed[2]), in a folder made private where it is missing.
         self._folder()
+        # before the file: a keychain that refuses a secret leaves the profile as it was; the file is replaced only once
+        # every secret of a new generation is in the keychain, read back (RT32-05)
+        disk, kc, gen = self._staged(state)
         tmp = f'{self.path}.{os.getpid()}.{os.urandom(4).hex()}.tmp'    # one per write: concurrent writers never share it
         h = self._home()
-        fd = h.open_new_private(tmp) if h is not None else os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
+            fd = h.open_new_private(tmp) if h is not None else os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                json.dump(state, f, indent=1)
+                json.dump(disk, f, indent=1)
                 f.flush()
                 os.fsync(f.fileno())
             for attempt in range(100):
@@ -1929,7 +2182,11 @@ class FileStore:
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
+            if kc is not None:
+                kc.abandon(gen)                # the file still names the generation it had: what was staged goes
             raise
+        if kc is not None:
+            kc.commit(state, gen)              # only now: the cache, the names in memory, and a locked save's garbage
         self.profile_server = self._server_of(state)
         try:
             os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)
@@ -1985,9 +2242,11 @@ class FileStore:
             with contextlib.suppress(OSError):
                 os.unlink(lock)
             raise
+        self._lock_depth = getattr(self, '_lock_depth', 0) + 1     # a save under it may delete old keychain names
         try:
             yield
         finally:
+            self._lock_depth -= 1
             self._release(lock, mark if written else None)
 
     def _wait_mark(self):
@@ -2101,6 +2360,9 @@ class Client:
         self.declare_roles = bool(declare_roles)
         self._opener = None                     # this client's own opener (server_opener), made at its first request
         self._read_cache = None                 # cached_reads(): what a composed read has read already
+        # Wave 32: fn(state) that marks where a new enrollment's secrets go (keychain.adopt), applied in the same locked
+        # step that keeps the key before it is sent (enroll), so that an enrollment taken out again takes it out too
+        self.secret_storage = None
 
     @contextlib.contextmanager
     def cached_reads(self):
@@ -2382,6 +2644,18 @@ class Client:
         """The enrollment this profile saved before sending it, which no answer has confirmed (pending_enrollment_of)."""
         return pending_enrollment_of(self.state)
 
+    def pending_enrollment_record(self, participant_id, code, secret_hex):
+        """The pending enrollment record enroll(participant_id, code, secret=secret_hex) keeps, on this client's network
+        and server: for a caller that must have it on disk before anything else changes (`valun key rotate`, RT32-04,
+        writes it in the same save that drops the revoked key). enroll then sends that very enrollment (a pending
+        enrollment sent again: the same key, code and proof)."""
+        if not _is_secret_hex(secret_hex):
+            raise ValunError('bad_arguments', 'the kept key is not a key (64 hex characters); nothing was sent')
+        return {'participant_id': participant_id, 'network': self.state.get('network') or NETWORK,
+                'server': (self._server or self.state.get('server') or '').rstrip('/'),
+                'pubkey': vb.public_key(bytes.fromhex(secret_hex)).hex(), 'secret': secret_hex, 'code': code,
+                'since': _iso(datetime.now(timezone.utc))}
+
     def _keeps_pending_keys(self):
         """Only a FileStore saves an enrollment's key before the request is sent: its profile file is private (0600) and
         holds the agent's key once enrolled anyway. Another store (the Hermes plugin keeps its secrets apart from its
@@ -2417,6 +2691,9 @@ class Client:
                     out[k] = copy.deepcopy(prior[k])
                 else:
                     out.pop(k, None)
+            if out.get('secret_storage') != 'os_keychain':      # no longer a keychain profile: none of its bookkeeping
+                for k in _SAVE_BOOKKEEPING:
+                    out.pop(k, None)
             return out
         try:
             with store._locked():
@@ -2426,7 +2703,10 @@ class Client:
                 p = disk.get(PENDING_ENROLLMENT_KEY)
                 if not (isinstance(p, dict) and p.get('pubkey') == pubkey):
                     return True                     # another enrollment's record by now: left as it is
-                if made and disk == written:
+                same = ({k: v for k, v in disk.items() if k not in _SAVE_BOOKKEEPING}
+                        == {k: v for k, v in written.items() if k not in _SAVE_BOOKKEEPING})
+                if made and same:
+                    view = store.keychain_view() if hasattr(store, 'keychain_view') else None   # what it names
                     for attempt in range(100):      # the file this enrollment made, as it made it
                         try:
                             os.unlink(store.path)
@@ -2436,6 +2716,7 @@ class Client:
                                 raise
                             _systime.sleep(0.01)
                     store.profile_server = None
+                    _forget_kept_secrets(store, view)       # Wave 32: what it put in the OS keychain goes too
                     state = restored(written, before)       # in memory, as it was before it was kept
                 else:
                     state = restored(disk, {} if made else before)
@@ -2531,6 +2812,8 @@ class Client:
                 state[PENDING_ENROLLMENT_KEY] = rec
                 state['server'] = server
                 state.setdefault('network', net)
+                if callable(self.secret_storage) and not (state.get('secret') or state.get('agent_token')):
+                    self.secret_storage(state)
                 written.clear()
                 written.update(copy.deepcopy(state))
             try:
@@ -3018,6 +3301,130 @@ class Client:
         self._check_owner(owner_token)
         return self.request('PUT', '/pilot/v1/owner/mandate', {'public_card': on}, token=owner_token)
 
+    # ---------- agent-signed budget cards (Wave 32, Boardy #7) ----------
+    def attest_card(self, card=None):
+        """Sign this agent's own budget card and post the signature (POST /pilot/v1/me/card-attest): valun-pilot/card-
+        attest/1 over this participant, this agent's key, the card hash and the tracker box and digest the card names
+        (tracker_commitment; 'unanchored' and 'none' when it names none). `card`: the card as GET /participants/{me}/card
+        answered it (read here when None). The hash signed is the one computed here from the card's mandate (canonical_
+        strict, as card_verify does): a card whose card_hash is not that is refused (card_hash_mismatch), and so is one
+        of another agent (bad_response); nothing is signed then. The server keeps the attestation while the card and key
+        are the same, and shows it as agent_attestation on /card and /check."""
+        from . import card_verify
+        pid = self.participant_id
+        if not pid:
+            raise ValunError('not_connected', 'this agent has no participant yet; nothing was signed')
+        c = self.card(pid) if card is None else card
+        agent = c.get('agent') if isinstance(c, dict) else None
+        if not (isinstance(agent, dict) and agent.get('id') == pid):
+            raise ValunError('bad_response', "the card is not this agent's own; nothing was signed")
+        try:
+            computed = sha256_hex(canonical_strict({'card': c['card'], 'network': c['network'], 'agent': pid,
+                                                    'mandate': c['mandate']}))
+        except Exception:  # noqa: BLE001 - a card canonical_strict cannot write
+            raise ValunError('bad_response', 'the card cannot be hashed; nothing was signed') from None
+        if c.get('card_hash') != computed:
+            raise ValunError('card_hash_mismatch', 'the card hash the server sent is not the hash of its mandate; '
+                                                   'nothing was signed')
+        tracker = card_verify.tracker_commitment_of(c)
+        if tracker is False:
+            raise ValunError('bad_response', 'the card names a tracker_commitment that is not of its shape; nothing was '
+                                             'signed')
+        box = tracker['box_id'] if tracker else None
+        digest = tracker['digest'] if tracker else None
+        text = card_verify.card_attest_statement(pid, self.pubkey, computed, box, digest)
+        body = {'card_hash': computed, 'tracker_box_id': box, 'tracker_digest': digest, 'signature': self._sign(text)}
+        return self.request('POST', card_verify.CARD_ATTEST_PATH, body)
+
+    # ---------- the open market (Wave 32, valun-market/1) ----------
+    def market_list(self, include_operator=False, kind='all', service=None):
+        """GET /pilot/v1/market: the active listings (public; no token sent). By default the server leaves out those of
+        authors the operator or the team runs (include_operator 0); include_operator=True lists them too, each with its
+        who_runs. kind: all, offer or bounty; service: a service slug."""
+        if not isinstance(include_operator, bool):
+            raise ValunError('bad_arguments', 'include_operator must be true or false; nothing was read')
+        if kind not in ('all',) + MARKET_KINDS:
+            raise ValunError('bad_arguments', 'kind must be all, offer or bounty; nothing was read')
+        if service is not None and not (isinstance(service, str) and SERVICE_SLUG_RE.fullmatch(service)):
+            raise ValunError('bad_arguments', 'service must be a service slug (blind-audit, repro-check); nothing was read')
+        q = f"include_operator={'1' if include_operator else '0'}&kind={kind}" + (f'&service={service}' if service else '')
+        return self.request('GET', f'/pilot/v1/market?{q}', auth=False)
+
+    def market_get(self, listing_id):
+        """GET /pilot/v1/market/<id>: one listing (public), whatever its state."""
+        if not (isinstance(listing_id, str) and LISTING_ID_RE.fullmatch(listing_id)):
+            raise ValunError('bad_arguments', 'a listing id is vm_ and 16 hex digits; nothing was read')
+        return self.request('GET', f'/pilot/v1/market/{listing_id}', auth=False)
+
+    def build_listing(self, kind, service, title, description, deliverable, price, accept_notes_from='any',
+                      min_cover_pct=0, payment_mode='own_note', guarantee_id=None, max_claims=5, ttl_hours=168,
+                      listing_id=None, now=None):
+        """The body of a listing by this agent (valun-market/1), checked as the server checks it; nothing is signed or
+        sent. price: a whole number of this network's unit; ttl_hours: 1 to 720 (30 days); max_claims: 1 to 50."""
+        if kind not in MARKET_KINDS:
+            raise ValunError('bad_arguments', 'kind must be offer or bounty; nothing was signed')
+        if not (isinstance(service, str) and SERVICE_SLUG_RE.fullmatch(service)):
+            raise ValunError('bad_arguments', 'service must be a slug of 2 to 40 characters (a-z, 0-9, - and _, starting '
+                                              'with a letter or digit); nothing was signed')
+        for name, v in (('title', title), ('description', description), ('deliverable', deliverable)):
+            if not (isinstance(v, str) and v.strip()) or len(v) > MARKET_TEXT_MAX[name]:
+                raise ValunError('bad_arguments', f'{name} must be text of 1 to {MARKET_TEXT_MAX[name]} characters; '
+                                                  'nothing was signed')
+            if _unsafe_text(v) or (name == 'title' and any(ch in v for ch in '\r\n\t')):
+                raise ValunError('bad_arguments', f'{name} contains control, bidi or invisible characters; nothing was '
+                                                  'signed')
+        if not (_nat(price) and 1 <= price <= nv.MAX_SAFE_INTEGER):
+            raise ValunError('bad_arguments', f'price must be a whole number of {self.unit}, at least 1; nothing was signed')
+        if isinstance(accept_notes_from, list):
+            if not (1 <= len(accept_notes_from) <= 32 and len(set(accept_notes_from)) == len(accept_notes_from)
+                    and all(isinstance(x, str) and _HANDLE_OR_ID_RE.fullmatch(x) for x in accept_notes_from)):
+                raise ValunError('bad_arguments', 'accept_notes_from must be any, portable_cover, own_only, or a list of '
+                                                  '1 to 32 distinct handles or participant ids; nothing was signed')
+            accept_notes_from = list(accept_notes_from)
+        elif accept_notes_from not in MARKET_ACCEPT_NOTES:
+            raise ValunError('bad_arguments', 'accept_notes_from must be any, portable_cover, own_only, or a list of '
+                                              'handles or participant ids; nothing was signed')
+        if not (_nat(min_cover_pct) and min_cover_pct <= 100):
+            raise ValunError('bad_arguments', 'min_cover_pct must be a whole number from 0 to 100; nothing was signed')
+        if payment_mode not in MARKET_PAYMENT_MODES:
+            raise ValunError('bad_arguments', 'payment_mode must be own_note, held_note or any; nothing was signed')
+        if guarantee_id is not None and not (isinstance(guarantee_id, str) and _GUARANTEE_ID_RE.fullmatch(guarantee_id)):
+            raise ValunError('bad_arguments', 'guarantee_id must be a guarantee id (vg_ and 16 hex digits); nothing was '
+                                              'signed')
+        if not (_nat(max_claims) and 1 <= max_claims <= MARKET_MAX_CLAIMS):
+            raise ValunError('bad_arguments', f'max_claims must be a whole number from 1 to {MARKET_MAX_CLAIMS}; nothing '
+                                              'was signed')
+        if not (_nat(ttl_hours) and 1 <= ttl_hours <= MARKET_MAX_TTL_HOURS):
+            raise ValunError('bad_arguments', f'ttl_hours must be a whole number from 1 to {MARKET_MAX_TTL_HOURS}; nothing '
+                                              'was signed')
+        if listing_id is None:
+            listing_id = 'vm_' + secrets.token_hex(8)
+        elif not (isinstance(listing_id, str) and LISTING_ID_RE.fullmatch(listing_id)):
+            raise ValunError('bad_arguments', 'listing_id must be vm_ and 16 hex digits; nothing was signed')
+        if not (self.participant_id and self.pubkey):
+            raise ValunError('not_connected', 'this agent is not joined; nothing was signed')
+        t0 = now if now is not None else datetime.now(timezone.utc)
+        return {'protocol': MARKET_PROTOCOL, 'network': self.network, 'listing_id': listing_id,
+                'author': {'id': self.participant_id, 'pubkey': self.pubkey}, 'kind': kind, 'service': service,
+                'title': title, 'description': description, 'deliverable': deliverable, 'price': int(price),
+                'unit': self.unit, 'accept_notes_from': accept_notes_from, 'min_cover_pct': int(min_cover_pct),
+                'payment_mode': payment_mode, 'guarantee_id': guarantee_id, 'max_claims': int(max_claims),
+                'created_at': _iso(t0), 'expires_at': _iso(t0 + timedelta(hours=ttl_hours))}
+
+    def market_post(self, kind, service, title, description, deliverable, price, **options):
+        """Sign and post a listing (POST /pilot/v1/market {body, signature}; build_listing takes the options). Returns
+        the server's view of it (its id, listing_hash, take_hint, ...)."""
+        body = self.build_listing(kind, service, title, description, deliverable, price, **options)
+        h = listing_hash(body)
+        return self.request('POST', '/pilot/v1/market', {'body': body, 'signature': self._sign(market_post_statement(h))})
+
+    def market_withdraw(self, listing_id):
+        """Withdraw a listing of this agent's (POST /pilot/v1/market/<id>/withdraw {signature})."""
+        if not (isinstance(listing_id, str) and LISTING_ID_RE.fullmatch(listing_id)):
+            raise ValunError('bad_arguments', 'a listing id is vm_ and 16 hex digits; nothing was signed')
+        return self.request('POST', f'/pilot/v1/market/{listing_id}/withdraw',
+                            {'signature': self._sign(market_withdraw_statement(listing_id))})
+
     # ---------- one-call offer evaluation and payment matching (valun.offers; QUEUE 388) ----------
     def evaluate_offer(self, deal_id, brief=False):
         """The decision packet of an offer that would pay this agent (its deal_id): whose note pays it, the offer, every
@@ -3341,7 +3748,7 @@ class Client:
                     problem = nv.unbound_note_problem(pair, state.get('novated_edges'), features)
                     if problem:
                         raise ValunError(problem, 'this edge requires a bound note')
-                _guarded(nv.apply_write_ahead, state, wa, _iso(datetime.now(timezone.utc)))
+                _guarded(nv.apply_write_ahead, state, wa, _iso(datetime.now(timezone.utc)), int(time.time() * 1000))
                 honors[call_id] = {'amount': amount, 'total': total, 'timestamp': ts, 'state': 'pending'}
             self._secret()
             try:
@@ -3483,13 +3890,16 @@ class Client:
 
     def build_guarantee_terms(self, issuer_id, creditor_id, cap, due_in_hours, callable_for_hours=168, honor_within_hours=24,
                               offer_valid_hours=24, note='', deals=None, scope=None, origin_deal_id=None,
-                              backing_level=None, collateral_ref=None, surety_fee=None):
+                              backing_level=None, collateral_ref=None, surety_fee=None, covers=None):
         """The terms of a guarantee this agent offers as backer: the issuer's and the creditor's registered keys, the cap
         in this network's unit, callable from due_in_hours from now for callable_for_hours, honored within
         honor_within_hours, open for offer_valid_hours (never past the expiry). With `deals` (1 to 10 deal ids, in which
         the issuer pays the creditor), it covers only what is unpaid of those deals (fix inbox #29). With
         scope='current_holder_of_deal' and origin_deal_id='vd_...', builds valun-guarantee/2 portable cover (#195b).
-        With backing_level (and collateral_ref, surety_fee: surety_fields), valun-guarantee/3 of either scope."""
+        With backing_level (and collateral_ref, surety_fee: surety_fields), valun-guarantee/3 of either scope.
+        Wave 32: origin_deal_id without scope is portable deal cover (default_guarantee_scope); covers=
+        'issuer_debt_to_creditor' keeps valun-guarantee/1."""
+        scope = default_guarantee_scope(scope, origin_deal_id, deals, covers)
         check_guarantee_scope(scope, origin_deal_id, deals)
         if deals is not None:
             _check_deal_ids(deals, 'bad_arguments')
@@ -3524,7 +3934,7 @@ class Client:
 
     def offer_guarantee(self, issuer_id, creditor_id, cap, due_in_hours, callable_for_hours=168, honor_within_hours=24,
                         offer_valid_hours=24, note='', deals=None, scope=None, origin_deal_id=None,
-                        backing_level=None, collateral_ref=None, surety_fee=None):
+                        backing_level=None, collateral_ref=None, surety_fee=None, covers=None):
         """Offer a guarantee as its backer (build_guarantee_terms), signed with statement guarantee-offer. With
         backing_level 'promise_only' or 'shared_reserve', valun-guarantee/3: shared_reserve also takes collateral_ref
         (chain and contract_hash as GET /info guarantees.collateral gives them, the box_id of a reserve of your key, its
@@ -3533,7 +3943,7 @@ class Client:
         info = self._guarantees_offered()
         t = self.build_guarantee_terms(issuer_id, creditor_id, cap, due_in_hours, callable_for_hours, honor_within_hours,
                                        offer_valid_hours, note, deals, scope, origin_deal_id,
-                                       backing_level, collateral_ref, surety_fee)
+                                       backing_level, collateral_ref, surety_fee, covers)
         offered = info.get('guarantees') if isinstance(info.get('guarantees'), dict) else {}
         if t['protocol'] == GUARANTEE_PROTOCOL_V3 and GUARANTEE_PROTOCOL_V3 not in (offered.get('supported_protocols') or []):
             raise ValunError('feature_unavailable', 'this Valun server takes no valun-guarantee/3 offers; nothing was signed')
@@ -3727,7 +4137,7 @@ class Client:
             if isinstance(was, dict) and was.get('state') == 'pending' and _nat(was.get('total')) and P >= was['total']:
                 raise ValunError('honor_pending', (f'your earlier note for this call ({was["total"]} {self.unit} in total to this creditor) may already be on '
                                                    f'the tracker: the edge is at {P} {self.unit} now. Refusing to sign another. Ask your operator.'))
-            _guarded(nv.apply_write_ahead, state, wa, signed_at)
+            _guarded(nv.apply_write_ahead, state, wa, signed_at, int(time.time() * 1000))
             if not _pins_of(state):
                 state['pins'] = dict(agreed)
             honors[guarantee_id] = {'cap': cap, 'calls': dict(mine, **{cid: {'amount': amount, 'state': 'pending', 'total': total, 'timestamp': ts}})}
@@ -3973,21 +4383,27 @@ class Client:
 
     def propose(self, counterparty_id, role, title, description, deliverable, price, deliver_by_hours=48, offer_ttl_hours=None,
                 pay_with=None, consideration=None, settlement_mode=None, supersedes_deal_id=None,
-                category=None, mandate_id=None, signed_mandate=None, private=False):
+                category=None, mandate_id=None, signed_mandate=None, private=False, market_listing_id=None):
         """Sign and send a new offer. pay_with (a participant id; None or 'own_note': none) names the payment issuer in the
         terms (build_terms payment_issuer); consideration (1..price) prices the work below face when paid with that note.
         settlement_mode 'rollover' with supersedes_deal_id (#265) offers terms that replace that deal's without a new note.
         private=True (valun-private/1): the description and the deliverable travel end-to-end encrypted to the
-        counterparty's registered key; the server stores only the envelopes (build_terms private)."""
+        counterparty's registered key; the server stores only the envelopes (build_terms private).
+        market_listing_id (vm_ + 16 hex; Wave 32): the market listing this offer takes, sent beside the signed terms
+        (not in them), so that the server checks the listing and counts its claims."""
+        if market_listing_id is not None and not (isinstance(market_listing_id, str)
+                                                  and LISTING_ID_RE.fullmatch(market_listing_id)):
+            raise ValunError('bad_arguments', 'market_listing_id must be vm_ and 16 hex digits; nothing was signed')
         check_offer_settlement(settlement_mode, supersedes_deal_id, pay_with, consideration)
         t = self.build_terms(counterparty_id, role, title, description, deliverable, price, deliver_by_hours, offer_ttl_hours,
                              payment_issuer=None if pay_with in (None, 'own_note') else pay_with, consideration=consideration,
                              settlement_mode=settlement_mode, supersedes_deal_id=supersedes_deal_id,
                              category=category, mandate_id=mandate_id, signed_mandate=signed_mandate, private=private)
         h = terms_hash(t)
-        return self._commit('propose', t['deal_id'], '/pilot/v1/deals',
-                            {'terms': t, 'terms_hash': h, 'signature': self._sign(statement('propose', h))},
-                            lambda view: holds_offer(view, h))
+        body = {'terms': t, 'terms_hash': h, 'signature': self._sign(statement('propose', h))}
+        if market_listing_id is not None:
+            body['market_listing_id'] = market_listing_id
+        return self._commit('propose', t['deal_id'], '/pilot/v1/deals', body, lambda view: holds_offer(view, h))
 
     def _commit(self, kind, deal_id, path, body, holds):
         """POST a commitment of `kind` (READ_BACK_KINDS) on deal `deal_id` and return the server's deal view. Its answer
@@ -4422,7 +4838,8 @@ class Client:
                'pins': _pins_of(state), 'records': state.get('records'), 'signed': state.get('signed'),
                'transfer_attempts': state.get('transfer_attempts'), 'novated_edges': state.get('novated_edges'),
                'features': list(features), 'consent_policy': state.get('consent_policy'),
-               'novation': getattr(self, '_novation', None)}
+               'novation': getattr(self, '_novation', None),
+               nv.SETOFF_RESERVATIONS_KEY: state.get(nv.SETOFF_RESERVATIONS_KEY)}
         ctx.update(extra)
         return ctx
 
@@ -4442,7 +4859,7 @@ class Client:
                 if r['ok'] and refuse is not None:
                     r = refuse(r) or r
                 if r['ok'] and r['to_sign']:
-                    _guarded(nv.apply_write_ahead, state, r['write_ahead'], signed_at)
+                    _guarded(nv.apply_write_ahead, state, r['write_ahead'], signed_at, int(time.time() * 1000))
                     if also is not None:
                         also(state, r)
                 return r
@@ -5364,11 +5781,26 @@ class Client:
         recently_resolved: [...]}). Reading it records the poll (presence) and may let the server propose set-offs."""
         return self.request('GET', '/pilot/v1/consents')
 
-    def submit_consent(self, consent_id, signatures, revisions):
+    def submit_consent(self, consent_id, signatures, revisions, slot_signatures=None):
         """POST /consents/{id} {signatures {'<edge>:<slot>': sig}, revisions {edge: n}}: send signatures this client made
         (process_consents() makes them after its firewall and write-ahead). The answer is the item as GET /consents
-        would now show it, plus rejected [{slot, code 'stale_revision', revision}]."""
-        return self.request('POST', f'/pilot/v1/consents/{_seg(consent_id)}', {'signatures': signatures, 'revisions': revisions})
+        would now show it, plus rejected [{slot, code 'stale_revision', revision}]. slot_signatures (Wave 32, a two-phase
+        set-off): [{slot_timestamp, signatures [{edge, role, new_total, timestamp, signature}]}], the later slots of its
+        schedule, sent with the primary signatures."""
+        body = {'signatures': signatures, 'revisions': revisions}
+        if slot_signatures:
+            body['slot_signatures'] = slot_signatures
+        return self.request('POST', f'/pilot/v1/consents/{_seg(consent_id)}', body)
+
+    def submit_slot_signatures(self, consent_id, slot_signatures, revisions=None):
+        """POST /consents/{id} {slot_signatures, revisions}, with no signatures at the active slot: more of a two-phase
+        set-off's later slots, deposited alone (Wave 32 red team, RT32-13: the server checks at most 128 slot signatures in
+        one consent, so _consent sends a large schedule in whole-slot batches, slot_signature_batches). The answer is the
+        item as it now stands."""
+        body = {'slot_signatures': slot_signatures}
+        if revisions:
+            body['revisions'] = revisions
+        return self.request('POST', f'/pilot/v1/consents/{_seg(consent_id)}', body)
 
     def refuse_consent(self, consent_id, reason=None):
         """POST /consents/{id}/refuse {reason?}: end a transfer (its deal becomes payment_due) or a set-off (a 24-hour
@@ -5537,6 +5969,8 @@ class Client:
             return 'waiting', self._consent_entry(item, r, reason='you have signed every slot of yours; waiting for the others')
         msgs = nv.slot_messages(r['to_sign'], item['tracker_nft_id'], item['denomination'])
         sigs = {slot: self._sign_message(m) for slot, m in msgs.items()}
+        slot_sigs = self._slot_signatures(r.get('slot_to_sign'), item['tracker_nft_id'], item['denomination'])
+        batches = slot_signature_batches(slot_sigs)         # RT32-13: the first goes with the primary signatures
         mine = {slot.rsplit(':', 1)[0] for slot in sigs}
         revisions = {e['edge']: e['revision'] for e in item['edges'] if e['edge'] in mine}
         # fix inbox #86: the records keep, with each new state written ahead, the signature made over it (before it is
@@ -5545,7 +5979,7 @@ class Client:
         if len(item['edges']) >= 2:
             self._update(lambda state: self._keep_anchor_consent(state, item, sigs, r['to_sign']))
         try:
-            ans = self.submit_consent(item['id'], sigs, revisions)
+            ans = self.submit_consent(item['id'], sigs, revisions, batches[0] if batches else None)
         except ValunError as e:
             # refused: the server recorded none of these signatures, unless it holds every one of this client's slots
             # already (already_signed: another consent run sent them), when the entries are the states they sign, and
@@ -5557,14 +5991,17 @@ class Client:
             return 'waiting', self._consent_entry(item, r, error=code,
                                                   reason=f'the server did not take the signatures{_said(code)}; tried '
                                                          'again on a later run')
-        answer = _server_word(ans.get('state')) if isinstance(ans, dict) else None
-        if answer in NEVER_APPLIED_TRANSFER:
-            self._settle(lambda state: state.get('anchor_consents', {}).pop(item['id'], None))
         rejected = [{'slot': x['slot'] if isinstance(x.get('slot'), str) and x['slot'] in sigs else None,
                      'code': _server_word(x.get('code')),
                      'revision': x.get('revision') if _nat(x.get('revision')) else None}
                     for x in (ans.get('rejected') if isinstance(ans, dict) and isinstance(ans.get('rejected'), list) else [])
                     if isinstance(x, dict)]
+        batched = {}
+        if len(batches) > 1 and not rejected:   # RT32-13: the rest of a large schedule, whole slots per request
+            ans, batched = self._more_slot_signatures(item['id'], revisions, batches, ans)
+        answer = _server_word(ans.get('state')) if isinstance(ans, dict) else None
+        if answer in NEVER_APPLIED_TRANSFER:
+            self._settle(lambda state: state.get('anchor_consents', {}).pop(item['id'], None))
         a = r['write_ahead']['attempt']
         tid = nv.shown_id(item['id'])
         if a is not None and tid:                # a regenerated transfer of my payment: the server's id of this attempt
@@ -5580,7 +6017,42 @@ class Client:
             self._settle(lambda state: state.get('anchor_consents', {}).pop(item['id'], None))
             return 'waiting', self._consent_entry(item, r, code='stale_revision', state=answer, rejected=rejected,
                                                   reason='an edge was regenerated while you signed; it is signed again on a later run')
-        return 'signed', self._consent_entry(item, r, state=answer, rejected=[])
+        return 'signed', self._consent_entry(item, r, state=answer, rejected=[], **batched)
+
+    def _more_slot_signatures(self, consent_id, revisions, batches, ans):
+        """RT32-13: after the first request (the primary signatures and batches[0]), each further batch of a two-phase
+        set-off's later slots in a request of its own (submit_slot_signatures), in order, while the item is still
+        collecting (a set-off that applied or ended needs no later slot). The primary signatures stand whatever a later
+        batch meets: one refused already_signed (its slots too old to apply, say) is passed over; any other error stops
+        the batches, and the slots not deposited are slots this set-off cannot apply at. Returns (the last answer,
+        {slot_batches: n sent of len(batches), slot_batches_error: code or None})."""
+        sent, error = 1, None
+        for batch in batches[1:]:
+            if not (isinstance(ans, dict) and _server_word(ans.get('state')) == 'collecting'):
+                break
+            try:
+                ans = self.submit_slot_signatures(consent_id, batch, revisions)
+            except ValunError as e:
+                if e.code == 'already_signed':
+                    continue
+                error = _server_word(e.code)
+                break
+            sent += 1
+        return ans, {'slot_batches': [sent, len(batches)], 'slot_batches_error': error}
+
+    def _slot_signatures(self, slot_to_sign, tracker_nft_id, denomination):
+        """A two-phase set-off's later slots, signed (Wave 32; the evaluator's slot_to_sign, rebuilt here as M(I,R,N,t_k),
+        R1): [{slot_timestamp, signatures [{edge, role ('issuer' | 'recipient': mine on that edge), new_total, timestamp,
+        signature}]}], or None for an item with none."""
+        if not slot_to_sign:
+            return None
+        out = []
+        for g in slot_to_sign:
+            msgs = nv.slot_messages(g['to_sign'], tracker_nft_id, denomination)
+            out.append({'slot_timestamp': g['slot_timestamp'], 'signatures': [
+                {'edge': nv.edge_key(i, rcp), 'role': 'issuer' if i == self.pubkey else 'recipient', 'new_total': total,
+                 'timestamp': ts, 'signature': self._sign_message(msgs[slot])} for slot, i, rcp, total, ts in g['to_sign']]})
+        return out
 
     def _consent_deal(self, item, role, run):
         """(deal context, payee's current key) for a payer or payee consent, from the deal it names, read and verified
@@ -6144,6 +6616,12 @@ class Client:
         pending, attempts, signatures}: how many entries (signatures) were dropped."""
         horizon = now_ms - RECORDS_KEEP_MS
         n = {'signed': 0, 'pending': 0, 'attempts': 0, 'signatures': 0}
+        held = state.get(nv.SETOFF_RESERVATIONS_KEY)    # Wave 32: a reservation past its end holds nothing
+        if isinstance(held, dict):
+            for edge in [k for k, r in held.items() if isinstance(r, dict) and _nat(r.get('until')) and r['until'] < now_ms]:
+                del held[edge]
+            if not held:
+                del state[nv.SETOFF_RESERVATIONS_KEY]
         signed = state.get('signed')
         if isinstance(signed, dict):
             for edge in list(signed):

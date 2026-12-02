@@ -33,6 +33,7 @@ from . import fences
 from . import forum as vforum
 from . import measure
 from . import novation as nv
+from . import permissions as vperm
 from . import private_envelope as pe
 from . import records
 from . import sandbox
@@ -1671,6 +1672,11 @@ def tool_arguments(name, args, unit=vc.UNIT):
             if a.get('supersedes_deal_id') is not None and a['supersedes_deal_id'] != alias:
                 raise vc.ValunError('bad_arguments', 'supersedes and supersedes_deal_id must name the same target; nothing was signed')
             a['supersedes_deal_id'] = alias
+    if (name == 'valun_offer_guarantee' and a.get('scope') is None and a.get('origin_deal_id') is not None
+            and a.get('deals') is None):
+        # Wave 32 (Boardy #8): an origin deal and no scope is portable deal cover, the default (client.
+        # default_guarantee_scope); the approval text and the terms signed both name it
+        a = dict(a, scope='current_holder_of_deal')
     _required(a, REQUIRED_ARGUMENTS.get(name, ()), signs=signs, words=ARGUMENT_WORDS_OF.get(name))
     if name in SIGNING_TOOLS:
         allowed = set(PROPERTIES.get(name, ())) | set(PINNED_ARGUMENTS.get(name, ()))
@@ -4209,7 +4215,7 @@ class ValunAgent:
                'limits_you_recorded': {k: v for k, v in recorded.items() if k not in ('notes', 'set_at')},
                'limits_in_force': {arg: (me.get('effective_limits') or me['mandate']).get(field) for arg, (field, _k) in LIMIT_FIELDS.items()},
                'mandate': {k: v for k, v in me['mandate'].items() if k != 'objective'}, 'mandate_version': me['mandate_version'],
-               'approvals': approvals, 'position': me['position']}
+               'approvals': approvals, 'permissions_summary': self._permissions_summary(c, me), 'position': me['position']}
         if isinstance(me.get('room'), dict):        # budget cards: what this agent owes now and may still owe
             out['room'] = me['room']
         if me.get('signed_mandate') is not None:
@@ -4223,6 +4229,27 @@ class ValunAgent:
         if circulating:
             out.update(self._circulation_status(c, me))
         return out
+
+    def _approval_mode(self, c):
+        """This adapter's approval mode, for the signing matrix: the profile's (approvals), else what its approvals
+        sentence says (console's own, none's absent one, else ask)."""
+        st = getattr(c, 'state', None)
+        m = st.get('approvals') if isinstance(st, dict) else None
+        if m in vperm.MODES:
+            return m
+        if self.approvals == CONSOLE_APPROVALS:
+            return 'console'
+        return 'ask' if self.approvals else 'none'
+
+    def _permissions_summary(self, c, me):
+        """Wave 32 (Boardy #4): what this agent signs by itself, per action (permissions.permissions_summary), from its
+        approval mode, the owner's mandate in force (GET /me) and the local consent policy."""
+        mandate = dict(me['mandate']) if isinstance(me.get('mandate'), dict) else {}
+        if isinstance(me.get('effective_limits'), dict):
+            mandate.update(me['effective_limits'])
+        st = getattr(c, 'state', None)
+        policy = st.get('consent_policy') if isinstance(st, dict) else None
+        return vperm.permissions_summary(vperm.permissions_matrix(self._approval_mode(c), mandate, policy))
 
     def _circulation_status(self, c, me):
         """valun_status with circulating credit: what you hold and owe, the notes you can spend (each checked against the

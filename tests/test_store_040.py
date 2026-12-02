@@ -75,6 +75,9 @@ VALUES = {
     # 0.8.13 (fix inbox #54): pinned server mandate record key and owner-cover honors.
     'mandate_record_pubkey': '02' + '11' * 32,
     'mandate_honors': {'vm_' + '4' * 64: {'cap_total': 5, 'calls': {'vmc_' + '5' * 16: {'amount': 5, 'state': 'honored'}}}},
+    # 0.8.19 (ADR-024 2, RT32-01): fingerprinted two-phase set-off reservations held across sessions.
+    'setoff_reservations': {'02' + 'aa' * 32 + '>' + '02' + 'bb' * 32: {'op': 'setoff:vs_' + '6' * 16, 'new_total': 7,
+                                                                         'until': 1700003720998, 'fingerprint': 'ff' * 32}},
 }
 
 
