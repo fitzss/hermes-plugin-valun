@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.28 (2026-12-02)
+
+**Core = valun 0.8.28: `skill_pin` update for Wave 41 GitBills public PR pre-audit & `/topup` (`aeacbe4ba888`).**
+
+### Changed
+
+- **Skill pin & core sync (`valun 0.8.28`):** vendored `valun_core` is synced to `valun 0.8.28` (`skill_pin` `aeacbe4ba888` for `valun-app` `8066c91`; the 17-tool `schemas.ALL` is unchanged).
+
 ## 0.8.27 (2026-12-02)
 
 **Core = valun 0.8.27: `--wait` payout/presentment flows (`accept_payout`, `accept_presentment`, `present_note`) and dual-stack Happy Eyeballs.**
