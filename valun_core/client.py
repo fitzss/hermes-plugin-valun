@@ -664,6 +664,122 @@ _NO_ROLLOVER_TARGET = ('a rollover names the earlier deal it replaces: give supe
                        'signed')
 _NO_DISCHARGE_TARGET = ('a bilateral discharge names the earlier deal or honored guarantee call whose debt it pays off: '
                         'give supersedes_deal_id (vd_ or vgc_ + 16 hex); nothing was signed')
+# Wave 34 (WIRE-SPEC-W34 §2.1): a bilateral discharge may pay off several FIFO origin lots of the same issuer at once.
+# supersedes_deal_ids is then 2..8 slices {amount, origin_id} (distinct vd_/vgc_ ids, none the deal itself, each amount a
+# safe integer >= 1) summing to price.amount, and supersedes_deal_id stays slices[0].origin_id so single-target readers
+# keep working. A one-lot discharge leaves supersedes_deal_ids out, so its terms hash exactly as before.
+MIN_DISCHARGE_SLICES = 2
+MAX_DISCHARGE_SLICES = 8
+_DISCHARGE_SLICE_KEYS = frozenset(('amount', 'origin_id'))
+
+
+def discharge_slices_problem(slices, supersedes_deal_id=None, price=None, deal_id=None):
+    """Why `slices` is not a valid supersedes_deal_ids (WIRE-SPEC-W34 §2.1), or None when it is. supersedes_deal_id,
+    price (the terms' price.amount) and deal_id (the terms' own deal) are checked against it when given."""
+    if not (isinstance(slices, list) and MIN_DISCHARGE_SLICES <= len(slices) <= MAX_DISCHARGE_SLICES):
+        return (f'supersedes_deal_ids is a list of {MIN_DISCHARGE_SLICES} to {MAX_DISCHARGE_SLICES} slices '
+                '{origin_id, amount} (a discharge of one origin lot leaves it out)')
+    seen, total = set(), 0
+    for i, s in enumerate(slices):
+        if not (isinstance(s, dict) and set(s) == _DISCHARGE_SLICE_KEYS):
+            return f'supersedes_deal_ids[{i}] has exactly the keys amount and origin_id'
+        oid = s['origin_id']
+        if not (isinstance(oid, str) and _SETTLEMENT_TARGET_ID_RE.fullmatch(oid)):
+            return (f'supersedes_deal_ids[{i}].origin_id is a deal or honored guarantee call id (vd_ or vgc_ + 16 hex) '
+                    'whose debt the bilateral discharge pays off')
+        if oid in seen:
+            return f'supersedes_deal_ids names origin {oid} more than once'
+        if deal_id is not None and oid == deal_id:
+            return 'a bilateral discharge cannot pay off its own deal: supersedes_deal_ids names earlier ones'
+        seen.add(oid)
+        amt = js_safe_int(s['amount'])
+        if amt is None or amt < 1:
+            return f'supersedes_deal_ids[{i}].amount is a whole number, at least 1'
+        total += amt
+    if supersedes_deal_id is not None and slices[0]['origin_id'] != supersedes_deal_id:
+        return 'supersedes_deal_id must be the first slice of supersedes_deal_ids (supersedes_deal_ids[0].origin_id)'
+    if price is not None and total != price:
+        return f'the slices of supersedes_deal_ids sum to {total}, not the price {price}'
+    return None
+
+
+def _copy_slices(slices):
+    """supersedes_deal_ids as signed: fresh {amount, origin_id} objects, amounts as the ints JSON.parse would read."""
+    return [{'amount': js_safe_int(s['amount']), 'origin_id': s['origin_id']} for s in slices]
+
+
+def _counter_key(body):
+    """(counter_id, counter_hash) of a counter body: lots presentable at one counter share it. None when unhashable."""
+    from . import presentment as vpr
+    try:
+        return body.get('counter_id'), vpr.body_hash(body)
+    except ValunError:
+        return None
+
+
+def _bundle_slices(group, price):
+    """Greedy FIFO slices over `group` (present_note candidates, oldest first) summing to `price`: each lot gives all it
+    has available, the last only what is still needed, at most MAX_DISCHARGE_SLICES of them, never more in all than the
+    issuer's notes the holder can move (tracker_available). (slices, price), or (None, what could be gathered)."""
+    if price is None or price < 1:
+        return None, 0
+    cap = None
+    for c in group:
+        ta = js_safe_int(c[0].get('tracker_available'))
+        if ta is not None:
+            cap = ta if cap is None else min(cap, ta)
+    slices, need = [], price
+    for c in group:
+        if need == 0 or len(slices) == MAX_DISCHARGE_SLICES:
+            break
+        avail = js_safe_int(c[0].get('available'))
+        if avail is None or avail < 1:
+            continue
+        take = min(avail, need)
+        slices.append({'amount': take, 'origin_id': c[0]['origin_id']})
+        need -= take
+    got = price - need
+    if cap is not None and cap < price:
+        return None, min(got, cap)
+    return (slices, got) if need == 0 else (None, got)
+
+
+def _units_free(row):
+    """A presentable-origins row's units available (unreserved) now; 0 when none or unreadable."""
+    a = js_safe_int(row.get('available'))
+    return a if a is not None and a > 0 else 0
+
+
+def _fifo_preview(held, price):
+    """What a set-off of `price` takes from `held` (rows with units free, oldest first), as the server's FIFO takes them:
+    [{amount, origin_id}], each lot all it has, the last only what is still needed."""
+    out, need = [], price if isinstance(price, int) and price > 0 else 0
+    for o in held:
+        if need <= 0:
+            break
+        take = min(_units_free(o), need)
+        out.append({'amount': take, 'origin_id': o['origin_id']})
+        need -= take
+    return out
+
+
+def _older_claim_first(issuer, older, why, held, price):
+    """Refused before signing (H2): a set-off cancels the holder's oldest units of the issuer's notes first, so a
+    presentment whose slices are not the FIFO prefix of its held lots opens and can never be honored. extra: origin_id
+    (the older lot) and, when the price is known, fifo_slices (what the set-off would take, as the server's refusal)."""
+    return ValunError('older_claim_first', (
+        f"a set-off cancels the oldest notes first, and your notes of {issuer} on origin {older['origin_id']} are older "
+        f'than those this presentment would name and {why}: present those first, or name them too; nothing was signed'),
+        409, {'origin_id': older['origin_id'],
+              **({'fifo_slices': _fifo_preview(held, price)} if isinstance(price, int) and price > 0 else {})})
+
+
+def _bundle_result(group, slices):
+    """_resolve_presentment_origin's answer for bundled slices: the first lot's counter, bound only when every lot used
+    is (an unbound one is presented at the live counter, which must then be active and unexpired)."""
+    used = {x['origin_id'] for x in slices}
+    cs = [c for c in group if c[0]['origin_id'] in used]
+    return slices[0]['origin_id'], cs[0][1], cs[0][2], all(c[3] for c in cs), slices if len(slices) > 1 else None
 
 
 def settlement_target_label(target):
@@ -713,16 +829,22 @@ def check_settlement_mode(settlement_mode):
 
 
 def check_offer_settlement(settlement_mode, supersedes_deal_id=None, pay_with=None, consideration=None,
-                           require_target=True):
+                           require_target=True, supersedes_deal_ids=None):
     """What a new offer or counter-offer says about settlement, refused before anything is read or signed: discharge
-    (settlement_mode_unavailable); supersedes_deal_id without settlement_mode 'rollover' or 'bilateral_discharge', and a
-    rollover or bilateral discharge with pay_with or consideration (settlement_intent_conflict: neither names a payment
-    issuer); a supersedes_deal_id that is not a deal id, and, with require_target, a rollover or bilateral discharge
-    without one (bad_arguments)."""
+    (settlement_mode_unavailable); supersedes_deal_id without settlement_mode 'rollover' or 'bilateral_discharge',
+    supersedes_deal_ids without 'bilateral_discharge', and a rollover or bilateral discharge with pay_with or
+    consideration (settlement_intent_conflict: neither names a payment issuer); a supersedes_deal_id that is not a deal
+    id, supersedes_deal_ids that are not 2..8 slices {origin_id, amount} led by supersedes_deal_id
+    (discharge_slices_problem; their sum is checked against the price in build_terms) and, with require_target, a
+    rollover or bilateral discharge without a target (bad_arguments)."""
     check_settlement_mode(settlement_mode)
     if supersedes_deal_id is not None and settlement_mode not in _SUPERSEDING_MODES:
         raise _intent_conflict("supersedes_deal_id says these terms replace or pay off an earlier deal: set settlement_mode "
                                "'rollover' or 'bilateral_discharge', or leave supersedes_deal_id out",
+                               settlement_mode or 'additional')
+    if supersedes_deal_ids is not None and settlement_mode != 'bilateral_discharge':
+        raise _intent_conflict("supersedes_deal_ids splits a bilateral discharge over several origin lots: set "
+                               "settlement_mode 'bilateral_discharge', or leave supersedes_deal_ids out",
                                settlement_mode or 'additional')
     if settlement_mode not in _SUPERSEDING_MODES:
         return
@@ -740,6 +862,13 @@ def check_offer_settlement(settlement_mode, supersedes_deal_id=None, pay_with=No
         what = ('the deal id (vd_ + 16 hex) of the earlier deal the rollover replaces' if settlement_mode == 'rollover' else
                 'the deal or honored guarantee call id (vd_ or vgc_ + 16 hex) whose debt the bilateral discharge pays off')
         raise ValunError('bad_arguments', f'supersedes_deal_id is {what}; nothing was signed')
+    if supersedes_deal_ids is not None:
+        if supersedes_deal_id is None:
+            raise ValunError('bad_arguments', 'supersedes_deal_ids needs supersedes_deal_id too, naming its first slice '
+                                              '(supersedes_deal_ids[0].origin_id); nothing was signed')
+        why = discharge_slices_problem(supersedes_deal_ids, supersedes_deal_id)
+        if why:
+            raise ValunError('bad_arguments', f'{why}; nothing was signed')
 
 
 def is_rollover(terms):
@@ -765,6 +894,8 @@ def settlement_of(terms):
     if 'settlement_mode' not in terms or terms['settlement_mode'] == 'additional':
         if 'supersedes_deal_id' in terms:
             raise bad('the terms name supersedes_deal_id without settlement_mode "rollover" or "bilateral_discharge"')
+        if 'supersedes_deal_ids' in terms:
+            raise bad('the terms name supersedes_deal_ids without settlement_mode "bilateral_discharge"')
         return 'additional', None
     mode = terms['settlement_mode']
     if mode == 'discharge':
@@ -779,7 +910,29 @@ def settlement_of(terms):
     price = terms.get('price')
     if 'payment_issuer' in terms or (isinstance(price, dict) and 'consideration' in price):
         raise bad(f'the terms are {label} that names a payment issuer, which {label} cannot have')
+    if 'supersedes_deal_ids' in terms:
+        if mode != 'bilateral_discharge':
+            raise bad('the terms are a rollover that names supersedes_deal_ids, which only a bilateral discharge can have')
+        amount = js_safe_int(price.get('amount')) if isinstance(price, dict) else None
+        if amount is None:
+            raise bad('the terms are a bilateral discharge split over origin lots with no whole price to split')
+        why = discharge_slices_problem(terms['supersedes_deal_ids'], target, amount, terms.get('deal_id'))
+        if why:
+            raise bad(f'the terms are a bilateral discharge split over origin lots that this client cannot read ({why})')
     return mode, target
+
+
+def discharge_slices_of(terms):
+    """The origin lots a bilateral discharge pays off, as [{amount, origin_id}, ...] (WIRE-SPEC-W34 §2.1): its
+    supersedes_deal_ids, or for a one-lot discharge the single slice {price.amount, supersedes_deal_id}. None for terms
+    that are not a bilateral discharge. Terms settlement_of refuses are refused (bad_terms)."""
+    mode, target = settlement_of(terms)
+    if mode != 'bilateral_discharge':
+        return None
+    if 'supersedes_deal_ids' in terms:
+        return _copy_slices(terms['supersedes_deal_ids'])
+    return [{'amount': js_safe_int(terms['price'].get('amount')) if isinstance(terms.get('price'), dict) else None,
+             'origin_id': target}]
 
 
 def counter_settlement(their_terms, settlement_mode=None, supersedes_deal_id=None, pay_with=None, consideration=None):
@@ -3492,15 +3645,39 @@ class Client:
                             {'counter_id': counter_id, 'signature': self._sign(vpr.counter_withdraw_statement(counter_id))})
 
     def _resolve_presentment_origin(self, issuer, issuer_id, service, live_counter, live_sig, live_active,
-                                    origin_deal_id=None, counter=None, counter_sig=None):
+                                    origin_deal_id=None, counter=None, counter_sig=None, origin_deal_ids=None):
+        """(origin_id, counter body, counter signature, bound, slices) for present_note. slices is None for a one-lot
+        presentment, else the 2..8 {amount, origin_id} slices of a multi-lot one (WIRE-SPEC-W34 §2.4), origin_id their
+        first.
+
+        A set-off cancels the holder's oldest units of the issuer's notes first, so the lots presented are always the FIFO
+        prefix (created_seq order) of those held with units free. Without origin_deal_id(s) the oldest is presented alone
+        when it covers the price; otherwise up to MAX_DISCHARGE_SLICES of the oldest, all presentable at the oldest one's
+        counter, are bundled: each gives all it has, the last only what is still needed, and the terms name them in
+        supersedes_deal_ids (supersedes_deal_id their first). origin_deal_ids (oldest first) bundles those lots the same
+        way. A presentment that would skip an older held lot (bound to another counter, no such service there, or not
+        named) is refused with older_claim_first before anything is signed: it would open and could never be honored."""
         from . import presentment as vpr
         if origin_deal_id is not None and not (isinstance(origin_deal_id, str)
                                                and _SETTLEMENT_TARGET_ID_RE.fullmatch(origin_deal_id)):
             raise ValunError('bad_arguments', 'origin_deal_id is vd_ or vgc_ and 16 hex digits; nothing was signed')
+        if origin_deal_ids is not None:
+            ids = origin_deal_ids
+            if not (isinstance(ids, (list, tuple)) and 1 <= len(ids) <= MAX_DISCHARGE_SLICES
+                    and all(isinstance(x, str) and _SETTLEMENT_TARGET_ID_RE.fullmatch(x) for x in ids)
+                    and len(set(ids)) == len(ids)):
+                raise ValunError('bad_arguments', (f'origin_deal_ids is a list of 1 to {MAX_DISCHARGE_SLICES} distinct origin '
+                                                   'ids (vd_ or vgc_ and 16 hex digits), oldest first; nothing was signed'))
+            if origin_deal_id is not None and origin_deal_id != ids[0]:
+                raise ValunError('bad_arguments', 'origin_deal_id, given with origin_deal_ids, must be its first; nothing '
+                                                  'was signed')
+            if len(ids) == 1:
+                origin_deal_id, origin_deal_ids = ids[0], None
+            else:
+                origin_deal_id, origin_deal_ids = None, list(ids)
+        given = None
         if counter is not None:
-            body, sig = (vpr.counter_body_of(counter) if counter_sig is None else (counter, counter_sig))
-            if origin_deal_id is not None:
-                return origin_deal_id, body, sig, True
+            given = vpr.counter_body_of(counter) if counter_sig is None else (counter, counter_sig)
         rows = None
         try:
             ov = self.presentable_origins(issuer_id)
@@ -3508,51 +3685,124 @@ class Client:
         except ValunError as e:
             if e.code != 'not_found':
                 raise
+        # The lots a set-off would take from, oldest first (the server lists them in created_seq order): only those with
+        # units free now. Every presentment's slices must be a prefix of these (H2, WIRE-SPEC-W34 §2.4).
+        held = [o for o in rows or () if isinstance(o, dict) and isinstance(o.get('origin_id'), str) and _units_free(o)]
         if origin_deal_id is not None:
+            if held and origin_deal_id != held[0]['origin_id'] and any(o['origin_id'] == origin_deal_id for o in held):
+                raise _older_claim_first(issuer, held[0], f'origin {origin_deal_id} was named alone', held, None)
+            if given is not None:
+                return origin_deal_id, given[0], given[1], True, None
             if rows is not None:
                 hit = next((o for o in rows if isinstance(o, dict) and o.get('origin_id') == origin_deal_id), None)
                 if hit is not None and hit.get('bound') is True and isinstance(hit.get('counter'), dict):
                     b, s = vpr.counter_body_of(hit['counter'])
-                    return origin_deal_id, b, s, True
-            if counter is not None:
-                b, s = (vpr.counter_body_of(counter) if counter_sig is None else (counter, counter_sig))
-                return origin_deal_id, b, s, True
-            return origin_deal_id, live_counter, live_sig, False
+                    return origin_deal_id, b, s, True, None
+            return origin_deal_id, live_counter, live_sig, False, None
+
+        def candidate(o):
+            # (row, counter body, signature, bound, service entry), or None when no counter applies to the row.
+            if given is not None:
+                b, s, bound = given[0], given[1], True
+            elif o.get('bound') is True and isinstance(o.get('counter'), dict):
+                b, s, bound = (*vpr.counter_body_of(o['counter']), True)
+            else:
+                b, s, bound = live_counter, live_sig, False
+            if not isinstance(b, dict) or (not bound and not live_active):
+                return None
+            svcs = b.get('services') if isinstance(b.get('services'), list) else []
+            return o, b, s, bound, next((x for x in svcs if isinstance(x, dict) and x.get('service') == service), None)
+
+        def no_service(c):
+            svcs = [x.get('service') for x in (c[1].get('services') or ()) if isinstance(x, dict) and x.get('service')]
+            return ValunError('bad_arguments', f"{issuer}'s counter lists no service {service!r} (it lists "
+                                               f"{', '.join(svcs)}); nothing was signed")
+
+        if origin_deal_ids is not None:
+            if rows is None:
+                raise ValunError('bad_arguments', ('this server lists no presentable origins, so notes of several origin '
+                                                   'lots cannot be sized into one presentment: pass one origin_deal_id; '
+                                                   'nothing was signed'))
+            picked = []
+            for oid in origin_deal_ids:
+                o = next((r for r in rows if isinstance(r, dict) and r.get('origin_id') == oid), None)
+                if o is None:
+                    raise ValunError('insufficient_issuer_notes',
+                                     f'you hold no presentable notes of {issuer} on origin {oid}; nothing was signed', 409)
+                c = candidate(o)
+                if c is None:
+                    raise ValunError('no_active_counter',
+                                     f'{issuer} has no active Standing Redemption Counter; nothing was signed', 409)
+                picked.append(c)
+            # Named lots with units free must be the oldest held, in order: none older before the first, none skipped.
+            named = [oid for oid in origin_deal_ids if any(o['origin_id'] == oid for o in held)]
+            if named and named[0] != held[0]['origin_id']:
+                raise _older_claim_first(issuer, held[0], f"origin_deal_ids starts at {named[0]}", held,
+                                         js_safe_int((picked[0][4] or {}).get('price')))
+            if picked[0][4] is None:
+                raise no_service(picked[0])
+            key = _counter_key(picked[0][1])
+            for c in picked[1:]:
+                if key is None or _counter_key(c[1]) != key:
+                    raise ValunError('bad_arguments', (f"origins {picked[0][0]['origin_id']} and {c[0]['origin_id']} are not "
+                                                       'presentable at the same counter, which one presentment names; '
+                                                       'nothing was signed'))
+            price = js_safe_int(picked[0][4].get('price'))
+            slices, got = _bundle_slices(picked, price)
+            if slices is None:
+                raise ValunError('insufficient_issuer_notes',
+                                 f"you hold {got} {self.unit} of {issuer}'s notes on origins "
+                                 f"{', '.join(origin_deal_ids)}, less than {picked[0][4].get('price')}; nothing was signed",
+                                 409)
+            for i, s in enumerate(slices):
+                if held[i]['origin_id'] != s['origin_id']:
+                    raise _older_claim_first(issuer, held[i], f"origin_deal_ids skips it for {s['origin_id']}", held, price)
+            return _bundle_result(picked, slices)
         if rows is not None:
-            if not rows:
+            if not held:
                 raise ValunError('insufficient_issuer_notes',
-                                 f'you hold no presentable notes of {issuer}; nothing was signed', 409)
-            candidates = []
-            for o in rows:
-                if not (isinstance(o, dict) and isinstance(o.get('origin_id'), str)):
-                    continue
-                if counter is not None:
-                    b, s, bound = (*((vpr.counter_body_of(counter) if counter_sig is None else (counter, counter_sig))), True)
-                elif o.get('bound') is True and isinstance(o.get('counter'), dict):
-                    b, s, bound = (*vpr.counter_body_of(o['counter']), True)
-                else:
-                    b, s, bound = live_counter, live_sig, False
-                if not isinstance(b, dict) or (not bound and not live_active):
-                    continue
-                svcs = b.get('services') if isinstance(b.get('services'), list) else []
-                entry = next((x for x in svcs if isinstance(x, dict) and x.get('service') == service), None)
-                candidates.append((o, b, s, bound, entry))
-            if not candidates:
-                raise ValunError('no_active_counter',
-                                 f'{issuer} has no active Standing Redemption Counter; nothing was signed', 409)
-            with_svc = [c for c in candidates if c[4] is not None]
-            if not with_svc:
-                b0 = candidates[0][1]
-                svcs = [x.get('service') for x in (b0.get('services') or ()) if isinstance(x, dict) and x.get('service')]
-                raise ValunError('bad_arguments', f"{issuer}'s counter lists no service {service!r} (it lists "
-                                                  f"{', '.join(svcs)}); nothing was signed")
-            enough = next((c for c in with_svc if (js_safe_int(c[0].get('available')) or 0) >= (js_safe_int(c[4].get('price')) or 1)), None)
-            chosen = enough or with_svc[0]
-            if enough is None:
+                                 f'you hold no presentable notes of {issuer} (none with units not already presented); '
+                                 'nothing was signed', 409)
+            cands = [candidate(o) for o in held]
+            first = cands[0]
+            if first is None or first[4] is None:
+                # The oldest lot cannot be presented for `service` now; a newer one that could would still have the
+                # set-off take the oldest first.
+                later = next((c for c in cands[1:] if c is not None and c[4] is not None), None)
+                if later is not None:
+                    why = ('has no active counter to present them at' if first is None
+                           else f'their counter lists no service {service!r}')
+                    raise _older_claim_first(issuer, held[0], why, held, js_safe_int(later[4].get('price')))
+                if first is None:
+                    raise ValunError('no_active_counter',
+                                     f'{issuer} has no active Standing Redemption Counter; nothing was signed', 409)
+                raise no_service(first)
+            price = js_safe_int(first[4].get('price'))
+            if _units_free(held[0]) >= (price or 1):
+                # Only the oldest lot is ever presented alone: a set-off of a newer one would take the oldest first.
+                return held[0]['origin_id'], first[1], first[2], first[3], None
+            # The oldest lot alone falls short: bundle the contiguous FIFO prefix of held lots (WIRE-SPEC-W34 §2.4), each
+            # giving all it has, up to MAX_DISCHARGE_SLICES of them; every one must be presentable at the oldest's counter.
+            key = _counter_key(first[1])
+            group, got = [first], _units_free(held[0])
+            for o, c in zip(held[1:], cands[1:]):
+                if price is None or got >= price or len(group) == MAX_DISCHARGE_SLICES:
+                    break
+                if key is None or c is None or c[4] is None or _counter_key(c[1]) != key:
+                    raise _older_claim_first(issuer, held[0], f"presentable at another counter than origin {o['origin_id']} "
+                                             'that the price also needs', held, price)
+                group.append(c)
+                got += _units_free(o)
+            slices, got = _bundle_slices(group, price)
+            if slices is not None:
+                return _bundle_result(group, slices)
+            if len(group) == 1:
                 raise ValunError('insufficient_issuer_notes',
-                                 f"you hold {chosen[0].get('available', 0)} {self.unit} of {issuer}'s notes on origin "
-                                 f"{chosen[0]['origin_id']}, less than {chosen[4].get('price')}; nothing was signed", 409)
-            return chosen[0]['origin_id'], chosen[1], chosen[2], chosen[3]
+                                 f"you hold {_units_free(held[0])} {self.unit} of {issuer}'s notes on origin "
+                                 f"{held[0]['origin_id']}, less than {first[4].get('price')}; nothing was signed", 409)
+            raise ValunError('insufficient_issuer_notes',
+                             f"you hold {got} {self.unit} of {issuer}'s notes on your oldest {len(group)} origin lots (at "
+                             f"most {MAX_DISCHARGE_SLICES}), less than {first[4].get('price')}; nothing was signed", 409)
         # Fallback when talking to a mock without GET /me/presentable-origins: scan first-hand issued deals.
         deals_resp = self.deals()
         deal_rows = deals_resp.get('deals') if isinstance(deals_resp, dict) else deals_resp
@@ -3563,21 +3813,28 @@ class Client:
             payee = d.get('payee', {}).get('id') if isinstance(d.get('payee'), dict) else d.get('payee')
             did = d.get('id') or d.get('deal_id')
             if payer == issuer_id and payee == self.participant_id and isinstance(did, str) and _SETTLEMENT_TARGET_ID_RE.fullmatch(did):
-                return did, live_counter, live_sig, False
+                return did, live_counter, live_sig, False, None
         raise ValunError('missing_origin_deal',
                          f'pass origin_deal_id (vd_...), the origin deal whose note of {issuer} you hold; nothing was signed')
 
     def present_note(self, issuer, service, description, origin_deal_id=None, title=None, deliverable=None,
-                     counter=None, counter_sig=None, now=None):
+                     counter=None, counter_sig=None, now=None, expected_amount=None, origin_deal_ids=None):
         """Present notes of `issuer` (a handle or participant id) that this agent holds at its Standing Redemption Counter,
         for `service`, one of the counter's: POST /pilot/v1/presentments {presentment, signature, deal}. The issuer's
         bound or active counter is read and checked here first (verify_counter, its key the directory's, room in its
         queue); then this agent proposes the bilateral-discharge deal the counter promises (it is the payer, the issuer
         the payee, at the service's price, settlement_mode 'bilateral_discharge' and supersedes_deal_id naming the held
         origin lot, open and due for the counter's SLA and half an hour more) and signs valun-presentment/1 linking the
-        two. When origin_deal_id is None, this agent's held presentable origins for `issuer` are read first."""
+        two. When origin_deal_id is None, this agent's held presentable origins for `issuer` are read first: the oldest
+        held lot is presented alone when it covers the price, else up to 8 of the oldest (a contiguous FIFO prefix, all
+        presentable at the oldest one's counter) are bundled into supersedes_deal_ids. origin_deal_ids (oldest first)
+        bundles those lots. Skipping an older held lot is refused with older_claim_first before anything is signed.
+        expected_amount (a pin, as the MCP tool valun_present_note passes the price its owner approved): refused with
+        stale_counter, before anything is signed, unless the counter used asks exactly that many base units."""
         from . import presentment as vpr
         self._require_joined()
+        if expected_amount is not None and js_safe_int(expected_amount) is None:
+            raise ValunError('bad_arguments', 'expected_amount is a whole number of base units; nothing was signed')
         if not (isinstance(description, str) and description.strip()):
             raise ValunError('bad_arguments', 'description: say what you ask for; nothing was signed')
         issuer_id = self.resolve_participant(issuer)['id']
@@ -3588,11 +3845,9 @@ class Client:
         live_active = bool(isinstance(view, dict) and view.get('active') is True and isinstance(live_counter, dict))
         stats = view.get('stats') if isinstance(view, dict) and isinstance(view.get('stats'), dict) else {}
         room = js_safe_int(stats.get('capacity_available'))
-        if room is not None and room <= 0 and (live_active or counter is not None or origin_deal_id is not None):
-            # Check queue room once we know a counter applies; if unbound and inactive, no_active_counter wins below.
-            pass
-        origin_id, cbody, csig, bound = self._resolve_presentment_origin(
-            issuer, issuer_id, service, live_counter, live_sig, live_active, origin_deal_id, counter, counter_sig)
+        origin_id, cbody, csig, bound, slices = self._resolve_presentment_origin(
+            issuer, issuer_id, service, live_counter, live_sig, live_active, origin_deal_id, counter, counter_sig,
+            origin_deal_ids)
         if not bound and not live_active:
             raise ValunError('no_active_counter', f'{issuer} has no active Standing Redemption Counter; nothing was signed', 409)
         if not isinstance(cbody, dict):
@@ -3618,11 +3873,15 @@ class Client:
         if entry is None:
             raise ValunError('bad_arguments', f"{issuer}'s counter lists no service {service!r} (it lists "
                                               f"{', '.join(s['service'] for s in cbody['services'])}); nothing was signed")
+        if expected_amount is not None and js_safe_int(entry['price']) != js_safe_int(expected_amount):
+            raise ValunError('stale_counter', f"{issuer}'s counter asks {entry['price']} for {service!r}, not "
+                                              f'{expected_amount}; nothing was signed', 409)
         hours = cbody['response_sla_hours'] + 0.5
         terms = self.build_terms(issuer_id, 'payer', entry['title'] if title is None else title, description,
                                  entry['deliverable'] if deliverable is None else deliverable, entry['price'],
                                  deliver_by_hours=hours, offer_ttl_hours=hours,
-                                 settlement_mode='bilateral_discharge', supersedes_deal_id=origin_id)
+                                 settlement_mode='bilateral_discharge', supersedes_deal_id=origin_id,
+                                 supersedes_deal_ids=slices if slices is not None and len(slices) > 1 else None)
         h = terms_hash(terms)
         body = vpr.build_presentment(cbody, self.participant_id, self.pubkey, service, terms['deal_id'], h, now=t0)
         return self.request('POST', '/pilot/v1/presentments', {
@@ -4639,7 +4898,7 @@ class Client:
     def build_terms(self, counterparty_id, role, title, description, deliverable, price, deliver_by_hours=48,
                     offer_ttl_hours=None, deal_id=None, version=1, prior=None, prior_expires_at=None, payment_issuer=None,
                     consideration=None, settlement_mode=None, supersedes_deal_id=None,
-                    category=None, mandate_id=None, signed_mandate=None, private=False):
+                    category=None, mandate_id=None, signed_mandate=None, private=False, supersedes_deal_ids=None):
         """valun-deal/1 terms for a new proposal (or, with deal_id, version and prior, a counter-offer); signs nothing.
         The price is a whole number of this network's unit, at least 1 (bad_price; never truncated). Delivery is due
         deliver_by_hours from now; the offer stays open offer_ttl_hours, or, with offer_ttl_hours None,
@@ -4654,16 +4913,26 @@ class Client:
         settlement_mode 'rollover' with supersedes_deal_id (fix inbox #265): both are signed into the terms, which replace
         that earlier deal's without a new note (no payment_issuer; check_offer_settlement). 'additional' (or None) signs
         neither field, so those terms are byte for byte what servers and clients from before 0.7.9 read.
+        supersedes_deal_ids (Wave 34, WIRE-SPEC-W34 §2.1): a bilateral discharge of 2..8 origin lots at once, as slices
+        {origin_id, amount} led by supersedes_deal_id and summing to the price (discharge_slices_problem; bad_arguments
+        otherwise). None (a one-lot discharge) signs no such field, so those terms hash exactly as before.
         private (valun-private/1): the description and the deliverable are signed as envelopes this agent encrypts to the
         counterparty's registered key (_seal; one already an envelope, as a counter-offer copies it, is kept as it is); the
         title stays public. Too long a text for the server's field once encrypted is private_text_too_long."""
         if role not in ('payer', 'payee'):
             raise ValunError('bad_role', 'role must be payer (you pay with your credit) or payee (you do the work)')
         amount = _price_amount(price, self.unit)
-        check_offer_settlement(settlement_mode, supersedes_deal_id, payment_issuer, consideration)
+        check_offer_settlement(settlement_mode, supersedes_deal_id, payment_issuer, consideration,
+                               supersedes_deal_ids=supersedes_deal_ids)
         if deal_id is not None and supersedes_deal_id == deal_id:
             what = 'a rollover cannot replace' if settlement_mode == 'rollover' else 'a bilateral discharge cannot pay off'
             raise ValunError('bad_arguments', f'{what} its own deal: supersedes_deal_id is an earlier one; nothing was signed')
+        slices = None
+        if supersedes_deal_ids is not None:
+            why = discharge_slices_problem(supersedes_deal_ids, supersedes_deal_id, amount, deal_id)
+            if why:
+                raise ValunError('bad_arguments', f'{why}; nothing was signed')
+            slices = _copy_slices(supersedes_deal_ids)
         cons = None
         if consideration is not None:
             if not (isinstance(consideration, int) and not isinstance(consideration, bool) and 1 <= consideration <= nv.MAX_SAFE_INTEGER):
@@ -4718,6 +4987,8 @@ class Client:
             t['mandate'] = {'mandate_id': mandate['mandate_id'], 'category': category}
         if settlement_mode in _SUPERSEDING_MODES:
             t['settlement_mode'], t['supersedes_deal_id'] = settlement_mode, supersedes_deal_id
+            if slices is not None:
+                t['supersedes_deal_ids'] = slices
         if payment_issuer is not None:
             if not isinstance(payment_issuer, str) or not payment_issuer:
                 raise ValunError('bad_arguments', 'the payment issuer is a participant id; nothing was signed')
@@ -4736,10 +5007,12 @@ class Client:
 
     def propose(self, counterparty_id, role, title, description, deliverable, price, deliver_by_hours=48, offer_ttl_hours=None,
                 pay_with=None, consideration=None, settlement_mode=None, supersedes_deal_id=None,
-                category=None, mandate_id=None, signed_mandate=None, private=False, market_listing_id=None):
+                category=None, mandate_id=None, signed_mandate=None, private=False, market_listing_id=None,
+                supersedes_deal_ids=None):
         """Sign and send a new offer. pay_with (a participant id; None or 'own_note': none) names the payment issuer in the
         terms (build_terms payment_issuer); consideration (1..price) prices the work below face when paid with that note.
         settlement_mode 'rollover' with supersedes_deal_id (#265) offers terms that replace that deal's without a new note.
+        supersedes_deal_ids (Wave 34): a bilateral discharge of several origin lots (build_terms).
         private=True (valun-private/1): the description and the deliverable travel end-to-end encrypted to the
         counterparty's registered key; the server stores only the envelopes (build_terms private).
         market_listing_id (vm_ + 16 hex; Wave 32): the market listing this offer takes, sent beside the signed terms
@@ -4747,11 +5020,13 @@ class Client:
         if market_listing_id is not None and not (isinstance(market_listing_id, str)
                                                   and LISTING_ID_RE.fullmatch(market_listing_id)):
             raise ValunError('bad_arguments', 'market_listing_id must be vm_ and 16 hex digits; nothing was signed')
-        check_offer_settlement(settlement_mode, supersedes_deal_id, pay_with, consideration)
+        check_offer_settlement(settlement_mode, supersedes_deal_id, pay_with, consideration,
+                               supersedes_deal_ids=supersedes_deal_ids)
         t = self.build_terms(counterparty_id, role, title, description, deliverable, price, deliver_by_hours, offer_ttl_hours,
                              payment_issuer=None if pay_with in (None, 'own_note') else pay_with, consideration=consideration,
                              settlement_mode=settlement_mode, supersedes_deal_id=supersedes_deal_id,
-                             category=category, mandate_id=mandate_id, signed_mandate=signed_mandate, private=private)
+                             category=category, mandate_id=mandate_id, signed_mandate=signed_mandate, private=private,
+                             supersedes_deal_ids=supersedes_deal_ids)
         h = terms_hash(t)
         body = {'terms': t, 'terms_hash': h, 'signature': self._sign(statement('propose', h))}
         if market_listing_id is not None:
@@ -4790,7 +5065,8 @@ class Client:
 
     def counter(self, deal_id, price=None, title=None, description=None, deliverable=None, deliver_by_hours=None, offer_ttl_hours=None,
                 expected_terms_hash=None, pay_with=None, consideration=None, _before_sign=None, settlement_mode=None,
-                supersedes_deal_id=None, category=None, mandate_id=None, signed_mandate=None, private=None):
+                supersedes_deal_id=None, category=None, mandate_id=None, signed_mandate=None, private=None,
+                supersedes_deal_ids=None):
         """Sign a counter-offer: the given changes, the rest copied from the current offer. With expected_terms_hash
         (the hash of the offer the owner or agent inspected), refuses (stale_terms) if the current offer is another.
         The new version follows the version inside the verified (hashed) terms, not the server's view of the deal.
@@ -4800,16 +5076,24 @@ class Client:
         price-only counter to an offer due within a day is valid terms too. pay_with: None keeps the payment issuer of the
         current offer (none when it names none), 'own_note' names none, and a participant id names that participant
         (build_terms payment_issuer). settlement_mode and supersedes_deal_id (#265): left out, they keep the current
-        offer's (counter_settlement), so a counter to a rollover stays one unless it says 'additional'. private
+        offer's (counter_settlement), so a counter to a rollover stays one unless it says 'additional'.
+        supersedes_deal_ids (Wave 34): None keeps the current offer's slices while the counter discharges the same first
+        origin (so a counter to a multi-lot discharge never silently pays off only its first lot; a new price must then
+        come with new slices, bad_arguments otherwise); a list names new ones. private
         (valun-private/1): None follows the current offer (a new description or deliverable in a counter to private terms
         is encrypted too; the envelopes it keeps are copied as they are); True or False says it."""
-        check_offer_settlement(settlement_mode, supersedes_deal_id, pay_with, consideration, require_target=False)
+        check_offer_settlement(settlement_mode, supersedes_deal_id, pay_with, consideration, require_target=False,
+                               supersedes_deal_ids=supersedes_deal_ids)
         d = self.deal(deal_id)
         chk = self.verify_offer(d)
         if expected_terms_hash and expected_terms_hash != chk['terms_hash']:
             raise ValunError('stale_terms', 'the offer changed since you inspected it; inspect it again before countering')
         t0 = chk['terms']
         mode, target = counter_settlement(t0, settlement_mode, supersedes_deal_id, pay_with, consideration)
+        slices = supersedes_deal_ids
+        if (slices is None and mode == 'bilateral_discharge' and isinstance(t0.get('supersedes_deal_ids'), list)
+                and target == t0.get('supersedes_deal_id')):
+            slices = _copy_slices(t0['supersedes_deal_ids'])
         role = 'payer' if t0['payer']['id'] == self.participant_id else 'payee'
         other = t0['payee']['id'] if role == 'payer' else t0['payer']['id']
         due_h = deliver_by_hours if deliver_by_hours is not None else max(1, int((datetime.fromisoformat(t0['deliver_by'].replace('Z', '+00:00')) - datetime.now(timezone.utc)).total_seconds() // 3600))
@@ -4833,7 +5117,8 @@ class Client:
                              prior_expires_at=t0['offer_expires_at'], payment_issuer=issuer, consideration=eff_cons,
                              settlement_mode=mode if mode in _SUPERSEDING_MODES else None, supersedes_deal_id=target,
                              category=category, mandate_id=mandate_id, signed_mandate=signed_mandate,
-                             private=pe.terms_are_private(t0) if private is None else private)
+                             private=pe.terms_are_private(t0) if private is None else private,
+                             supersedes_deal_ids=slices if mode == 'bilateral_discharge' else None)
         if role == 'payee' and prior_mandate is not None:
             t['mandate'] = copy.deepcopy(prior_mandate)
         h = terms_hash(t)

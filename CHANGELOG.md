@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.22 (2026-12-02)
+
+**Core = valun 0.8.22: multi-lot FIFO presentments (`supersedes_deal_ids`), the `expected_amount` price pin, and the Wave 34 MCP tool definitions.**
+
+### Added
+
+- **Multi-lot presentments and price pin (from the core):** vendored `valun_core` adds `present_note(origin_deal_ids=..., expected_amount=...)`, which bundles up to 8 of the oldest held lots in FIFO order (`older_claim_first` when an older lot is skipped) and refuses with `stale_counter` before signing unless the counter's price matches the pin. `agent` and `schemas` carry the 8 Wave 34 counter, presentment and bill tools (the 17-tool `schemas.ALL` is unchanged), and `skill_pin` is updated for `0.8.22`.
+
 ## 0.8.21 (2026-12-02)
 
 **Core = valun 0.8.21: Standing Redemption Counters (`valun-counter/1`), enforceable presentment & protest (`valun-presentment/1`, `valun-protest/1`), git-native bounty bills (`valun-bill/1`), and 18-vector cross-language verifier parity gate (`#9`, `#14` — thanks to `@veriton-dev` and `@1656351159`).**

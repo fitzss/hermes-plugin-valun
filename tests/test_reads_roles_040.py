@@ -457,12 +457,13 @@ class RolesWithdrawn(Base):
 # the owner): `valun attempts` in a comment of client.py on NEVER_APPLIED_TRANSFER (valun-open c2e0847). 0.7.2: `valun
 # --profile NAME` (client.profile_name_of), `valun config server` and `valun config server http://` (client.py, on
 # wrong_server_refusal and server URLs), `valun console` (agent.owner_wait: the plugin passes no console_command, so no
-# answer names one), and the sandbox commands in comments of agent.py (TOUR_DONE_KEY) and sandbox.py.
+# answer names one), and the sandbox commands in comments of agent.py (TOUR_DONE_KEY) and sandbox.py. 0.8.22: `valun
+# counter publish --service` (the docstring of agent._credits_number; the Wave 34 tools are not tools of the plugin).
 DOCSTRING_ONLY = ('`valun attempts`', '`valun call`', '`valun config approvals`', '`valun sandbox seller`',
                   '`valun --profile NAME`', '`valun config server`', '`valun config server http://`', '`valun console`',
                   '`valun sandbox buy`', '`valun sandbox earn`', '`valun sandbox tour`', '`valun mandate show`', '`valun tools`',
                   '`valun doctor --verify-skill`', '`valun key rotate`', '`valun key status`', '`valun permissions`',
-                  '`valun verify-skill`')
+                  '`valun verify-skill`', '`valun counter publish --service`')
 # 0.7.2: core texts that name a core-CLI command but never reach a plugin answer, each for the reason its test checks:
 # the default rejoin_hint (agent.DEFAULT_REJOIN_HINT; the plugin passes tools.REJOIN_HINT), and the words of
 # client.wrong_server_refusal and profile_server_refusal, which need a FileStore (its profile_server, or its file in a
