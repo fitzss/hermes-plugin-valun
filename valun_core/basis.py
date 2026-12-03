@@ -136,15 +136,7 @@ def _scalar(secret) -> int:
 
 
 def _u64(value, what):
-    # Match the JavaScript client's exact integer forms: an int (BigInt), a safe
-    # integral float (Number), or a canonical unsigned decimal string.
-    if isinstance(value, bool):
-        value = None
-    elif isinstance(value, float):
-        value = int(value) if math.isfinite(value) and value.is_integer() and abs(value) <= 2**53 - 1 else None
-    elif isinstance(value, str):
-        value = int(value) if len(value) <= 20 and re.fullmatch(r'0|[1-9][0-9]*', value) else None
-    if not isinstance(value, int) or not 0 <= value < 2**64:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 2**64:
         raise SignatureError(f'bad note fields: {what} must be an integer in [0, 2^64)')
     return value.to_bytes(8, 'big')
 
