@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.1 (2026-12-03)
+
+**Core = valun 0.9.1: Wave 58 `valun_core` sync (`zcash-shielded` / `zcash-testnet` `TAB_RAILS` + `skill_pin` `b92e1fdf73ff`).**
+
+### Changed
+
+- **Core sync (`valun 0.9.1`):** vendored `valun_core` is synced to `valun 0.9.1` (`valun-app` `ab0d146`, `skill_pin` `b92e1fdf73ff`; adds `zcash-shielded` and `zcash-testnet` to `TAB_RAILS`; the 17-tool `schemas.ALL` is unchanged).
+
 ## 0.9.0 (2026-12-03)
 
 **Core = valun 0.9.0: Wave 57 `valun_core` sync.**

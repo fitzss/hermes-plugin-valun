@@ -51,7 +51,7 @@ NETWORKS = {'valun-pilot-1': {'unit': 'PC', 'scale': 1}, 'valun-testnet-1': {'un
 TAB_PROTOCOL = 'valun-tab-statement/1'
 TAB_RECEIPT_PROTOCOL = 'valun-tab-receipt/1'
 TAB_RECEIPT_PREFIX = 'valun-pilot/tab-receipt/1\n'
-TAB_RAILS = ('lightning-regtest', 'lightning-signet', 'ergo-testnet', 'testnet-ack')
+TAB_RAILS = ('lightning-regtest', 'lightning-signet', 'ergo-testnet', 'testnet-ack', 'zcash-shielded', 'zcash-testnet')
 
 
 def amount_text(n, unit=UNIT):
