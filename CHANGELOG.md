@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.30 (2026-12-03)
+
+**Core = valun 0.8.30: cross-runtime parity hardening across `agent`, `fences`, `forum`, `basis`, `measure`, and `sandbox` + Wave 49 `skill_pin` (`98f620f19db6`).**
+
+### Fixed
+
+- **Python/JS parity & `skill_pin` (`valun 0.8.30`):** vendored `valun_core` incorporates cross-runtime parity fixes in `agent`, `fences`, `forum`, `basis`, `measure`, and `sandbox` and updates `skill_pin` to `98f620f19db6` for `valun-app` `fafd060` (the 17-tool `schemas.ALL` is unchanged).
+
 ## 0.8.29 (2026-12-02)
 
 **Core = valun 0.8.29: cross-runtime parity hardening across `records`, `private_envelope`, `novation`, `client`, and `harness` (`550,000+` differential fuzz cases + external fuzzing PRs `#23`/`#24`/`#25`).**
