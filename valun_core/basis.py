@@ -21,6 +21,7 @@ zero-padded 33), a public key exactly 33, a tracker NFT id exactly 32; totals an
 token denomination is lowercase hex. verify (and ergo_verify_dlog) never raise: anything malformed is False.
 """
 import hashlib
+import math
 import re
 import secrets
 
@@ -99,7 +100,8 @@ def compress(pt) -> bytes:
 
 
 def decompress(b: bytes):
-    if len(b) != 33 or b[0] not in (2, 3):
+    b = _exact_bytes(b, 33)
+    if b is None or b[0] not in (2, 3):
         raise SignatureError('not a compressed secp256k1 point')
     x = int.from_bytes(b[1:], 'big')
     if x >= P:
@@ -134,7 +136,15 @@ def _scalar(secret) -> int:
 
 
 def _u64(value, what):
-    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 2**64:
+    # Match the JavaScript client's exact integer forms: an int (BigInt), a safe
+    # integral float (Number), or a canonical unsigned decimal string.
+    if isinstance(value, bool):
+        value = None
+    elif isinstance(value, float):
+        value = int(value) if math.isfinite(value) and value.is_integer() and abs(value) <= 2**53 - 1 else None
+    elif isinstance(value, str):
+        value = int(value) if len(value) <= 20 and re.fullmatch(r'0|[1-9][0-9]*', value) else None
+    if not isinstance(value, int) or not 0 <= value < 2**64:
         raise SignatureError(f'bad note fields: {what} must be an integer in [0, 2^64)')
     return value.to_bytes(8, 'big')
 
@@ -158,7 +168,7 @@ def ecdh(secret: bytes, peer_pk: bytes) -> bytes:
     point at infinity, and secp256k1 has prime order: no small subgroup). The product is checked not to be infinity all
     the same. Not constant-time (as sign), fine for a local key: never expose it as a service."""
     s = _scalar(secret)
-    shared = _affine(_mul(s, decompress(bytes(peer_pk))))
+    shared = _affine(_mul(s, decompress(peer_pk)))
     if shared is None:
         raise SignatureError('the shared point is the point at infinity')
     return compress(shared)
@@ -180,6 +190,9 @@ def ergo_prove_dlog(message: bytes, secret: bytes) -> bytes:
     public key) over `message` (the transaction's bytes to sign): e (24 bytes) || z (32 bytes, big-endian), a = g^r,
     e = the first 24 bytes of blake2b256(0x01 || len(prop) || prop || len(a) || a || message), prop = the version-0
     ErgoTree of SigmaProp(proveDlog(pk)), z = r + e*x mod n (the JS client's basis.ergoProveDlog)."""
+    if not isinstance(message, (bytes, bytearray, memoryview)):
+        raise TypeError('message must be bytes (the transaction bytes to sign)')
+    message = bytes(message)
     x = _scalar(secret)
     prop = _ergo_prop(compress(_affine(_mul(x, G))))
     while True:

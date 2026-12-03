@@ -56,7 +56,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import __version__
 from . import basis as vb
@@ -481,7 +481,10 @@ CHECKS = ('domain', 'category', 'pubkey', 'sig', 'timestamp_ms', 'sig_scheme', '
 
 def _iso(ms):
     try:
-        return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        # Integer arithmetic preserves every millisecond and avoids the platform
+        # timestamp range (Windows' timestamp conversion stops before year 9999).
+        value = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=ms)
+        return value.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
     except (OverflowError, OSError, ValueError):
         return f'{ms} ms'
 

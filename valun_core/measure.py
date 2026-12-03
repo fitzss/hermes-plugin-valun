@@ -71,10 +71,12 @@ def host_status(urls, resolver=_resolve, timeout=4.0):
         return result
     pool = ThreadPoolExecutor(max_workers=min(8, len(hosts)))
     futures = {pool.submit(resolver, h): h for h in hosts}
-    done, _ = wait(futures, timeout=timeout)
-    for f in done:
-        result[futures[f]] = f.result()
-    pool.shutdown(wait=False, cancel_futures=True)
+    try:
+        done, _ = wait(futures, timeout=timeout)
+        for f in done:
+            result[futures[f]] = f.result()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return result
 
 

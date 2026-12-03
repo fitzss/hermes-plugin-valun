@@ -56,7 +56,11 @@ def blocks(text):
     if text is None:
         text = ''
     if not isinstance(text, str):
-        raise TypeError(f"expected string or bytes-like object, got '{type(text).__name__}'")
+        # JSON has one number type: match the JS port's safe-integer spelling.
+        name = type(text).__name__
+        if type(text) in (int, float):
+            name = 'int' if -(2 ** 53 - 1) <= text <= 2 ** 53 - 1 and int(text) == text else 'float'
+        raise TypeError(f"expected string or bytes-like object, got '{name}'")
     lines, at, pos = text.split('\n'), [], 0
     for ln in lines:
         at.append(pos)

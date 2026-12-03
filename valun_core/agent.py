@@ -624,11 +624,35 @@ _GUARANTEE_ID = re.compile(r'vg_[0-9a-f]{16}')
 _CALL_ID = re.compile(r'vgc_[0-9a-f]{16}')
 
 
+def _json_keys(value):
+    """ECMAScript JSON object order: array-index keys first, then insertion order."""
+    indices = [k for k in value if isinstance(k, str) and re.fullmatch(r'0|[1-9][0-9]{0,9}', k)
+               and int(k) < 2 ** 32 - 1]
+    rest = set(indices)
+    return sorted(indices, key=int) + [k for k in value if k not in rest]
+
+
 def quoted(value):
     """Untrusted text (written by a counterparty, or by the agent from what it read) as ONE line of JSON. Newlines,
     control, bidi and all other non-ASCII characters are escaped, so it can never add, fake or reorder a line of an
     approval text."""
-    return json.dumps(value, ensure_ascii=True, separators=(',', ':'))
+    def portable(v):
+        # Match the JSON wire's binary64 number spelling; unsafe numbers are
+        # rejected by the argument boundary before they can reach a handler.
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if not -nv.MAX_SAFE_INTEGER <= v <= nv.MAX_SAFE_INTEGER:
+                try:
+                    return float(v)
+                except OverflowError:
+                    return float('inf') if v > 0 else float('-inf')
+            if int(v) == v:
+                return int(v)
+        if isinstance(v, (list, tuple)):
+            return [portable(x) for x in v]
+        if isinstance(v, dict):
+            return {k: portable(v[k]) for k in _json_keys(v)}
+        return v
+    return json.dumps(portable(value), ensure_ascii=True, separators=(',', ':'))
 
 
 def shown(value):
@@ -638,8 +662,10 @@ def shown(value):
         return 'none'
     if isinstance(value, bool):
         return 'true' if value else 'false'
-    if isinstance(value, int) or (isinstance(value, str) and _PLAIN.fullmatch(value)):
-        return str(value)
+    if _safe_whole(value):
+        return str(int(value))
+    if isinstance(value, str) and _PLAIN.fullmatch(value):
+        return value
     return quoted(value)
 
 
@@ -1660,6 +1686,33 @@ def argument_refusal(name, k, v, unit=vc.UNIT):
     return vc.ValunError('bad_arguments', said if said is not None else f'{k} must be {need}, not {_got(v)}{tail}')
 
 
+def _argument_numbers(value, spec):
+    """Normalize JSON integer spellings (1.0, -0.0) before integer-only clients see them."""
+    if not spec:
+        return value
+    if spec.get('type') == 'integer' and _safe_whole(value):
+        return int(value)
+    if isinstance(value, dict):
+        props = spec.get('properties', {})
+        out = {k: _argument_numbers(v, props.get(k, {})) for k, v in value.items()}
+        return value if all(out[k] is v for k, v in value.items()) else out
+    if isinstance(value, list):
+        out = [_argument_numbers(v, spec.get('items', {})) for v in value]
+        return value if all(x is y for x, y in zip(out, value)) else out
+    return value
+
+
+def _portable_numbers(value):
+    """No silently rounded or non-finite JSON numbers, including inside opaque objects."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return -nv.MAX_SAFE_INTEGER <= value <= nv.MAX_SAFE_INTEGER
+    if isinstance(value, dict):
+        return all(_portable_numbers(v) for v in value.values())
+    if isinstance(value, list):
+        return all(_portable_numbers(v) for v in value)
+    return True
+
+
 def tool_arguments(name, args, unit=vc.UNIT):
     """The arguments of a call of the tool `name` (one of TOOL_NAMES), as its handler takes them: {} when there are none
     (absent or null), else the JSON object given, itself. Fix inbox #58: arguments that are not a JSON object, or that
@@ -1677,6 +1730,7 @@ def tool_arguments(name, args, unit=vc.UNIT):
     a = {} if args is None else args
     if not isinstance(a, dict):
         raise vc.ValunError('bad_arguments', 'the arguments are not a JSON object' + ('; nothing was signed' if signs else ''))
+    a = _argument_numbers(a, {'properties': PROPERTIES.get(name, {})})
     if name in ('valun_propose', 'valun_respond') and 'supersedes' in a:
         a = dict(a)
         alias = a.pop('supersedes')
@@ -1692,7 +1746,7 @@ def tool_arguments(name, args, unit=vc.UNIT):
     _required(a, REQUIRED_ARGUMENTS.get(name, ()), signs=signs, words=ARGUMENT_WORDS_OF.get(name))
     if name in SIGNING_TOOLS:
         allowed = set(PROPERTIES.get(name, ())) | set(PINNED_ARGUMENTS.get(name, ()))
-        for k in a:
+        for k in _json_keys(a):
             if k not in allowed:
                 raise vc.ValunError('bad_arguments', f"unknown argument '{k}'; nothing was signed")
     for k in PROPERTIES.get(name, {}):
@@ -1703,6 +1757,9 @@ def tool_arguments(name, args, unit=vc.UNIT):
             raise e
     if name == 'valun_propose' or (name == 'valun_respond' and a.get('action') in ('accept', 'counter')):
         _settlement_arguments(name, a)
+    if not _portable_numbers(a):
+        raise vc.ValunError('bad_arguments', 'arguments contain a number outside the safe integer range'
+                            + ('; nothing was signed' if signs else ''))
     return a
 
 
@@ -1764,7 +1821,8 @@ def check_owners(v):
 
 
 def _safe_whole(v):
-    return _whole(v) and -nv.MAX_SAFE_INTEGER <= v <= nv.MAX_SAFE_INTEGER
+    return (isinstance(v, (int, float)) and not isinstance(v, bool)
+            and -nv.MAX_SAFE_INTEGER <= v <= nv.MAX_SAFE_INTEGER and int(v) == v)
 
 
 def offers_counted_at(v):
@@ -2735,13 +2793,18 @@ def bundle_argument(v):
     infinities are not JSON) into the value it holds; bad_arguments for text longer than VERIFY_BUNDLE_TEXT_MAX characters
     or that is not JSON. js/src/agent.js bundleArgument gives the same."""
     if not isinstance(v, str):
+        if not _portable_numbers(v):
+            raise vc.ValunError('bad_arguments', 'bundle contains a number outside the safe integer range; nothing was read')
         return v
     if len(v) > VERIFY_BUNDLE_TEXT_MAX:
         raise vc.ValunError('bad_arguments', f'bundle is longer than {VERIFY_BUNDLE_TEXT_MAX} characters; nothing was read')
     try:
-        return json.loads(v, parse_constant=_no_json_constant)
+        value = json.loads(v, parse_constant=_no_json_constant)
     except (ValueError, RecursionError):
         raise vc.ValunError('bad_arguments', 'bundle is neither a JSON object nor JSON text; nothing was read') from None
+    if not _portable_numbers(value):
+        raise vc.ValunError('bad_arguments', 'bundle contains a number outside the safe integer range; nothing was read')
+    return value
 
 
 PRESENTMENT_DONE_WORDS = {
@@ -2827,7 +2890,7 @@ def _presentment_type_ok(spec, v):
         return any(_presentment_type_ok(dict(spec, type=x), v) for x in t)
     ok = (isinstance(v, str) if t == 'string' else isinstance(v, dict) if t == 'object' else
           isinstance(v, list) if t == 'array' else isinstance(v, bool) if t == 'boolean' else
-          isinstance(v, int) and not isinstance(v, bool) if t == 'integer' else True)
+          _safe_whole(v) if t == 'integer' else True)
     if ok and t == 'integer':
         ok = spec.get('minimum', v) <= v <= spec.get('maximum', v)
     if ok and t == 'array':
@@ -2857,11 +2920,12 @@ def presentment_arguments(name, args):
         raise vc.ValunError('bad_arguments', 'the arguments are not a JSON object' + tail)
     params = next(t for t in schemas.PRESENTMENT_TOOLS if t['name'] == name)['parameters']
     props = params['properties']
+    a = _argument_numbers(a, params)
     missing = [k for k in params.get('required') or () if a.get(k) is None]
     if missing:
         raise vc.ValunError('bad_arguments', 'missing ' + ', '.join(f"{k} ({props[k]['description']})" for k in missing) + tail)
     if signs:
-        for k in a:
+        for k in _json_keys(a):
             if k not in props:
                 raise vc.ValunError('bad_arguments', f"unknown argument '{k}'{tail}")
     for k, spec in props.items():
@@ -2880,13 +2944,15 @@ def presentment_arguments(name, args):
                 gone = [f for f in item.get('required') or () if entry.get(f) is None]
                 if gone:
                     raise vc.ValunError('bad_arguments', f"{where}: missing {', '.join(gone)}{tail}")
-                for f in entry:
+                for f in _json_keys(entry):
                     if f not in fields:
                         raise vc.ValunError('bad_arguments', f"{where}: unknown field '{f}'{tail}")
                 for f, fspec in fields.items():
                     if entry.get(f) is not None and not _presentment_type_ok(fspec, entry[f]):
                         raise vc.ValunError('bad_arguments', f'{where}.{f} must be {_forum_kind(fspec)}, not '
                                                              f'{quoted(entry[f])[:60]}{tail}')
+    if not _portable_numbers(a):
+        raise vc.ValunError('bad_arguments', 'arguments contain a number outside the safe integer range' + tail)
     return a
 
 
