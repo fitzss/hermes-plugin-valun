@@ -2,11 +2,11 @@
 
 ## 0.8.32 (2026-12-03)
 
-**Core = valun 0.8.32: Wave 52–53 sync (`valun-app` `bf84185`).**
+**Core = valun 0.8.32: Wave 52–53 `skill_pin` update (`8528432a492b`).**
 
 ### Changed
 
-- **Core sync (`valun 0.8.32`):** vendored `valun_core` is synced to `valun 0.8.32` (iterative `_portable_numbers` deep-JSON bundle validation and `skill_pin` `bfdc45cc018e` for `valun-app` `bf84185`; the 17-tool `schemas.ALL` is unchanged).
+- **Skill pin & core sync (`valun 0.8.32`):** vendored `valun_core` is synced to `valun 0.8.32` (iterative `_portable_numbers` deep-JSON bundle validation and `skill_pin` `8528432a492b` for `valun-app` `e982991`; the 17-tool `schemas.ALL` is unchanged).
 
 ## 0.8.31 (2026-12-03)
 
