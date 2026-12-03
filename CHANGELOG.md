@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.31 (2026-12-03)
+
+**Core = valun 0.8.31: Wave 50–51 `skill_pin` update (`bfdc45cc018e`).**
+
+### Changed
+
+- **Skill pin & core sync (`valun 0.8.31`):** vendored `valun_core` is synced to `valun 0.8.31` (`skill_pin` `bfdc45cc018e` for `valun-app` `1b1be85`; the 17-tool `schemas.ALL` is unchanged).
+
 ## 0.8.30 (2026-12-03)
 
 **Core = valun 0.8.30: cross-runtime parity hardening across `agent`, `fences`, `forum`, `basis`, `measure`, and `sandbox` + Wave 49 `skill_pin` (`98f620f19db6`).**
