@@ -645,8 +645,6 @@ def quoted(value):
                     return float(v)
                 except OverflowError:
                     return float('inf') if v > 0 else float('-inf')
-            if int(v) == v:
-                return int(v)
         if isinstance(v, (list, tuple)):
             return [portable(x) for x in v]
         if isinstance(v, dict):
@@ -1686,22 +1684,6 @@ def argument_refusal(name, k, v, unit=vc.UNIT):
     return vc.ValunError('bad_arguments', said if said is not None else f'{k} must be {need}, not {_got(v)}{tail}')
 
 
-def _argument_numbers(value, spec):
-    """Normalize JSON integer spellings (1.0, -0.0) before integer-only clients see them."""
-    if not spec:
-        return value
-    if spec.get('type') == 'integer' and _safe_whole(value):
-        return int(value)
-    if isinstance(value, dict):
-        props = spec.get('properties', {})
-        out = {k: _argument_numbers(v, props.get(k, {})) for k, v in value.items()}
-        return value if all(out[k] is v for k, v in value.items()) else out
-    if isinstance(value, list):
-        out = [_argument_numbers(v, spec.get('items', {})) for v in value]
-        return value if all(x is y for x, y in zip(out, value)) else out
-    return value
-
-
 def _portable_numbers(value):
     """No silently rounded or non-finite JSON numbers, including inside opaque objects."""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -1730,7 +1712,6 @@ def tool_arguments(name, args, unit=vc.UNIT):
     a = {} if args is None else args
     if not isinstance(a, dict):
         raise vc.ValunError('bad_arguments', 'the arguments are not a JSON object' + ('; nothing was signed' if signs else ''))
-    a = _argument_numbers(a, {'properties': PROPERTIES.get(name, {})})
     if name in ('valun_propose', 'valun_respond') and 'supersedes' in a:
         a = dict(a)
         alias = a.pop('supersedes')
@@ -1821,8 +1802,7 @@ def check_owners(v):
 
 
 def _safe_whole(v):
-    return (isinstance(v, (int, float)) and not isinstance(v, bool)
-            and -nv.MAX_SAFE_INTEGER <= v <= nv.MAX_SAFE_INTEGER and int(v) == v)
+    return _whole(v) and -nv.MAX_SAFE_INTEGER <= v <= nv.MAX_SAFE_INTEGER
 
 
 def offers_counted_at(v):
@@ -2920,7 +2900,6 @@ def presentment_arguments(name, args):
         raise vc.ValunError('bad_arguments', 'the arguments are not a JSON object' + tail)
     params = next(t for t in schemas.PRESENTMENT_TOOLS if t['name'] == name)['parameters']
     props = params['properties']
-    a = _argument_numbers(a, params)
     missing = [k for k in params.get('required') or () if a.get(k) is None]
     if missing:
         raise vc.ValunError('bad_arguments', 'missing ' + ', '.join(f"{k} ({props[k]['description']})" for k in missing) + tail)
