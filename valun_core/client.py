@@ -397,40 +397,6 @@ def terms_hash(terms) -> str:
     return sha256_hex(canonical(terms))
 
 
-_OFFER_FIELDS = frozenset(('protocol', 'network', 'tracker_nft_id', 'denomination', 'deal_id', 'version',
-                           'prior_terms_hash', 'nonce', 'proposer', 'payer', 'payee', 'service', 'price',
-                           'consideration', 'deliver_by', 'offer_expires_at'))
-_OPTIONAL_OFFER_FIELDS = frozenset(('payment_issuer', 'settlement_mode', 'supersedes_deal_id', 'supersedes_deal_ids', 'mandate'))
-
-
-def _check_terms_shape(t):
-    """Guard the fields the offline verifiers read, as JS checkTermsShape does."""
-    def party(p):
-        return isinstance(p, dict) and isinstance(p.get('id'), str) and isinstance(p.get('pubkey'), str)
-    if not (isinstance(t, dict) and party(t.get('payer')) and party(t.get('payee'))
-            and isinstance(t.get('service'), dict) and isinstance(t.get('price'), dict)
-            and isinstance(t.get('tracker_nft_id'), str) and isinstance(t.get('denomination'), str)):
-        raise ValunError('bad_terms', 'the terms are not shaped as valun-deal/1 terms; refusing to sign')
-    if 'mandate' in t:
-        Client._check_terms_mandate(t['mandate'])
-
-
-def _offer_time_ms(s):
-    """RFC 3339 with a real calendar date, at the millisecond precision JS reads."""
-    if not isinstance(s, str) or not re.fullmatch(
-            r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})', s):
-        return None
-    if s[-1] != 'Z' and (int(s[-5:-3]) > 23 or int(s[-2:]) > 59):
-        return None
-    if int(s[11:13]) > 23 or int(s[14:16]) > 59 or int(s[17:19]) > 59:
-        return None
-    try:
-        t = datetime.fromisoformat(s.replace('Z', '+00:00'))
-        return (calendar.timegm(t.timetuple()) - int(t.utcoffset().total_seconds())) * 1000 + t.microsecond // 1000
-    except ValueError:
-        return None
-
-
 def _check_deal_ids(deals, code):
     """The deals a guarantee names (fix inbox #29): 1 to GUARANTEE_MAX_DEALS different deal ids."""
     if (not isinstance(deals, list) or not 1 <= len(deals) <= GUARANTEE_MAX_DEALS or len(set(deals)) != len(deals)
@@ -936,7 +902,7 @@ def claim_payout_check(view, payee_id, network):
     verified_offline: on this machine its terms hash to the terms_hash shown, are for `network`, and carry the
     proposer's signature by the key the terms name for it (an open offer), or both parties' (an agreement:
     Client.verified_agreement's check). Whether those keys are the parties' registered ones now is the directory's word."""
-    cur = view.get('current') if isinstance(view, dict) and isinstance(view.get('current'), dict) else {}
+    cur = view.get('current') if isinstance(view.get('current'), dict) else {}
     t = cur.get('terms')
     if not isinstance(t, dict):
         return None
@@ -950,17 +916,21 @@ def claim_payout_check(view, payee_id, network):
     pi_id = pi.get('id') if isinstance(pi, dict) and isinstance(pi.get('id'), str) and _PARTICIPANT_ID_RE.fullmatch(pi['id']) else None
     ok = False
     try:
-        _check_terms_shape(t)
-        h = sha256_hex(canonical_strict(t))
+        h = terms_hash(t)
         if h == cur.get('terms_hash') and t.get('network') == network and amount is not None and amount >= 1:
             a = view.get('agreement')
             if isinstance(a, dict):
-                Client.verified_agreement(None, view)
-                ok = True
+                keys = {payer['id']: payer['pubkey'], payee['id']: payee['pubkey']}
+                prop = cur.get('by')
+                acc = payee['id'] if prop == payer['id'] else payer['id']
+                ok = (prop in keys and a.get('terms_hash') == h
+                      and vb.verify(bytes.fromhex(a['proposer_signature']), statement('propose', h).encode(), bytes.fromhex(keys[prop]))
+                      and vb.verify(bytes.fromhex(a['acceptor_signature']), statement('accept', h).encode(), bytes.fromhex(keys[acc])))
             else:
                 by = cur.get('by')
                 key = payer['pubkey'] if by == payer['id'] else payee['pubkey'] if by == payee['id'] else None
-                ok = key is not None and _text_signed(key, statement('propose', h), cur.get('signature'))
+                ok = key is not None and vb.verify(bytes.fromhex(cur['signature']), statement('propose', h).encode(),
+                                                   bytes.fromhex(key))
     except (ValunError, KeyError, TypeError, ValueError, AttributeError):
         ok = False
     status = view.get('status')
@@ -1698,33 +1668,6 @@ def https_of(server):
 # token went in clear text to whatever the name 'pilot' reached; `valun config server http://` stored 'http:').
 EXAMPLE_SERVER = 'https://valun.tech'
 _HOST_NAME = re.compile(r'[A-Za-z0-9._~-]+')
-
-
-def _fetch_ipv4_host_ok(host):
-    """WHATWG's numeric-host rule: fetch parses a name ending in a number as IPv4.
-
-    urllib accepts names such as example.123 and 09 that fetch refuses. Keep the
-    legacy decimal/octal/hex and shortened IPv4 forms that both transports accept.
-    """
-    parts = host.split('.')
-    if len(parts) > 1 and parts[-1] == '':
-        parts.pop()
-
-    def number(s):
-        radix, digits = (16, s[2:]) if s.lower().startswith('0x') else (8, s[1:]) if len(s) > 1 and s[0] == '0' else (10, s)
-        if not digits:
-            return 0 if s else None
-        allowed = '0123456789abcdef'[:radix]
-        if len(digits) > 32 or any(c.lower() not in allowed for c in digits):
-            return None
-        return int(digits, radix)
-
-    last = parts[-1]
-    if not (last.isascii() and last.isdigit()) and number(last) is None:
-        return True
-    values = [number(p) for p in parts]
-    return (len(parts) <= 4 and all(v is not None for v in values)
-            and all(v <= 255 for v in values[:-1]) and values[-1] < 256 ** (5 - len(parts)))
 SERVER_USERINFO = 'has a user name or password (before an @), which a server URL never carries, so it is not repeated here'
 _SERVER_HOST = 'has a host that is not a host name (letters, digits, dots, hyphens and underscores) or an IP address'
 
@@ -1778,8 +1721,6 @@ def server_problem(server):
         return _SERVER_HOST
     if port and not (port.isascii() and port.isdigit() and 1 <= int(port) <= 65535):
         return 'has a port that is not a number from 1 to 65535'
-    if not host.startswith('[') and not _fetch_ipv4_host_ok(host):
-        return 'has a host or port that is not valid'
     try:
         urllib.parse.urlsplit(server).port          # as urllib reads it too
     except ValueError:
@@ -5873,15 +5814,14 @@ class Client:
 
     def verify_offer(self, d):
         """Recompute the hash of the current terms and check the proposer's signature against the directory key."""
-        cur = d.get('current') if isinstance(d, dict) else None
-        if not isinstance(cur, dict):
+        cur = d.get('current')
+        if not cur:
             raise ValunError('no_offer', 'this deal has no visible offer')
-        t = cur.get('terms')
-        _check_terms_shape(t)
-        h = sha256_hex(canonical_strict(t))
-        if h != cur.get('terms_hash'):
+        t = cur['terms']
+        h = terms_hash(t)
+        if h != cur['terms_hash']:
             raise ValunError('hash_mismatch', 'the terms do not hash to the stated terms_hash; refusing to sign')
-        if t.get('network') != self.network or t.get('protocol') != PROTOCOL:
+        if t['network'] != self.network or t['protocol'] != PROTOCOL:
             raise ValunError('wrong_network', 'terms are for a different network or protocol')
         info = self._network_info()
         if t['tracker_nft_id'] != info['tracker_nft_id'] or t['denomination'] != info['denomination']:
@@ -5892,8 +5832,6 @@ class Client:
         for role, x in mine.items():
             if x['id'] == self.participant_id and x['pubkey'] != self.pubkey:
                 raise ValunError('wrong_key', f'the terms name a different key for you as {role}')
-        if cur.get('by') not in (t['payer']['id'], t['payee']['id']):
-            raise ValunError('not_a_party', 'the offer was not made by a party to its terms')
         proposer_key = self._registered_key(cur['by'])
         if proposer_key != (t['payer'] if t['payer']['id'] == cur['by'] else t['payee'])['pubkey']:
             raise ValunError('wrong_key', 'the proposer key in the terms is not the registered key')
@@ -5904,42 +5842,16 @@ class Client:
             if 'payment_issuer' not in t:
                 raise ValunError('bad_terms', 'the terms name price.consideration without payment_issuer; refusing to sign')
             cons = price_obj['consideration']
-            if not (js_safe_int(cons) is not None and js_safe_int(price_obj.get('amount')) is not None
+            if not (isinstance(cons, int) and not isinstance(cons, bool) and _nat(price_obj.get('amount'))
                     and 1 <= cons <= price_obj['amount'] <= nv.MAX_SAFE_INTEGER):
                 raise ValunError('bad_terms', 'the terms name an invalid price.consideration; refusing to sign')
         settlement_of(t)                    # #265: a rollover or nothing this client cannot read
-        if not _text_signed(proposer_key, statement('propose', h), cur.get('signature')):
+        if 'mandate' in t:
+            self._check_terms_mandate(t['mandate'])
+        if not vb.verify(bytes.fromhex(cur['signature']), statement('propose', h).encode('utf-8'), bytes.fromhex(proposer_key)):
             raise ValunError('bad_signature', "the proposer's signature does not verify")
-        expires = _offer_time_ms(t.get('offer_expires_at'))
-        if expires is None or _offer_time_ms(t.get('deliver_by')) is None:
-            raise ValunError('bad_terms', 'the offer times are not RFC 3339 date-times; refusing to sign')
-        if expires < int(datetime.now(timezone.utc).timestamp() * 1000):
+        if datetime.fromisoformat(t['offer_expires_at'].replace('Z', '+00:00')) < datetime.now(timezone.utc):
             raise ValunError('expired', 'the offer has expired')
-        if 'id' in d and t.get('deal_id') != d['id']:
-            raise ValunError('wrong_deal', 'the terms are for a different deal id')
-        if t.get('proposer') != cur['by']:
-            raise ValunError('wrong_proposer', 'the terms name a different proposer than the signer')
-        version = js_safe_int(t.get('version'))
-        if version is None or ('version' in cur and
-                               (js_safe_int(cur['version']) is None or version != cur['version'])):
-            raise ValunError('bad_terms', 'the terms version is not the offer version')
-        if t['price'].get('unit') != self.unit or js_safe_int(t['price'].get('amount')) is None:
-            raise ValunError('bad_terms', f'the price is not a whole number of {self.unit}')
-        if t.get('consideration') != 'credit_note_on_delivery_accepted':
-            raise ValunError('bad_terms', 'the consideration is not credit_note_on_delivery_accepted')
-        price_keys = {'amount', 'unit'} | ({'consideration'} if 'consideration' in t['price'] else set())
-        if (set(t) != _OFFER_FIELDS | (_OPTIONAL_OFFER_FIELDS & set(t))
-                or any(set(t[role]) != {'id', 'pubkey'} for role in ('payer', 'payee'))
-                or set(t['price']) != price_keys or set(t['service']) != {'title', 'description', 'deliverable'}
-                or not all(isinstance(v, str) for v in t['service'].values())):
-            raise ValunError('bad_terms', 'the terms have missing or unknown fields; refusing to sign what may not be shown')
-        prior = t.get('prior_terms_hash')
-        if (prior is not None if version == 1 else not (isinstance(prior, str) and re.fullmatch(r'[0-9a-f]{64}', prior))):
-            raise ValunError('bad_terms', 'prior_terms_hash does not fit the version')
-        prev = next((x for x in d['versions'] if isinstance(x, dict) and js_safe_int(x.get('version')) == version - 1),
-                    None) if version > 1 and isinstance(d.get('versions'), list) else None
-        if prev is not None and prev.get('terms_hash') != prior:
-            raise ValunError('bad_terms', 'the offer does not continue the version before it (prior_terms_hash)')
         return {'terms_hash': h, 'proposer_signature_valid': True, 'terms': t}
 
     # ---------- acts (all signed locally) ----------
@@ -6926,25 +6838,20 @@ class Client:
 
     def verified_agreement(self, d):
         """The agreed terms, checked: hash, both parties' signatures against their registered keys."""
-        a = d.get('agreement') if isinstance(d, dict) else None
-        if not isinstance(a, dict):
+        a = d.get('agreement')
+        if not a:
             raise ValunError('not_agreed', 'no agreement on this deal')
-        cur = d.get('current')
-        if not isinstance(cur, dict):
-            raise ValunError('not_agreed', 'the agreement has no terms in this view')
-        t = cur.get('terms')
-        _check_terms_shape(t)
-        h = sha256_hex(canonical_strict(t))
-        if h != a.get('terms_hash'):
+        cur = d['current']
+        t = cur['terms']
+        h = terms_hash(t)
+        if h != a['terms_hash']:
             raise ValunError('hash_mismatch', 'agreement hash does not match its terms')
         keys = {t['payer']['id']: t['payer']['pubkey'], t['payee']['id']: t['payee']['pubkey']}
-        prop = cur.get('by')
-        if prop not in (t['payer']['id'], t['payee']['id']):
-            raise ValunError('bad_signature', 'the agreement was not proposed by a party to its terms')
+        prop = cur['by']
         acc = t['payee']['id'] if prop == t['payer']['id'] else t['payer']['id']
-        if not _text_signed(keys[prop], statement('propose', h), a.get('proposer_signature')):
+        if not vb.verify(bytes.fromhex(a['proposer_signature']), statement('propose', h).encode(), bytes.fromhex(keys[prop])):
             raise ValunError('bad_signature', 'proposer signature on the agreement does not verify')
-        if not _text_signed(keys[acc], statement('accept', h), a.get('acceptor_signature')):
+        if not vb.verify(bytes.fromhex(a['acceptor_signature']), statement('accept', h).encode(), bytes.fromhex(keys[acc])):
             raise ValunError('bad_signature', 'acceptor signature on the agreement does not verify')
         return t
 
