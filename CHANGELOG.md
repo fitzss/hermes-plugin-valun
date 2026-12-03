@@ -6,7 +6,7 @@
 
 ### Changed
 
-- **Core sync (`valun 0.8.33`):** vendored `valun_core` is synced to `valun 0.8.33` (`valun-app` `9446102`, `skill_pin` `8528432a492b`; the 17-tool `schemas.ALL` is unchanged).
+- **Core sync (`valun 0.8.33`):** vendored `valun_core` is synced to `valun 0.8.33` (`valun-app` `69cf6b4`, `skill_pin` `b502bb05cb3e`; the 17-tool `schemas.ALL` is unchanged).
 
 ## 0.8.32 (2026-12-03)
 
