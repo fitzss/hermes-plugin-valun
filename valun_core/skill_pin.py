@@ -19,8 +19,8 @@ clients alike; fetched bytes are hashed as they are. A release.json text field i
 import hashlib
 import re
 
-PINNED_CLIENT_VERSION = '0.8.28'
-PINNED_SKILL_SHA256 = 'aeacbe4ba888a7e14c7fed9da9f207e82b3b1159447d643a575eafaaed118f7d'
+PINNED_CLIENT_VERSION = '0.8.29'
+PINNED_SKILL_SHA256 = '2ff38d93d3bcaea7e4810de442a8a7d9df3d380e46062555385ef2ec107519df'
 PINNED_SKILL_SOURCE = 'valun-app public/skill-testnet.md (served as /skill.md)'
 RELEASE_PATH = '/.well-known/valun-release.json'
 SKILL_PATH = '/skill.md'
