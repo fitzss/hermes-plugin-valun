@@ -1686,12 +1686,16 @@ def argument_refusal(name, k, v, unit=vc.UNIT):
 
 def _portable_numbers(value):
     """No silently rounded or non-finite JSON numbers, including inside opaque objects."""
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return -nv.MAX_SAFE_INTEGER <= value <= nv.MAX_SAFE_INTEGER
-    if isinstance(value, dict):
-        return all(_portable_numbers(v) for v in value.values())
-    if isinstance(value, list):
-        return all(_portable_numbers(v) for v in value)
+    stack = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (int, float)) and not isinstance(cur, bool):
+            if not (-nv.MAX_SAFE_INTEGER <= cur <= nv.MAX_SAFE_INTEGER):
+                return False
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
     return True
 
 
