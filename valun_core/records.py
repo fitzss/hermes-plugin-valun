@@ -243,6 +243,8 @@ def _strict_json(text):
     in its words (ValueError): a key given twice in one object (escaped spellings included), NaN and Infinity, a number
     beyond the range of a double ('JSON number out of range': JavaScript would read it as Infinity), a malformed string,
     nesting deeper than _MANDATE_JSON_DEPTH, and anything after the value."""
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        raise ValueError('invalid JSON string')
     pos, end_of_text = 0, len(text)
 
     def at():

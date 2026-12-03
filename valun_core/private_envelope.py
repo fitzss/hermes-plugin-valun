@@ -108,21 +108,33 @@ def _b64_chars(n):
     return (4 * n + 2) // 3
 
 
+def _safe_integer(value):
+    # JSON 1 and 1.0 are the same JavaScript number; booleans are not byte/character counts.
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and -9007199254740991 <= value <= 9007199254740991 and value == int(value))
+
+
 def envelope_chars(plaintext_bytes, network, field_kind):
     """The length of the envelope of `plaintext_bytes` bytes of UTF-8 for this network and field kind, in characters
-    (an envelope is ASCII: as many bytes)."""
-    return (len(PREFIX) + len(network) + 1 + 66 + 1 + 66 + 1 + len(field_kind) + 1 + 2 * NONCE_BYTES + 1
-            + _b64_chars(plaintext_bytes) + 1 + 2 * TAG_BYTES)
+    (an envelope is ASCII: as many bytes). Counts must be safe integers; names are validated as for encrypt()."""
+    network, field_kind = _network(network), _field_kind(field_kind)
+    if not _safe_integer(plaintext_bytes) or plaintext_bytes < 0:
+        raise PrivateEnvelopeError('bad_arguments', 'plaintext_bytes must be a nonnegative safe integer')
+    length = (len(PREFIX) + len(network) + 1 + 66 + 1 + 66 + 1 + len(field_kind) + 1 + 2 * NONCE_BYTES + 1
+              + _b64_chars(int(plaintext_bytes)) + 1 + 2 * TAG_BYTES)
+    if length > 9007199254740991:
+        raise PrivateEnvelopeError('bad_arguments', 'the envelope length exceeds the safe integer range')
+    return length
 
 
 def max_plaintext_bytes(max_chars, network, field_kind):
     """The most UTF-8 bytes of text whose envelope is at most max_chars characters long (a server's limit on the field it
-    travels in), at most MAX_PLAINTEXT_BYTES; -1 when not even an empty text fits."""
-    room = max_chars - envelope_chars(0, network, field_kind)
+    travels in), at most MAX_PLAINTEXT_BYTES; -1 when not even an empty text fits. max_chars must be a safe integer."""
+    empty = envelope_chars(0, network, field_kind)
+    if not _safe_integer(max_chars):
+        raise PrivateEnvelopeError('bad_arguments', 'max_chars must be a safe integer')
+    room = int(max_chars) - empty
     return -1 if room < 0 else min(MAX_PLAINTEXT_BYTES, room * 3 // 4)
-
-
-MAX_ENVELOPE_CHARS = envelope_chars(MAX_PLAINTEXT_BYTES, 'n' * NETWORK_MAX_CHARS, 'deliverable_spec')
 
 
 # ---- arguments ----
@@ -136,6 +148,9 @@ def _field_kind(field_kind):
     if not (isinstance(field_kind, str) and field_kind in FIELD_KINDS):
         raise PrivateEnvelopeError('bad_arguments', 'field_kind must be description, deliverable_spec or deliverable')
     return field_kind
+
+
+MAX_ENVELOPE_CHARS = envelope_chars(MAX_PLAINTEXT_BYTES, 'n' * NETWORK_MAX_CHARS, 'deliverable_spec')
 
 
 def _secret_bytes(secret):
@@ -429,7 +444,8 @@ def plaintext_view(deal, fields):
     """A copy of a deal view with each private field that decrypt_deal_fields opened replaced by its text, to measure
     and to show; never to hash, verify or sign (the envelopes are what was signed). The view itself when nothing was
     opened."""
-    opened = {k: v for k, v in (fields or {}).items() if k in dict(DEAL_FIELDS) and isinstance(v, str)}
+    opened = {k: v for k, v in (fields if isinstance(fields, dict) else {}).items()
+              if k in dict(DEAL_FIELDS) and isinstance(v, str)}
     if not opened:
         return deal
     view = copy.deepcopy(deal)

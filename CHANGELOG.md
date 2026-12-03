@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.29 (2026-12-02)
+
+**Core = valun 0.8.29: cross-runtime parity hardening across `records`, `private_envelope`, `novation`, `client`, and `harness` (`550,000+` differential fuzz cases + external fuzzing PRs `#23`/`#24`/`#25`).**
+
+### Fixed
+
+- **Python/JS cryptographic & verifier parity (`valun 0.8.29`):** vendored `valun_core` incorporates unpaired UTF-16 surrogate fusion prevention in `records._strict_json` (`GHSA-2fcp-59mf-vjx5`), `private_envelope` plaintext-view and size/field-count parity fixes, `novation` canonical JSON wire parity, `client` offline agreement/offer/counter-row/settlement verification parity, and `harness` long-integer JSON job selection fixes (the 17-tool `schemas.ALL` is unchanged).
+
 ## 0.8.28 (2026-12-02)
 
 **Core = valun 0.8.28: `skill_pin` update for Wave 41 GitBills public PR pre-audit & `/topup` (`aeacbe4ba888`).**

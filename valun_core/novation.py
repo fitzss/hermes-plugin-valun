@@ -361,15 +361,18 @@ class WriteAheadConflict(ValueError):
 def _by_value(v, _depth=0):
     """A server's JSON value as JSON.parse reads it (Wave 33 parity sweep): every integral float within 2^53 - 1 (5.0,
     -0.0) is that int, so the JavaScript client, which cannot tell 5.0 from 5, and this one judge the same numbers, and a
-    statement is never built from '5.0'. Copied; anything else as it is (a bool stays a bool)."""
+    statement is never built from '5.0'. Containers are copied only when a value changes, preserving the identity of
+    unchanged attempt records returned to callers for updating (a bool stays a bool)."""
     if _depth > 64:
         return v
     if isinstance(v, float) and v == v and v not in (float('inf'), float('-inf')) and v.is_integer()             and -MAX_SAFE_INTEGER <= v <= MAX_SAFE_INTEGER:
         return int(v)
     if isinstance(v, dict):
-        return {k: _by_value(x, _depth + 1) for k, x in v.items()}
+        normalized = {k: _by_value(x, _depth + 1) for k, x in v.items()}
+        return v if all(normalized[k] is x for k, x in v.items()) else normalized
     if isinstance(v, list):
-        return [_by_value(x, _depth + 1) for x in v]
+        normalized = [_by_value(x, _depth + 1) for x in v]
+        return v if all(a is b for a, b in zip(v, normalized)) else normalized
     return v
 
 
@@ -382,7 +385,7 @@ def _int(v):
 
 
 def _u64(v):                                  # what records.py itself accepts
-    return isinstance(v, int) and not isinstance(v, bool) and 0 <= v < _U64
+    return _nat(v)                            # portable JSON records must also be safe in JavaScript
 
 
 def _text(v):
@@ -557,14 +560,22 @@ def slot_messages(to_sign, tracker_nft_id, denomination):
     """{slot_key: bytes} for an evaluator's to_sign list, in its order: the only bytes a client signs for it (R1). A
     prior slot (slot_key, I, R, X, T, p) is PA(I,R,X,p,T); a new slot (slot_key, I, R, t, T) is M(I,R,t,T). ValueError
     for an entry of neither form: a prior slot is never signed as an 80-byte note message."""
+    if not isinstance(to_sign, (list, tuple)):
+        raise ValueError('to_sign must be a list of slot entries')
     out = {}
     for x in to_sign:
+        if not isinstance(x, (list, tuple)) or not x:
+            raise ValueError('a to_sign entry must be a non-empty list')
         prior = isinstance(x[0], str) and x[0].endswith(':prior')
         if len(x) != (6 if prior else 5):
             raise ValueError('a to_sign entry is (slot, issuer, recipient, total, ts) for a new slot and '
                              '(slot, issuer, recipient, prior_total, ts, prior_timestamp) for a prior slot')
-        s, i, r, t, ts = x[:5]
-        out[s] = (prior_message(i, r, t, x[5], ts, tracker_nft_id, denomination) if prior
+        s, i, r, t, ts = _by_value(list(x[:5]))
+        if not isinstance(s, str):
+            raise ValueError('a slot key must be text')
+        if not _nat(t) or not _nat(ts) or (prior and not _nat(_by_value(x[5]))):
+            raise _basis.SignatureError('slot numbers must be non-negative safe whole numbers')
+        out[s] = (prior_message(i, r, t, _by_value(x[5]), ts, tracker_nft_id, denomination) if prior
                   else message(i, r, t, ts, tracker_nft_id, denomination))
     return out
 
@@ -651,6 +662,11 @@ def attempt_outcome(attempt, now_ms, state=None):
     too, or once a read-back shows its edge past its timestamp (on that same word it can never apply then: an edge's
     timestamps only increase). In both, an edge that holds exactly its new total at its timestamp shows it applied. The
     evaluators also accept proof from this client's own records that an 'unknown' attempt is dead (proven_dead)."""
+    attempt, now_ms, state = _by_value(attempt), _by_value(now_ms), _by_value(state)
+    if not (isinstance(attempt, dict) and _nat(attempt.get('timestamp')) and _nat(attempt.get('total'))
+            and _nat(now_ms) and (state is None or isinstance(state, dict)
+                                 and _nat(state.get('timestamp')) and _nat(state.get('total')))):
+        raise ValueError('attempt, clock and state numbers must be non-negative safe whole numbers')
     outcome = attempt.get('outcome')
     if outcome == 'applied':
         return 'applied'
@@ -683,6 +699,7 @@ class _Run:
     """One evaluation: the context (checked once), the records it reads, and the summary built along the way."""
 
     def __init__(self, ctx, item_code, window_ms):
+        ctx = _by_value(ctx)
         if not isinstance(ctx, dict):
             raise ValueError('ctx must be a dict')
         if not _is_pk(ctx.get('me_pk')):
