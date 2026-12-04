@@ -3,4 +3,4 @@ plugin is self-contained. Do not edit here: change valun-open and copy the files
 forum, home, keychain, measure, novation, offers, permissions, presentment, private_envelope, records, sandbox, schemas, skill_pin). These are the files of the `valun` package at the version
 below, unchanged (valun-open's CI checks this).
 """
-__version__ = '0.9.2'
+__version__ = '0.9.3'
