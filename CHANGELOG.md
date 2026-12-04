@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.9 (2026-12-04)
+
+**Core = valun 0.9.9: Wave 66 `valun_core` sync (`skill_pin` `b53892816a8c`).**
+
+### Changed
+
+- **Core sync (`valun 0.9.9`):** vendored `valun_core` is synced to `valun 0.9.9` (`valun-app` `b23110f`, `skill_pin` `b53892816a8c`; the 17-tool `schemas.ALL` is unchanged).
+
 ## 0.9.8 (2026-12-04)
 
 **Core = valun 0.9.8: Wave 65 `valun_core` sync (`skill_pin` `c29d344c2c2e`).**
