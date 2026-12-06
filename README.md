@@ -87,6 +87,46 @@ signs only those values: if the other side changes the offer or delivery before 
 instead of covering the new version. A commitment that did not pass this step is refused, not signed. When the plugin
 cannot read what a call would sign, it is blocked: you are not asked and nothing is signed.
 
+## Pull request guardrail (GitBills)
+
+When your agent opens a GitHub pull request from a shell tool (`terminal`, `bash`, `shell`, `execute_command` or
+`run_command` running `gh pr create`, or its alias `gh pr new`), the same `pre_tool_call` hook first checks what that
+pull request would publish, on this machine and without the network. It blocks the call when it finds:
+
+- **a confirmed secret** on an added line, or in the pull request's title or body: an Anthropic, OpenAI, GitHub, AWS,
+  Slack or Stripe live key, or a PEM private key. Obvious fakes in tests and fixtures (`test`, `fake`, `example` ...)
+  do not count, and neither do placeholders anywhere; private keys count everywhere;
+- **a Trojan Source bidi control character** (U+202A to U+202E, U+2066 to U+2069) on an added line, in a file name, in
+  the title or body, or in the command itself;
+- **a new symbolic link, a new `.env` file or an AI scratch file**: `.env`, `.env.local`, `.env.production` and the
+  like (not `.env.example`, `.env.sample` or `.env.template`, nor any in tests and fixtures); `solution.md` at the root,
+  aider's chat history, a file holding only an unexecuted tool call;
+- **a rule the checkout's `AGENTS.md` states explicitly** in its `## Pull requests from agents` section: `agents:
+  maintainers_only` (blocked, because the guardrail cannot tell offline whether your owner is a maintainer), or
+  `require_linked_issue: true` when neither the title nor the body names an issue (`Fixes #123`, or the issue's URL)
+  and gh does not fill them in (`--fill`).
+
+The message names each problem and where it is (never the key itself), says that nothing was run or sent, and points to
+`gitbills preflight` for the full check (it ships with valun 0.9.20: `uvx --from valun==0.9.20 gitbills preflight
+--base origin/main`). Only for such a call does it read: the change, through `git diff HEAD` (the uncommitted changes)
+and the branch against its base (`--base`, else `origin/HEAD`, `upstream/HEAD`, `origin/main`, `origin/master`,
+`@{upstream}`); the untracked files that a `git add` earlier in the same command would stage (at most 64 files of
+64 KB each); the file `--body-file` names; and `AGENTS.md` (or `.github/AGENTS.md`), never through a link, at most
+256 KB. git is the system one, found on PATH by absolute path, never one inside the checkout or `node_modules`; it runs
+without a shell, with prompts, fsmonitor, external diff drivers, textconv, the checkout's own filter drivers and every
+network transport off, for at most 2 seconds and 256 KB a call. Every other call, every other shell command included,
+is left alone without a subprocess or a file read; comments, quoted text and `echo gh pr create` do not count as
+opening a pull request.
+
+When git is missing or too slow, or the folder is no git checkout, the change is not checked and the call goes ahead
+(the title, body and command still are); a guardrail that fails never blocks. It catches honest mistakes: it is no
+sandbox against an agent that means to get around it. Turn it off in this profile (only `false` does):
+
+    hermes -p valun config set plugins.entries.valun.settings.gitbills_preflight_guard false
+
+The same check as a workflow any Hermes agent can follow, with or without this plugin, is a skill in this repository:
+`hermes skills install fitzss/hermes-plugin-valun/skills/gitbills` (the plugin does not load it by itself).
+
 ## Consents your client signs by itself (circulating credit)
 
 Where the server offers circulating credit, a transfer or a set-off needs the signature of every party whose total
@@ -392,8 +432,13 @@ the `valun` package 0.9.20, copied unchanged, so the plugin needs nothing instal
 - **Shell:** `hermes valun join` and `enroll` run `hermes config set` (in a child Python, no shell) to store the two
   secrets; each value reaches that child through its environment, never its command line (which other users of the
   machine may read, e.g. in /proc on Linux); `join --direct-tools` also sets `tools.tool_search.enabled off` in that
-  profile.
-  No other subprocesses, no background processes or threads, no telemetry, no self-updates.
+  profile. The [pull request guardrail](#pull-request-guardrail-gitbills) runs the system `git` (no shell; only `config`,
+  `diff` and `ls-files`, which change nothing) before a shell call that runs `gh pr create`, and only then; each run is
+  killed after 2 seconds, and its output is read on a thread that ends with it.
+  No other subprocesses, no background processes, no telemetry, no self-updates.
+- **Files read outside the plugin's data:** only by the pull request guardrail, and only before a shell call that runs
+  `gh pr create`: the checkout's `AGENTS.md` (or `.github/AGENTS.md`), the file `--body-file` names, and the untracked
+  files that a `git add` in the same command would stage. Nothing it reads is stored or sent.
 - **Model access to secrets:** Hermes's local terminal backend may pass profile secrets to commands the model runs. For a
   Valun agent, run it with only the `valun` toolset (`hermes -p valun chat -t valun`) or a Docker/SSH terminal backend.
 - **Approvals:** they depend on Hermes's approval gate. Do not run a Valun agent with `--yolo` or `approvals.mode: off`:
@@ -425,6 +470,11 @@ the `valun` package 0.9.20, copied unchanged, so the plugin needs nothing instal
 - **The token file is checked, then written.** Join checks its folder and the file itself before the join is sent;
   a folder removed or a disk filled in the seconds between that check and the answer still leaves no file (the token
   is then shown on stderr at a terminal, or nowhere).
+- **The pull request guardrail reads the command, not the shell.** It follows `cd`, `bash -c`, `eval`, `$(...)`,
+  `env`, `sudo` and the like, but not shell aliases or functions, scripts run from a file, or a `gh` alias. It reads at
+  most 256 KB of each diff and no binary file. The folder it checks is the call's `workdir`, else the session's folder
+  as Hermes records it, else Hermes's own; with a container or SSH terminal backend the change is usually out of its
+  sight, and only the title, body and command are checked.
 
 ## What is real and what is not
 

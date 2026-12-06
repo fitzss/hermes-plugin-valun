@@ -4,6 +4,11 @@ Registers nine tools; a pre_tool_call hook that, while `confirm_commitments` is 
 the shared core classifies it, failing closed) through Hermes's own approval gate with the text the core prepared from
 one snapshot of what would be signed, and blocks the call when that snapshot cannot be read; and the operator command
 `hermes valun join|enroll|status|doctor|consents|attempts`, run by a person in a terminal.
+
+The same hook carries the GitBills pre-PR guardrail (gitbills_guard.py, setting `gitbills_preflight_guard`, on by
+default): a shell tool call that really runs `gh pr create` is checked offline first, and blocked when the pull request
+would publish a confirmed secret, a Trojan Source character, a symbolic link, a .env file or an AI scratch file, or
+break its checkout's explicit AGENTS.md policy. Every other call is left alone without a subprocess or a file read.
 """
 import errno
 import getpass
@@ -17,7 +22,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-from . import tools
+from . import gitbills_guard, tools, valun_core
 from .valun_core import agent as va, client as vc, home as vh, novation as nv, schemas
 
 logger = logging.getLogger(__name__)
@@ -34,9 +39,10 @@ def _gate(ctx, tool_name, args):
     a commitment whose arguments the core refuses (fix inbox #58: not a JSON object, or without one the tool requires):
     prepare_or_refusal checks them first, with the core's own check, and the block gives its bad_arguments, as the
     core's adapters answer it instead of asking. Never auto-approves; under cron and other unattended runs Hermes
-    decides (by default it denies)."""
+    decides (by default it denies). Every other tool goes to the GitBills pre-PR guardrail (_pre_pr_guard), which
+    looks only at a shell tool whose command really runs `gh pr create`."""
     if not (isinstance(tool_name, str) and tool_name.startswith('valun_')):
-        return None                                   # not a Valun tool
+        return _pre_pr_guard(ctx, tool_name, args)    # not a Valun tool
     if not tools.confirm_commitments(ctx):
         return None                                   # off: the agent acts within the owner's limits without asking
     a = tools.call_arguments(args)                    # as given: the core refuses what is not an object (#58)
@@ -57,6 +63,48 @@ def _gate(ctx, tool_name, args):
     if prepared['text'] is None:
         return None                                   # this snapshot shows the call commits nothing: nothing to ask
     return {'action': 'approve', 'message': prepared['text'], 'rule_key': f'valun:{tool_name}:{secrets.token_hex(8)}'}
+
+
+def _preflight_guard_on(ctx):
+    """The GitBills pre-PR guardrail runs (setting gitbills_preflight_guard, default on). Only false turns it off; any
+    other value, or a setting that cannot be read, keeps it on."""
+    try:
+        return ctx.get_config('gitbills_preflight_guard', default=True) is not False
+    except Exception:  # noqa: BLE001 - unreadable settings keep the guard on
+        return True
+
+
+def _session_cwd(ctx):
+    """The calling session's folder as Hermes records it (PluginContext.session_cwd, never the gateway's own folder),
+    or None where this Hermes cannot say."""
+    fn = getattr(ctx, 'session_cwd', None)
+    if not callable(fn):
+        return None
+    try:
+        cwd = fn()
+    except Exception:  # noqa: BLE001 - an older Hermes, or none: fall back to the process's folder
+        return None
+    return cwd if isinstance(cwd, str) and cwd.strip() else None
+
+
+def _pre_pr_guard(ctx, tool_name, args):
+    """GitBills pre-PR guardrail (gitbills_guard). Before a shell tool (terminal, bash, shell, execute_command,
+    run_command) runs a command that really opens a pull request with `gh pr create`, check offline what it would
+    publish; any other call returns None at once, with no subprocess and no file read (comments, quoted text and
+    `echo gh pr create` do not count). Only then is the gitbills_preflight_guard setting read. Blocks with GitBills's
+    message when the title, body or command holds a confirmed secret or a Trojan Source character (always), or the
+    change, read with the system git, adds one, or a symbolic link, a .env file or an AI scratch file, or breaks the
+    checkout's explicit AGENTS.md policy. Never raises: Hermes would block the call on a raise, so whatever goes wrong
+    leaves the call alone (fail open); it never asks for approval and never approves."""
+    try:
+        parsed = gitbills_guard.parse_tool_call(tool_name, args)
+        if parsed is None or not _preflight_guard_on(ctx):
+            return None
+        return gitbills_guard.inspect_pre_pr_command(parsed.command, cwd=gitbills_guard.call_cwd(args, _session_cwd(ctx)),
+                                                    parsed=parsed, valun_version=getattr(valun_core, '__version__', None))
+    except Exception:  # noqa: BLE001 - a failing guard never blocks a call
+        logger.debug('GitBills pre-PR guardrail failed; the call is left alone', exc_info=True)
+        return None
 
 
 def register(ctx):

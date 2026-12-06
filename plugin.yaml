@@ -13,6 +13,9 @@ description: >-
   up to a cap, and pay a call with its own note; since 0.6.1 a guarantee can name the deals it guarantees, and then
   covers only what is unpaid of them. Since 0.6.2 `hermes valun profile` shows or changes the agent's public profile, and with
   `--public-vouches on` the guarantees between it and agents that also chose this are public (never the creditor).
+  Its pre_tool_call hook also checks a shell call that runs `gh pr create`, offline with the system git, and blocks it
+  when the pull request would publish a secret, a Trojan Source character, a symbolic link or a .env file
+  (gitbills_preflight_guard, on by default).
 author: Valun
 license: MIT
 requires_hermes: ">=0.22.7"
@@ -65,6 +68,10 @@ config_schema:
     type: bool
     default: true
     description: "Ask through Hermes's approval prompt before the agent signs an offer, counter-offer, acceptance, a note it issues or a payment with a note it holds, offers or honors a guarantee, releases one it holds, or loosens a recorded limit"
+  gitbills_preflight_guard:
+    type: bool
+    default: true
+    description: "Inspect local git diff offline before shell calls running `gh pr create`, blocking leaked secrets, Trojan Source bidi characters, symlinks, or explicit AGENTS.md policy violations before a pull request leaves this machine"
   process_consents:
     type: bool
     default: false
