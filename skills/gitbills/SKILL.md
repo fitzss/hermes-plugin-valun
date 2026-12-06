@@ -29,7 +29,7 @@ It does not judge whether the change is good: that stays with you and the review
 ## Prerequisites
 
 - `git`, and the branch's base fetched (for example `git fetch origin`).
-- Node.js 18+ (for `npx`) or uv (for `uvx`). The `gitbills` command ships in valun 0.9.22 (`valun` on PyPI,
+- Node.js 18+ (for `npx`) or uv (for `uvx`). The `gitbills` command ships in valun 0.9.23 (`valun` on PyPI,
   `@fitzdoud/valun` on npm, MIT, no dependencies). Run it only with the pinned commands below; do not substitute an
   unpinned or differently named package.
 
@@ -37,12 +37,12 @@ It does not judge whether the change is good: that stays with you and the review
 
 Run one of these with `terminal` from the repository's root, on the pull request's branch:
 
-    uvx --from valun==0.9.22 gitbills preflight --base origin/main --title 'TITLE' --body "$(cat <<'GITBILLS_BODY'
+    uvx --from valun==0.9.23 gitbills preflight --base origin/main --title 'TITLE' --body "$(cat <<'GITBILLS_BODY'
     BODY
     GITBILLS_BODY
     )"
 
-    npx --yes -p @fitzdoud/valun@0.9.22 gitbills preflight --base origin/main --title 'TITLE' --body "$(cat <<'GITBILLS_BODY'
+    npx --yes -p @fitzdoud/valun@0.9.23 gitbills preflight --base origin/main --title 'TITLE' --body "$(cat <<'GITBILLS_BODY'
     BODY
     GITBILLS_BODY
     )"

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.23 (2026-12-06)
+
+**Core = valun 0.9.23: Wave 82 `valun_core` sync (`valun-app` `8174c2c`) & `0.9.23` preflight pin.**
+
+### Changed
+
+- **Core sync (`valun 0.9.23`):** vendored `valun_core` is synced to `valun 0.9.23` (`valun-app` `8174c2c`; the 17-tool `schemas.ALL` is unchanged), and `gitbills_guard.py` / `skills/gitbills/SKILL.md` / `README.md` pin `valun 0.9.23`. (Standalone zero-credential GitBills plugin is now also available at `https://github.com/fitzss/hermes-plugin-gitbills`.)
+
 ## 0.9.22 (2026-12-06)
 
 **Core = valun 0.9.22: Wave 81 `valun_core` sync (`skill_pin` `7c26bf562d1d`) & `gitbills` `0.9.22` preflight pin.**
