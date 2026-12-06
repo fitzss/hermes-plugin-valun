@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.22 (2026-12-06)
+
+**Core = valun 0.9.22: Wave 81 `valun_core` sync (`skill_pin` `7c26bf562d1d`) & `gitbills` `0.9.22` preflight pin.**
+
+### Changed
+
+- **Core sync (`valun 0.9.22`):** vendored `valun_core` is synced to `valun 0.9.22` (`valun-app` `006a6e4`, `skill_pin` `7c26bf562d1d`; the 17-tool `schemas.ALL` is unchanged), and `gitbills_guard.py` / `skills/gitbills/SKILL.md` / `README.md` pin `valun 0.9.22`.
+
 ## 0.9.21 (2026-12-05)
 
 **Core = valun 0.9.21: Wave 79 GitBills Pre-PR Guardrail (`gitbills_guard.py`), Bundled `gitbills` Skill & `valun_core` Sync (`skill_pin` `b2c3aa5091d8`).**
