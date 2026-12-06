@@ -109,7 +109,7 @@ pull request would publish, on this machine and without the network. It blocks t
 
 The message names each problem and where it is (never the key itself; file names quoted as data, cut to their last
 two parts), says that nothing was run or sent, and points to `gitbills preflight` for the full check (it ships
-with valun 0.9.20: `uvx --from valun==0.9.20 gitbills preflight --base origin/main`). Only for such a call does it
+with valun 0.9.21: `uvx --from valun==0.9.21 gitbills preflight --base origin/main`). Only for such a call does it
 read: the change, through `git diff HEAD` (the uncommitted changes) and the branch (`--head` when it names a local
 branch, else the current one) against its base (`--base`, else `origin/HEAD`, `upstream/HEAD`, `origin/main`,
 `origin/master`); with `--fill`, the branch's commit messages; the untracked files that a `git add` earlier in the same
