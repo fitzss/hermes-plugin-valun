@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.21 (2026-12-05)
+
+**Core = valun 0.9.21: Wave 79 GitBills Pre-PR Guardrail (`gitbills_guard.py`), Bundled `gitbills` Skill & `valun_core` Sync (`skill_pin` `b2c3aa5091d8`).**
+
+### Added & Hardened
+
+- **Offline Pre-PR Guardrail (`gitbills_guard.py`, `gitbills_preflight_guard` in `plugin.yaml`):** Inspects shell tool calls running `gh pr create` offline before execution (including compound `git add && git commit && git push && gh pr create` chains, `ctx.session_cwd()`, `--fill` commit messages, and heredoc/redirect PR bodies), blocking leaked credentials, new `.env` commits, Trojan Source bidi characters, symlinks, and explicit `AGENTS.md` policy violations (`maintainers_only`, `require_linked_issue`), hardened against checkout hooks (`//./NUL`), submodule `diff.external`, `GIT_ALLOW_PROTOCOL=none`, UNC/WebDAV `--body-file` NTLM leaks, and 12s daemon-thread deadline isolation (`311` plugin tests passing).
+- **Bundled `gitbills` Skill (`skills/gitbills/SKILL.md`) & Core Sync (`valun 0.9.21`):** Ships the standalone `gitbills` preflight/triage/policy/standing Hermes skill and syncs vendored `valun_core` to `valun 0.9.21` (`valun-app` `d73a061`, `skill_pin` `b2c3aa5091d8`; the 17-tool `schemas.ALL` is unchanged).
+
 ## 0.9.20 (2026-12-05)
 
 **Core = valun 0.9.20: Wave 77 `valun_core` sync (`skill_pin` `0e5f183e9e54`).**
