@@ -93,30 +93,41 @@ When your agent opens a GitHub pull request from a shell tool (`terminal`, `bash
 `run_command` running `gh pr create`, or its alias `gh pr new`), the same `pre_tool_call` hook first checks what that
 pull request would publish, on this machine and without the network. It blocks the call when it finds:
 
-- **a confirmed secret** on an added line, or in the pull request's title or body: an Anthropic, OpenAI, GitHub, AWS,
-  Slack or Stripe live key, or a PEM private key. Obvious fakes in tests and fixtures (`test`, `fake`, `example` ...)
-  do not count, and neither do placeholders anywhere; private keys count everywhere;
+- **a confirmed secret** on an added line, in the pull request's title or body, in the command itself, or (with
+  `--fill`) in the commit messages gh would publish: an Anthropic, OpenAI, GitHub, AWS, Slack or Stripe live key, or a
+  PEM private key. Obvious fakes in tests and fixtures (`test`, `mock` ... as a word of their own in the key) do not
+  count, and neither do placeholders (`fake`, `example` ...) anywhere; private keys count everywhere;
 - **a Trojan Source bidi control character** (U+202A to U+202E, U+2066 to U+2069) on an added line, in a file name, in
-  the title or body, or in the command itself;
+  the title or body, in the command itself, or in those commit messages;
 - **a new symbolic link, a new `.env` file or an AI scratch file**: `.env`, `.env.local`, `.env.production` and the
   like (not `.env.example`, `.env.sample` or `.env.template`, nor any in tests and fixtures); `solution.md` at the root,
   aider's chat history, a file holding only an unexecuted tool call;
 - **a rule the checkout's `AGENTS.md` states explicitly** in its `## Pull requests from agents` section: `agents:
   maintainers_only` (blocked, because the guardrail cannot tell offline whether your owner is a maintainer), or
   `require_linked_issue: true` when neither the title nor the body names an issue (`Fixes #123`, or the issue's URL)
-  and gh does not fill them in (`--fill`).
+  and gh does not fill them in (`--fill`); a body the guardrail cannot read is never held against the pull request.
 
-The message names each problem and where it is (never the key itself), says that nothing was run or sent, and points to
-`gitbills preflight` for the full check (it ships with valun 0.9.20: `uvx --from valun==0.9.20 gitbills preflight
---base origin/main`). Only for such a call does it read: the change, through `git diff HEAD` (the uncommitted changes)
-and the branch against its base (`--base`, else `origin/HEAD`, `upstream/HEAD`, `origin/main`, `origin/master`,
-`@{upstream}`); the untracked files that a `git add` earlier in the same command would stage (at most 64 files of
-64 KB each); the file `--body-file` names; and `AGENTS.md` (or `.github/AGENTS.md`), never through a link, at most
-256 KB. git is the system one, found on PATH by absolute path, never one inside the checkout or `node_modules`; it runs
-without a shell, with prompts, fsmonitor, external diff drivers, textconv, the checkout's own filter drivers and every
-network transport off, for at most 2 seconds and 256 KB a call. Every other call, every other shell command included,
-is left alone without a subprocess or a file read; comments, quoted text and `echo gh pr create` do not count as
-opening a pull request.
+The message names each problem and where it is (never the key itself; file names quoted as data, cut to their last
+two parts), says that nothing was run or sent, and points to `gitbills preflight` for the full check (it ships
+with valun 0.9.20: `uvx --from valun==0.9.20 gitbills preflight --base origin/main`). Only for such a call does it
+read: the change, through `git diff HEAD` (the uncommitted changes) and the branch (`--head` when it names a local
+branch, else the current one) against its base (`--base`, else `origin/HEAD`, `upstream/HEAD`, `origin/main`,
+`origin/master`); with `--fill`, the branch's commit messages; the untracked files that a `git add` earlier in the same
+command would stage (at most 64 files of 64 KB each, following at most 256 pathspecs); the body file (`--body-file`,
+or what `--body-file -` reads through `< FILE` or `cat FILE |`), only a regular file inside the call's folder or its
+checkout, never through a link and never on a network share or a device; and `AGENTS.md` (or `.github/AGENTS.md`),
+never through a link, at most 256 KB. A body file the same command writes first (`cat > pr.md <<'EOF'`) is read from
+the command instead. git is the system one, found on PATH by absolute path, never one inside the checkout or
+`node_modules`, and it gets a PATH of only the trusted folders and the system's own; it runs without a shell, with
+prompts, fsmonitor, hooks, index refreshes, submodules, external diff drivers, textconv, the checkout's own filter
+drivers, signature checks, lazy fetches and every network transport off (`GIT_ALLOW_PROTOCOL=none`), for at most 2
+seconds and 256 KB a call; a diff longer than that is finished a few files at a time, lockfiles last. On Windows, git
+is not run on a checkout whose git metadata (a `.git` file, alternates, its config or the files that config includes)
+names a network share. One check takes at most 6 seconds; the hook waits for it at most 12 seconds and then lets the
+call go ahead, so a stalled disk never trips Hermes's 30-second hook timeout (after which Hermes would block every
+tool call, Valun's included, for a while). Every other call, every other shell command included, is left alone
+without a subprocess or a file read; comments, quoted text and `echo gh pr create` do not count as opening a pull
+request.
 
 When git is missing or too slow, or the folder is no git checkout, the change is not checked and the call goes ahead
 (the title, body and command still are); a guardrail that fails never blocks. It catches honest mistakes: it is no
@@ -432,13 +443,17 @@ the `valun` package 0.9.20, copied unchanged, so the plugin needs nothing instal
 - **Shell:** `hermes valun join` and `enroll` run `hermes config set` (in a child Python, no shell) to store the two
   secrets; each value reaches that child through its environment, never its command line (which other users of the
   machine may read, e.g. in /proc on Linux); `join --direct-tools` also sets `tools.tool_search.enabled off` in that
-  profile. The [pull request guardrail](#pull-request-guardrail-gitbills) runs the system `git` (no shell; only `config`,
-  `diff` and `ls-files`, which change nothing) before a shell call that runs `gh pr create`, and only then; each run is
-  killed after 2 seconds, and its output is read on a thread that ends with it.
+  profile. The [pull request guardrail](#pull-request-guardrail-gitbills) runs the system `git` (no shell, no hooks;
+  only `config`, `diff`, `log`, `rev-parse` and `ls-files`, which change nothing) before a shell call that runs
+  `gh pr create`, and only then; each run is killed after 2 seconds, and its output is read on a thread that ends with
+  it. The check itself runs on a thread the hook waits for at most 12 seconds; one that a stalled disk holds longer
+  ends with that read, and while four such are running, the guardrail lets calls go ahead unchecked.
   No other subprocesses, no background processes, no telemetry, no self-updates.
 - **Files read outside the plugin's data:** only by the pull request guardrail, and only before a shell call that runs
-  `gh pr create`: the checkout's `AGENTS.md` (or `.github/AGENTS.md`), the file `--body-file` names, and the untracked
-  files that a `git add` in the same command would stage. Nothing it reads is stored or sent.
+  `gh pr create`: the checkout's `AGENTS.md` (or `.github/AGENTS.md`), the body file (`--body-file`, `< FILE` or
+  `cat FILE |`, inside the call's folder or checkout only), the untracked files that a `git add` in the same command
+  would stage, and on Windows the checkout's git metadata (a `.git` file, `commondir`, alternates, its config and the
+  files that config includes) to find network shares. Nothing it reads is stored or sent.
 - **Model access to secrets:** Hermes's local terminal backend may pass profile secrets to commands the model runs. For a
   Valun agent, run it with only the `valun` toolset (`hermes -p valun chat -t valun`) or a Docker/SSH terminal backend.
 - **Approvals:** they depend on Hermes's approval gate. Do not run a Valun agent with `--yolo` or `approvals.mode: off`:
@@ -470,11 +485,18 @@ the `valun` package 0.9.20, copied unchanged, so the plugin needs nothing instal
 - **The token file is checked, then written.** Join checks its folder and the file itself before the join is sent;
   a folder removed or a disk filled in the seconds between that check and the answer still leaves no file (the token
   is then shown on stderr at a terminal, or nowhere).
-- **The pull request guardrail reads the command, not the shell.** It follows `cd`, `bash -c`, `eval`, `$(...)`,
-  `env`, `sudo` and the like, but not shell aliases or functions, scripts run from a file, or a `gh` alias. It reads at
-  most 256 KB of each diff and no binary file. The folder it checks is the call's `workdir`, else the session's folder
-  as Hermes records it, else Hermes's own; with a container or SSH terminal backend the change is usually out of its
-  sight, and only the title, body and command are checked.
+- **The pull request guardrail reads the command, not the shell.** It follows `cd` (not out of a subshell, a pipeline
+  or the background; a `cd` after `&&` or `||` leaves the folder unknown, so that checkout goes unchecked), `bash -c`,
+  `eval`, `$(...)`, `env`, `sudo` and the
+  like, but not shell aliases or functions, scripts run from a file, or a `gh` alias. It checks at most 8 pull requests
+  of one command. It reads 256 KB of a diff at a time and no binary file; a single file's diff longer than that is
+  checked only in part, and a change too large to finish in 6 seconds is logged, not blocked. A body written by
+  another program than `cat`, `echo`, `printf` or `tee` in the same command is not known to it. The folder it checks
+  is the call's `workdir`, else the session's folder as Hermes records it, else Hermes's own; with a container or SSH
+  terminal backend the change is usually out of its sight, and only the title, body and command are checked.
+- **On Windows, git itself may open a network path that a hostile checkout plants.** The guardrail never runs git on a
+  checkout whose own git metadata names a network share, but while it lists untracked files (only when the same
+  command runs `git add`), git also looks inside untracked folders, and a nested `.git` file there could name one.
 
 ## What is real and what is not
 

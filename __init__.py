@@ -20,6 +20,7 @@ import secrets
 import stat
 import subprocess
 import sys
+import threading
 from datetime import datetime, timezone
 
 from . import gitbills_guard, tools, valun_core
@@ -94,17 +95,65 @@ def _pre_pr_guard(ctx, tool_name, args):
     `echo gh pr create` do not count). Only then is the gitbills_preflight_guard setting read. Blocks with GitBills's
     message when the title, body or command holds a confirmed secret or a Trojan Source character (always), or the
     change, read with the system git, adds one, or a symbolic link, a .env file or an AI scratch file, or breaks the
-    checkout's explicit AGENTS.md policy. Never raises: Hermes would block the call on a raise, so whatever goes wrong
-    leaves the call alone (fail open); it never asks for approval and never approves."""
+    checkout's explicit AGENTS.md policy. The check runs on a thread awaited at most GUARD_BACKSTOP_S
+    (_inspect_with_backstop). Never raises: Hermes would block the call on a raise, so whatever goes wrong leaves the
+    call alone (fail open); it never asks for approval and never approves."""
     try:
         parsed = gitbills_guard.parse_tool_call(tool_name, args)
         if parsed is None or not _preflight_guard_on(ctx):
             return None
-        return gitbills_guard.inspect_pre_pr_command(parsed.command, cwd=gitbills_guard.call_cwd(args, _session_cwd(ctx)),
-                                                    parsed=parsed, valun_version=getattr(valun_core, '__version__', None))
+        return _inspect_with_backstop(parsed, gitbills_guard.call_cwd(args, _session_cwd(ctx)),
+                                      getattr(valun_core, '__version__', None))
     except Exception:  # noqa: BLE001 - a failing guard never blocks a call
         logger.debug('GitBills pre-PR guardrail failed; the call is left alone', exc_info=True)
         return None
+
+
+# Hermes runs every pre_tool_call callback with a 30 s timeout and fails the call closed past it; it then skips that
+# callback (this plugin's single gate, Valun's commitment gate included) for a while, so every tool call is blocked.
+# The guardrail keeps its own 6 s budget, and this backstop makes sure a file system that stalls inside one read can
+# never hold the gate anywhere near that timeout.
+GUARD_BACKSTOP_S = 12.0
+GUARD_THREADS_MAX = 4                  # inspections past their backstop that may still be running; then fail open
+_guard_threads = set()
+_guard_threads_lock = threading.Lock()
+
+
+def _inspect_with_backstop(parsed, cwd, valun_version):
+    """gitbills_guard.inspect_pre_pr_command on a daemon thread, awaited at most GUARD_BACKSTOP_S. None (the call goes
+    ahead) when it is not done by then, or when GUARD_THREADS_MAX earlier inspections are still running past theirs;
+    a thread left running ends with its slow read, holds no lock and is never awaited again."""
+    box = {}
+
+    def run():
+        try:
+            box['answer'] = gitbills_guard.inspect_pre_pr_command(parsed.command, cwd=cwd, parsed=parsed,
+                                                                 valun_version=valun_version)
+        except Exception:  # noqa: BLE001 - a failing guard never blocks a call
+            logger.debug('GitBills pre-PR guardrail failed; the call is left alone', exc_info=True)
+        finally:
+            with _guard_threads_lock:
+                _guard_threads.discard(threading.current_thread())
+
+    worker = threading.Thread(target=run, name='gitbills-pre-pr-guard', daemon=True)
+    with _guard_threads_lock:
+        if len(_guard_threads) >= GUARD_THREADS_MAX:
+            logger.debug('GitBills pre-PR guardrail: %d earlier checks still running; the call is left alone',
+                         len(_guard_threads))
+            return None
+        _guard_threads.add(worker)
+    try:
+        worker.start()
+    except RuntimeError:
+        with _guard_threads_lock:
+            _guard_threads.discard(worker)
+        return None
+    worker.join(GUARD_BACKSTOP_S)
+    if worker.is_alive():
+        logger.warning('GitBills pre-PR guardrail took longer than %g s; the call is left alone', GUARD_BACKSTOP_S)
+        return None
+    answer = box.get('answer')
+    return answer if isinstance(answer, dict) else None
 
 
 def register(ctx):

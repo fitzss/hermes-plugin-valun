@@ -1,7 +1,7 @@
 ---
 name: gitbills
 description: "Check a branch offline before opening a pull request."
-version: 0.1.0
+version: 0.1.1
 author: Valun
 license: MIT
 platforms: [linux, macos, windows]
@@ -35,10 +35,23 @@ It does not judge whether the change is good: that stays with you and the review
 
 ## How to Run
 
-Run these with `terminal` from the repository's root, on the pull request's branch:
+Run one of these with `terminal` from the repository's root, on the pull request's branch:
 
-    uvx --from valun==0.9.20 gitbills preflight --base origin/main --title "TITLE" --body "BODY"
-    npx --yes -p @fitzdoud/valun@0.9.20 gitbills preflight --base origin/main --title "TITLE" --body "BODY"
+    uvx --from valun==0.9.20 gitbills preflight --base origin/main --title 'TITLE' --body "$(cat <<'GITBILLS_BODY'
+    BODY
+    GITBILLS_BODY
+    )"
+
+    npx --yes -p @fitzdoud/valun@0.9.20 gitbills preflight --base origin/main --title 'TITLE' --body "$(cat <<'GITBILLS_BODY'
+    BODY
+    GITBILLS_BODY
+    )"
+
+Never put the title or the body inside double quotes yourself: there the shell runs any command substitution or
+backtick command they contain (text copied from an issue can carry one). The title goes in single quotes (write each
+`'` in it as `'\''`); the body goes between the two `GITBILLS_BODY` lines of a quoted heredoc (`<<'GITBILLS_BODY'`),
+which the shell passes on exactly as written. The command substitution around that heredoc only hands its text over;
+it does not run anything written inside the body.
 
 Use the pull request's real base instead of `origin/main`. Without `--base` it checks `git diff HEAD`: only what is
 not committed yet.
@@ -70,8 +83,10 @@ not committed yet.
    - a symbolic link: commit the file itself;
    - a `.env` file: take it out of the commit and add it to `.gitignore` (`.env.example` is fine);
    - AI scratch files (`solution.md`, `.aider*` history): leave them out of the commit.
-4. When it exits 0, print the receipt with `--markdown`, put it in the body, and open the pull request with
-   `gh pr create --title "..." --body-file FILE` (write the body with `write_file` first).
+4. When it exits 0, print the receipt with `--markdown`, put it in the body, and open the pull request the same
+   way, never with the text in double quotes: `gh pr create --title 'TITLE' --body-file - <<'GITBILLS_BODY'`, then
+   the body, then a line `GITBILLS_BODY`. Or write the body with `write_file` to a file in the repository's folder
+   that you will not commit, and pass `--body-file FILE`.
 5. Never get around a block: do not turn off the Valun plugin's `gitbills_preflight_guard`, and do not open the pull
    request another way. Ask your owner when a finding looks wrong.
 
