@@ -11,7 +11,7 @@ sys.path.insert(0, ROOT)
 import valun_core  # noqa: E402
 from valun_core import schemas  # noqa: E402
 
-CORE_FILES = ['agent', 'basis', 'client', 'ergo', 'fences', 'forum', 'home', 'keychain', 'measure', 'novation', 'offers',
+CORE_FILES = ['agent', 'basis', 'client', 'ergo', 'fences', 'forum', 'harness', 'home', 'keychain', 'measure', 'novation', 'offers',
               'permissions', 'presentment', 'private_envelope', 'records', 'sandbox', 'schemas', 'skill_pin']   # +presentment: 0.8.21
 
 
