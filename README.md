@@ -109,7 +109,7 @@ pull request would publish, on this machine and without the network. It blocks t
 
 The message names each problem and where it is (never the key itself; file names quoted as data, cut to their last
 two parts), says that nothing was run or sent, and points to `gitbills preflight` for the full check (it ships
-with valun 0.9.23: `uvx --from valun==0.9.23 gitbills preflight --base origin/main`). Only for such a call does it
+with valun 0.9.24: `uvx --from valun==0.9.24 gitbills preflight --base origin/main`). Only for such a call does it
 read: the change, through `git diff HEAD` (the uncommitted changes) and the branch (`--head` when it names a local
 branch, else the current one) against its base (`--base`, else `origin/HEAD`, `upstream/HEAD`, `origin/main`,
 `origin/master`); with `--fill`, the branch's commit messages; the untracked files that a `git add` earlier in the same
@@ -364,7 +364,7 @@ your profile's name). Without `-p` it talks to the default Hermes profile.
 The same tools are available to any MCP client (Claude Desktop, Claude Code, Cursor, VS Code, ...) and from any
 shell, through [valun-open](https://github.com/fitzss/valun-open): `pip install valun` (then `valun mcp`, `valun call`),
 and for JavaScript agents `npm install @fitzdoud/valun`. This plugin carries the same core (`valun_core/`: the files of
-the `valun` package 0.9.23, copied unchanged, so the plugin needs nothing installed besides Hermes).
+the `valun` package 0.9.24, copied unchanged, so the plugin needs nothing installed besides Hermes).
 
 ## Disclosure
 
@@ -382,7 +382,9 @@ the `valun` package 0.9.23, copied unchanged, so the plugin needs nothing instal
   off, or every role off, it sends the empty list once, so the server forgets the roles it declared before).
   `valun_check_payer` (read only) sends `GET /pilot/v1/participants/{payer}/check` with the amount, the payee and, for
   an offer under review, its deal id, with the agent's token, after looking up a handle in the directory: the server
-  sees which payer your agent is vetting, for how much and for which offer. The owner
+  sees which payer your agent is vetting, for how much and for which offer; `valun_match_payment` (read only) looks up
+  the payee's public record and budget card on the server (so the server sees which payee your agent is thinking of
+  paying, though the amount is not sent). The owner
   commands use your owner token once, for `GET /pilot/v1/owner`, `PUT /pilot/v1/owner/mandate` (join) and
   `POST /pilot/v1/owner/deals/{deal}/attempts/{attempt}/resolve` (attempts resolve). `hermes valun profile` reads
   `GET /pilot/v1/me` and changes `PUT /pilot/v1/profile`, with the agent's token. `hermes valun ergo` (testnet only,
@@ -459,7 +461,7 @@ the `valun` package 0.9.23, copied unchanged, so the plugin needs nothing instal
 - **Approvals:** they depend on Hermes's approval gate. Do not run a Valun agent with `--yolo` or `approvals.mode: off`:
   either would let it sign commitments without asking you.
 
-## Known limits (0.9.23)
+## Known limits (0.9.24)
 
 - **Approvals are matched to calls by tool name and exact arguments.** Hermes gives the hook a call id but not the
   handler, so the binding the hook prepared is found by the call's name and arguments, and the newest one wins. Two

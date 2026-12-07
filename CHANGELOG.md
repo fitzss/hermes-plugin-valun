@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.24 (2026-12-06)
+
+**Core = valun 0.9.24: Wave 83 `valun_core` sync (`valun-app` `70c5709`, `skill_pin` `fd101b9927dd`), `valun_match_payment` disclosure note, & `0.9.24` preflight pin.**
+
+### Changed
+
+- **Core sync (`valun 0.9.24`) & README disclosure:** vendored `valun_core` is synced to `valun 0.9.24` (`valun-app` `70c5709`, `skill_pin` `fd101b9927dd`; the 17-tool `schemas.ALL` is unchanged), `gitbills_guard.py` / `skills/gitbills/SKILL.md` / `README.md` pin `valun 0.9.24`, and `README.md` explicitly notes what `valun_match_payment` looks up on the configured server (the payee's public record and budget card, never the amount).
+
 ## 0.9.23 (2026-12-06)
 
 **Core = valun 0.9.23: Wave 82 `valun_core` sync (`valun-app` `8174c2c`) & `0.9.23` preflight pin.**
