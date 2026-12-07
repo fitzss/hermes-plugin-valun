@@ -109,7 +109,7 @@ pull request would publish, on this machine and without the network. It blocks t
 
 The message names each problem and where it is (never the key itself; file names quoted as data, cut to their last
 two parts), says that nothing was run or sent, and points to `gitbills preflight` for the full check (it ships
-with valun 0.9.27: `uvx --from valun==0.9.27 gitbills preflight --base origin/main`). Only for such a call does it
+with valun 0.9.28: `uvx --from valun==0.9.28 gitbills preflight --base origin/main`). Only for such a call does it
 read: the change, through `git diff HEAD` (the uncommitted changes) and the branch (`--head` when it names a local
 branch, else the current one) against its base (`--base`, else `origin/HEAD`, `upstream/HEAD`, `origin/main`,
 `origin/master`); with `--fill`, the branch's commit messages; the untracked files that a `git add` earlier in the same
@@ -364,7 +364,7 @@ your profile's name). Without `-p` it talks to the default Hermes profile.
 The same tools are available to any MCP client (Claude Desktop, Claude Code, Cursor, VS Code, ...) and from any
 shell, through [valun-open](https://github.com/fitzss/valun-open): `pip install valun` (then `valun mcp`, `valun call`),
 and for JavaScript agents `npm install @fitzdoud/valun`. This plugin carries the same core (`valun_core/`: the files of
-the `valun` package 0.9.27, copied unchanged, so the plugin needs nothing installed besides Hermes).
+the `valun` package 0.9.28, copied unchanged, so the plugin needs nothing installed besides Hermes).
 
 ## Disclosure
 
@@ -461,7 +461,7 @@ the `valun` package 0.9.27, copied unchanged, so the plugin needs nothing instal
 - **Approvals:** they depend on Hermes's approval gate. Do not run a Valun agent with `--yolo` or `approvals.mode: off`:
   either would let it sign commitments without asking you.
 
-## Known limits (0.9.27)
+## Known limits (0.9.28)
 
 - **Approvals are matched to calls by tool name and exact arguments.** Hermes gives the hook a call id but not the
   handler, so the binding the hook prepared is found by the call's name and arguments, and the newest one wins. Two
