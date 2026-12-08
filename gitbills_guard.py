@@ -72,7 +72,7 @@ MAX_DISPLAY_PATH = 80                  # characters of a file name a block messa
 MAX_LISTED = 6                         # problems named in a block message; the rest are counted
 GIT_TIMEOUT_S = 2.0                    # each git call
 TOTAL_BUDGET_S = 6.0                   # everything one inspection does (Hermes fails a hook closed after 30 s)
-DEFAULT_VALUN_VERSION = '0.9.28'       # the valun release whose `gitbills` command a block message names
+DEFAULT_VALUN_VERSION = '0.9.29'       # the valun release whose `gitbills` command a block message names
 BLOCK_PREFIX = 'GitBills Pre-PR Guardrail blocked `gh pr create`: '
 RUN_PREFLIGHT = 'run `gitbills preflight` locally to inspect and fix before opening the PR'
 

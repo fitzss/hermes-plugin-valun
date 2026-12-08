@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.29 (2026-12-07)
+
+**Core = valun 0.9.29: Wave 88 `valun_core` sync (`valun-app` `5449ac8`, `skill_pin` `3a693f8c66ba`), `0.9.28` Action SHA pin, & `0.9.29` preflight pin.**
+
+### Changed
+
+- **Core sync (`valun 0.9.29`):** vendored `valun_core` is synced to `valun 0.9.29` (`valun-app` `5449ac8`, `skill_pin` `3a693f8c66ba`; the 17-tool `schemas.ALL` is unchanged), `gate.py` records `0.9.28` (`ed5e6f91367b2517675ce1da6b2e6c2dd6181537`) in `GATE_ACTION_RELEASE_COMMITS`, `slop_gate.py` preserves quoted string literals in `_alpha_skeleton`, and `gitbills_guard.py` / `skills/gitbills/SKILL.md` / `README.md` pin `valun 0.9.29`.
+
 ## 0.9.28 (2026-12-07)
 
 **Core = valun 0.9.28: Wave 87 `valun_core` sync (`valun-app` `d438cea`, `skill_pin` `deca27d1e915`), `0.9.27` Action SHA pin, & `0.9.28` preflight pin.**
