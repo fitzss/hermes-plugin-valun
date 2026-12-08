@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.32 (2026-12-08)
+
+- Sync `valun_core` with `valun-app` `0.9.32` (`7fdc06d7`: `gitbills-github-bind/1` cold-start credit bridge, `/credit` 6-tab cockpit, and browser HTLC/CLTV reserve verifier).
+
 ## 0.9.31 (2026-12-08)
 
 **Core = valun 0.9.31: Wave 91/92 `valun_core` sync (`valun-app` `4bea483`, `skill_pin` `bd69146a73b8`) & `0.9.31` preflight pin.**
