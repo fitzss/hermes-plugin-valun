@@ -31,6 +31,7 @@ from . import basis as vb
 from . import client as vc
 from . import fences
 from . import forum as vforum
+from . import harness as vharness
 from . import measure
 from . import novation as nv
 from . import permissions as vperm
@@ -3074,6 +3075,7 @@ class ValunAgent:
                          'valun_bill_list': self.bill_list, 'valun_bill_show': self.bill_show,
                          'valun_verify_bundle': self.verify_bundle,
                          'valun_gh_claim_status': self.gh_claim_status,
+                         'valun_audit_patch': self.audit_patch,
                          'valun_counter_publish': self.counter_publish, 'valun_counter_withdraw': self.counter_withdraw,
                          'valun_present_note': self.present_note,
                          'valun_protest_presentment': self.protest_presentment}
@@ -3514,6 +3516,18 @@ class ValunAgent:
         out = dict(c.claim_status(a['repo'], a['issue'], claimant=a.get('claimant'), github_author=a.get('github_author')))
         out['what_this_means'] = GH_CLAIM_STATUS_READ_WORDS
         return out
+
+    def audit_patch(self, a):
+        """Audit only the supplied diff. No profile, network, subprocess or filesystem access is needed."""
+        job = {'protocol': vharness.HARNESS_JOB_PROTOCOL, 'job_type': vharness.JOB_PATCH_AUDIT, 'patch': a['patch']}
+        for key in ('forbid_paths', 'require_tests'):
+            if key in a:
+                job[key] = a[key]
+        try:
+            return vharness.run_patch_audit(job)
+        except vharness.HarnessValidationError as e:
+            extra = {'field': e.field} if e.field is not None else None
+            raise vc.ValunError(e.code, str(e), extra=extra) from None
 
     @staticmethod
     def _done(name, r, **extra):
